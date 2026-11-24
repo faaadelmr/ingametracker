@@ -1,0 +1,685 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { check } from "@tauri-apps/plugin-updater";
+
+export interface AppSettings {
+  language: "auto" | "en" | "id";
+  theme: "system" | "dark" | "light";
+  afkThresholdMinutes: number;
+  sampleRetentionDays: number;
+  startMinimized: boolean;
+  activePlaytimePrimary: boolean;
+}
+
+export interface DbStatus {
+  dbPath: string;
+  schemaVersion: number;
+  gamesCount: number;
+  sessionsCount: number;
+  samplesCount: number;
+}
+
+export interface AppInfo {
+  name: string;
+  version: string;
+  phase: string;
+}
+
+export interface GameRecord {
+  id: string;
+  source: string;
+  sourceId: string | null;
+  name: string;
+  installDir: string | null;
+  installSize: number;
+  isInstalled: boolean;
+  isHidden: boolean;
+  isFavorite: boolean;
+  isExcluded: boolean;
+  isCompleted: boolean;
+  completedAt: string | null;
+  coverUrl: string | null;
+  executables: string[];
+  totalPlaytimeS: number;
+  activePlaytimeS: number;
+  sessionsCount: number;
+  firstPlayedAt: string | null;
+  lastPlayedAt: string | null;
+}
+
+export interface CompletionInfo {
+  gameId: string;
+  gameName: string;
+  isCompleted: boolean;
+  totalPlaytimeS: number;
+  sessionsCount: number;
+  firstPlayedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface ScanSummary {
+  totalFound: number;
+  added: number;
+  updated: number;
+  markedUninstalled: number;
+}
+
+export interface StoreCount {
+  source: string;
+  count: number;
+}
+
+export interface TopPlaytimeGame {
+  id: string;
+  name: string;
+  source: string;
+  playtimeS: number;
+}
+
+export interface DailyActivityPoint {
+  date: string;
+  playtimeS: number;
+  sessionsCount: number;
+}
+
+export interface DashboardStats {
+  totalGames: number;
+  installedGames: number;
+  notInstalledGames: number;
+  hiddenGames: number;
+  favoriteGames: number;
+  playedGames: number;
+  notPlayedGames: number;
+  totalInstallSize: number;
+  totalPlaytimeS: number;
+  avgPlaytimeS: number;
+  byStore: StoreCount[];
+  topPlaytime: TopPlaytimeGame[];
+  totalSessions: number;
+  avgSessionS: number;
+  longestSessionS: number;
+  longestSessionGame: string | null;
+  avgFps: number | null;
+  avgFpsLow1: number | null;
+  peakGpuTemp: number | null;
+  peakCpuTemp: number | null;
+  dailyActivity: DailyActivityPoint[];
+}
+
+export interface GpuInfo {
+  name: string;
+  shortName: string;
+  vendor: string;
+  vendorId: number;
+  vramMb: number;
+  driverVersion: string | null;
+  isPrimary: boolean;
+}
+
+export interface HardwareInfo {
+  cpuName: string;
+  cpuShortName: string;
+  cpuCores: number;
+  cpuThreads: number;
+  gpus: GpuInfo[];
+  primaryGpuName: string;
+  primaryGpuShortName: string;
+  primaryGpuVendor: string;
+  primaryGpuVramMb: number;
+  primaryGpuDriver: string | null;
+  ramTotalMb: number;
+  ramType: string | null;
+  ramSpeedMhz: number | null;
+  ramShortLabel: string;
+  resolution: string;
+  refreshHz: number;
+  osBuild: string;
+  fingerprint: string;
+}
+
+export interface HardwareProfileRecord {
+  id: string;
+  cpuName: string;
+  cpuCores: number | null;
+  cpuThreads: number | null;
+  gpuName: string;
+  gpuVendor: string | null;
+  gpuVramMb: number | null;
+  gpuDriver: string | null;
+  ramTotalMb: number | null;
+  ramSpeedMhz: number | null;
+  osBuild: string | null;
+  fingerprint: string;
+  firstSeen: string;
+}
+
+export interface HardwareSnapshot {
+  live: HardwareInfo;
+  activeProfile: HardwareProfileRecord;
+  profiles: HardwareProfileRecord[];
+}
+
+export interface SensorReading {
+  cpuUsage: number | null;
+  cpuTemp: number | null;
+  cpuClockMhz: number | null;
+  cpuPerCoreUsage?: number[];
+  gpuUsage: number | null;
+  gpuTemp: number | null;
+  gpuClockMhz: number | null;
+  vramUsedMb: number | null;
+  ramUsedMb: number | null;
+  gameRamUsedMb: number | null;
+}
+
+export interface RecorderCapabilities {
+  presentmonAvailable: boolean;
+  presentmonPath: string | null;
+  nvmlAvailable: boolean;
+  sensorSidecarAvailable: boolean;
+}
+
+export interface ActiveSessionSnapshot {
+  sessionId: string;
+  gameId: string;
+  gameName: string;
+  pid: number;
+  exePath: string;
+  startedAt: string;
+  durationS: number;
+  activeS: number;
+  isAfk: boolean;
+  isForeground: boolean;
+  todayPlaytimeS: number;
+  allTimePlaytimeS: number;
+  globalTodayPlaytimeS: number;
+  globalAllTimePlaytimeS: number;
+  presentmonActive: boolean;
+  liveFps: number | null;
+  liveFpsLow1: number | null;
+  liveFrametimeMs: number | null;
+  liveSensors: SensorReading;
+}
+
+export interface SessionRecord {
+  id: string;
+  gameId: string;
+  gameName: string;
+  startedAt: string;
+  endedAt: string | null;
+  durationS: number;
+  activeS: number;
+  fpsAvg: number | null;
+  fpsMin: number | null;
+  fpsMax: number | null;
+  fpsLow1: number | null;
+  fpsLow01: number | null;
+  cpuAvg: number | null;
+  cpuMax: number | null;
+  gpuAvg: number | null;
+  gpuMax: number | null;
+  cpuTempMax: number | null;
+  gpuTempMax: number | null;
+  ramMax: number | null;
+  gameRamMax: number | null;
+  vramMax: number | null;
+  resolution: string | null;
+  refreshHz: number | null;
+}
+
+export interface SampleRecord {
+  ts: string;
+  fps: number | null;
+  frametimeMs: number | null;
+  cpuUsage: number | null;
+  cpuTemp: number | null;
+  cpuClockMhz: number | null;
+  cpuPerCoreUsage?: number[];
+  gpuUsage: number | null;
+  gpuTemp: number | null;
+  gpuClockMhz: number | null;
+  vramUsedMb: number | null;
+  ramUsedMb: number | null;
+  gameRamUsedMb: number | null;
+  isAfk: boolean;
+}
+
+export interface SyncStatus {
+  enabled: boolean;
+  supabaseUrl: string | null;
+  accountId: string | null;
+  deviceId: string;
+  deviceName: string;
+  syncCodeDisplay: string | null;
+  lastSyncAt: string | null;
+  pendingCount: number;
+}
+
+export interface SyncResult {
+  uploadedGames: number;
+  uploadedSessions: number;
+  mergedGames: number;
+  mergedSessions: number;
+  serverTime: string;
+}
+
+export interface MergeSummary {
+  gamesMerged: number;
+  sessionsMerged: number;
+  samplesMerged: number;
+}
+
+export interface PermissionStatus {
+  inPerfLogUsers: boolean;
+  isElevated: boolean;
+  sensorTaskInstalled: boolean;
+  canInstallSensorService: boolean;
+  sensorPipeActive: boolean;
+}
+
+export interface OverlayConfig {
+  enabled: boolean;
+  position: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  offsetX: number;
+  offsetY: number;
+  fontSize: number;
+  fontFamily: string;
+  showBackground: boolean;
+  showFrametimeGraph: boolean;
+  playtimeMode: "both" | "today" | "all_time" | "off";
+  playtimeScope: "game" | "all";
+  customGpuLabel: string;
+  customCpuLabel: string;
+  showGpu: boolean;
+  showGpuUsage: boolean;
+  showGpuTemp: boolean;
+  showGpuVram: boolean;
+  showGpuClock: boolean;
+  showCpu: boolean;
+  showCpuUsage: boolean;
+  showCpuTemp: boolean;
+  showCpuClock: boolean;
+  showCpuCores: boolean;
+  showRam: boolean;
+  showRamGame: boolean;
+  showRamSystem: boolean;
+  showFps: boolean;
+  showFpsLow1: boolean;
+  showFpsFrametime: boolean;
+}
+
+export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
+  enabled: true,
+  position: "top-left",
+  offsetX: 16,
+  offsetY: 16,
+  fontSize: 13,
+  fontFamily: "Segoe UI",
+  showBackground: true,
+  showFrametimeGraph: true,
+  playtimeMode: "both",
+  playtimeScope: "game",
+  customGpuLabel: "",
+  customCpuLabel: "",
+  showGpu: true,
+  showGpuUsage: true,
+  showGpuTemp: true,
+  showGpuVram: true,
+  showGpuClock: true,
+  showCpu: true,
+  showCpuUsage: true,
+  showCpuTemp: true,
+  showCpuClock: true,
+  showCpuCores: false,
+  showRam: true,
+  showRamGame: true,
+  showRamSystem: true,
+  showFps: true,
+  showFpsLow1: true,
+  showFpsFrametime: true,
+};
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  language: "auto",
+  theme: "system",
+  afkThresholdMinutes: 5,
+  sampleRetentionDays: 14,
+  startMinimized: true,
+  activePlaytimePrimary: true,
+};
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx >= 3 ? 2 : idx >= 2 ? 1 : 0)} ${units[idx]}`;
+}
+
+export function formatPlaytime(seconds: number): string {
+  if (!seconds || seconds <= 0) return "0S";
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  const parts: string[] = [];
+  if (d > 0) parts.push(`${d}D`);
+  if (d > 0 || h > 0) parts.push(`${h}H`);
+  if (d > 0 || h > 0 || m > 0) parts.push(`${String(m).padStart(parts.length > 0 ? 2 : 1, "0")}M`);
+  parts.push(`${String(s).padStart(parts.length > 0 ? 2 : 1, "0")}S`);
+  return parts.join(" ");
+}
+
+export async function getAppInfo(): Promise<AppInfo> {
+  if (!isTauriRuntime()) {
+    return { name: "IGT: In Game Tracker", version: "0.1.0", phase: "Phase 1 (Browser Preview)" };
+  }
+  return invoke<AppInfo>("get_app_info");
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  if (!isTauriRuntime()) {
+    const raw = localStorage.getItem("igt_settings");
+    return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
+  }
+  return invoke<AppSettings>("get_settings");
+}
+
+export async function saveSettings(settings: AppSettings): Promise<void> {
+  if (!isTauriRuntime()) {
+    localStorage.setItem("igt_settings", JSON.stringify(settings));
+    return;
+  }
+  return invoke<void>("save_settings", { settings });
+}
+
+export async function getDbStatus(): Promise<DbStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      dbPath: "%APPDATA%\\IGT\\igt.db (preview)",
+      schemaVersion: 1,
+      gamesCount: 0,
+      sessionsCount: 0,
+      samplesCount: 0,
+    };
+  }
+  return invoke<DbStatus>("get_db_status");
+}
+
+export async function getAutostartEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return isEnabled();
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  if (enabled) {
+    await enable();
+  } else {
+    await disable();
+  }
+}
+
+export async function scanLibraries(): Promise<ScanSummary> {
+  if (!isTauriRuntime()) {
+    return { totalFound: 0, added: 0, updated: 0, markedUninstalled: 0 };
+  }
+  return invoke<ScanSummary>("scan_libraries");
+}
+
+export async function listGames(includeHidden: boolean): Promise<GameRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<GameRecord[]>("list_games", { includeHidden });
+}
+
+export async function addManualGame(name: string, exePath: string): Promise<string> {
+  if (!isTauriRuntime()) return "preview-id";
+  return invoke<string>("add_manual_game", { name, exePath });
+}
+
+export async function toggleGameFlag(
+  gameId: string,
+  flag: "favorite" | "hidden" | "excluded",
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("toggle_game_flag", { gameId, flag });
+}
+
+export async function deleteGame(gameId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("delete_game", { gameId });
+}
+
+export async function getDashboardStats(includeHidden: boolean): Promise<DashboardStats> {
+  if (!isTauriRuntime()) {
+    return {
+      totalGames: 0,
+      installedGames: 0,
+      notInstalledGames: 0,
+      hiddenGames: 0,
+      favoriteGames: 0,
+      playedGames: 0,
+      notPlayedGames: 0,
+      totalInstallSize: 0,
+      totalPlaytimeS: 0,
+      avgPlaytimeS: 0,
+      byStore: [],
+      topPlaytime: [],
+      totalSessions: 0,
+      avgSessionS: 0,
+      longestSessionS: 0,
+      longestSessionGame: null,
+      avgFps: null,
+      avgFpsLow1: null,
+      peakGpuTemp: null,
+      peakCpuTemp: null,
+      dailyActivity: [],
+    };
+  }
+  return invoke<DashboardStats>("get_dashboard_stats", { includeHidden });
+}
+
+export async function detectHardware(): Promise<HardwareSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<HardwareSnapshot>("detect_hardware");
+}
+
+export async function pickExecutableFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "Executable", extensions: ["exe"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function getActiveSession(): Promise<ActiveSessionSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ActiveSessionSnapshot | null>("get_active_session");
+}
+
+export async function listRecentSessions(limit = 15): Promise<SessionRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SessionRecord[]>("list_recent_sessions", { limit });
+}
+
+export async function listGameSessions(gameId: string, limit = 50): Promise<SessionRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SessionRecord[]>("list_game_sessions", { gameId, limit });
+}
+
+export async function onSessionUpdate(
+  cb: (snap: ActiveSessionSnapshot) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => { };
+  return listen<ActiveSessionSnapshot>("session-update", (e) => cb(e.payload));
+}
+
+export async function onSessionEnded(cb: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => { };
+  return listen("session-ended", () => cb());
+}
+
+export async function getSessionSamples(sessionId: string): Promise<SampleRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SampleRecord[]>("get_session_samples", { sessionId });
+}
+
+export async function getLiveSensors(): Promise<SensorReading | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SensorReading>("get_live_sensors");
+}
+
+export async function getRecorderCapabilities(): Promise<RecorderCapabilities | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<RecorderCapabilities>("get_recorder_capabilities");
+}
+
+export async function getSyncStatus(): Promise<SyncStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SyncStatus>("get_sync_status");
+}
+
+export async function setSupabaseUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("set_supabase_url", { url });
+}
+
+export async function enableCloudSync(): Promise<SyncStatus> {
+  return invoke<SyncStatus>("enable_cloud_sync");
+}
+
+export async function restoreWithCode(syncCode: string): Promise<SyncResult> {
+  return invoke<SyncResult>("restore_with_code", { syncCode });
+}
+
+export async function syncNow(): Promise<SyncResult> {
+  return invoke<SyncResult>("sync_now");
+}
+
+export async function rotateSyncCode(): Promise<string> {
+  return invoke<string>("rotate_sync_code");
+}
+
+export async function deleteCloudData(): Promise<void> {
+  return invoke<void>("delete_cloud_data");
+}
+
+export async function pickBackupSavePath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const dest = await save({
+    defaultPath: `igt_backup_${new Date().toISOString().slice(0, 10)}.igtbackup`,
+    filters: [{ name: "IGT Backup", extensions: ["igtbackup"] }],
+  });
+  return typeof dest === "string" ? dest : null;
+}
+
+export async function pickBackupOpenPath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const src = await open({
+    multiple: false,
+    filters: [{ name: "IGT Backup", extensions: ["igtbackup"] }],
+  });
+  return typeof src === "string" ? src : null;
+}
+
+export async function exportLocalBackup(destPath: string): Promise<number> {
+  return invoke<number>("export_local_backup", { destPath });
+}
+
+export async function importLocalBackup(srcPath: string): Promise<MergeSummary> {
+  return invoke<MergeSummary>("import_local_backup", { srcPath });
+}
+
+export async function checkPermissions(): Promise<PermissionStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<PermissionStatus>("check_permissions");
+}
+
+export async function setupPermissions(): Promise<void> {
+  return invoke<void>("setup_permissions");
+}
+
+export async function enableCpuTempService(): Promise<PermissionStatus> {
+  return invoke<PermissionStatus>("enable_cpu_temp_service");
+}
+
+export async function disableCpuTempService(): Promise<PermissionStatus> {
+  return invoke<PermissionStatus>("disable_cpu_temp_service");
+}
+
+export async function checkForAppUpdate(): Promise<{ available: boolean; version?: string }> {
+  if (!isTauriRuntime()) return { available: false };
+  const update = await check();
+  if (!update) return { available: false };
+  await update.downloadAndInstall();
+  return { available: true, version: update.version };
+}
+
+export async function getOverlayConfig(): Promise<OverlayConfig> {
+  if (!isTauriRuntime()) return DEFAULT_OVERLAY_CONFIG;
+  return invoke<OverlayConfig>("get_overlay_config");
+}
+
+export async function saveOverlayConfig(config: OverlayConfig): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("save_overlay_config", { config });
+}
+
+export async function setOverlayPreview(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("set_overlay_preview", { enabled });
+}
+
+export async function setGameCompleted(
+  gameId: string,
+  completed: boolean,
+): Promise<CompletionInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<CompletionInfo>("set_game_completed", { gameId, completed });
+}
+
+export async function showGameCelebration(gameId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("show_game_celebration", { gameId });
+}
+
+export async function setCelebrationPreview(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("set_celebration_preview", { enabled });
+}
+
+export async function getGlobalPlaytime(): Promise<[number, number]> {
+  if (!isTauriRuntime()) return [0, 0];
+  return invoke<[number, number]>("get_global_playtime");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke<void>("open_external_url", { url });
+}
+
+export async function launchGame(gameId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("launch_game", { gameId });
+}
+
+export async function onOverlayConfigUpdate(
+  cb: (cfg: OverlayConfig) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<OverlayConfig>("overlay-config-update", (e) => cb(e.payload));
+}
