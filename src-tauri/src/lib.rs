@@ -2,7 +2,9 @@ mod backup;
 mod celebration_overlay;
 mod commands;
 mod db;
+mod db_sync;
 mod hardware;
+mod logging;
 mod native_overlay;
 mod overlay;
 mod permissions;
@@ -10,6 +12,7 @@ mod recorder;
 mod scanner;
 mod sensors;
 mod sync;
+mod video_recorder;
 mod watcher;
 
 use db::Database;
@@ -54,9 +57,66 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(windows)]
+fn show_fatal_startup_dialog(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let title_w: Vec<u16> = OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg_w: Vec<u16> = OsStr::new(message)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_fatal_startup_dialog(title: &str, message: &str) {
+    eprintln!("{}: {}", title, message);
+}
+
+/// Reads the optional NSIS installer preference `HKLM\Software\igt\In Game Tracker\InstallCpuHelper`.
+/// If the user explicitly unchecked the CPU Temp Helper during installation (`"0"`), default to `false`
+/// on first launch so strict anti-cheat gamers stay protected out of the box.
+#[cfg(windows)]
+fn installer_cpu_helper_default() -> bool {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"Software\igt\In Game Tracker")
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("InstallCpuHelper").ok())
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn installer_cpu_helper_default() -> bool {
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Resolve `%APPDATA%\ingametracker` early so rotating file logging captures startup diagnostics too
+    let early_app_data = std::env::var_os("APPDATA").map(|p| std::path::PathBuf::from(p).join("ingametracker"));
+    let log_path = logging::init_logging(early_app_data.as_deref());
+    log::info!(
+        "Starting In Game Tracker v{} (log: {:?})",
+        env!("CARGO_PKG_VERSION"),
+        log_path
+    );
 
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
 
@@ -77,6 +137,9 @@ pub fn run() {
                         match shortcut.key {
                             Code::KeyF => overlay::toggle_overlay_hotkey(app),
                             Code::KeyC => overlay::trigger_celebration_hotkey(app),
+                            Code::KeyB => {
+                                app.state::<Arc<WatcherState>>().request_benchmark_toggle();
+                            }
                             _ => {}
                         }
                     }
@@ -84,13 +147,35 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
-            let roaming_dir = app
-                .path()
-                .data_dir()
-                .expect("failed to resolve roaming AppData dir");
+            let roaming_dir = match app.path().data_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let msg = format!(
+                        "In Game Tracker could not resolve your Windows AppData folder.\n\nDetails: {}",
+                        err
+                    );
+                    log::error!("{}", msg);
+                    show_fatal_startup_dialog("In Game Tracker — Startup Error", &msg);
+                    return Err(err.into());
+                }
+            };
             let app_data_dir = roaming_dir.join("ingametracker");
 
-            let database = Database::open(&app_data_dir).expect("failed to open SQLite database");
+            let database = match Database::open(&app_data_dir) {
+                Ok(db) => db,
+                Err(err) => {
+                    let db_file = app_data_dir.join("igt.db");
+                    let msg = format!(
+                        "In Game Tracker could not open its local database:\n{}\n\nCause: {}\n\nMake sure no other process has the file locked and that you have write permission. Diagnostic logs are saved in:\n{}",
+                        db_file.display(),
+                        err,
+                        app_data_dir.join("logs").display()
+                    );
+                    log::error!("Database::open failed: {}", err);
+                    show_fatal_startup_dialog("In Game Tracker — Database Error", &msg);
+                    return Err(err.into());
+                }
+            };
 
             if let Ok(recovered) = database.recover_orphaned_sessions() {
                 if recovered > 0 {
@@ -109,9 +194,18 @@ pub fn run() {
                 log::warn!("Failed to persist hardware profile: {}", err);
             }
 
+            let cpu_sensor_enabled = database
+                .get_setting_raw("cpu_sensor_enabled")
+                .ok()
+                .flatten()
+                .map(|v| v != "false")
+                .unwrap_or_else(installer_cpu_helper_default);
+
             app.manage(database);
             app.manage(Arc::new(WatcherState::default()));
-            app.manage(Arc::new(Mutex::new(SensorHub::new())));
+            app.manage(Arc::new(Mutex::new(SensorHub::new_with_sidecar(
+                cpu_sensor_enabled,
+            ))));
             app.manage(OverlayState::new(hw));
             app.manage(AppQuitFlag::default());
 
@@ -127,6 +221,11 @@ pub fn run() {
                 Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyC);
             if let Err(err) = app.global_shortcut().register(celebrate_shortcut) {
                 log::warn!("Failed to register global hotkey Ctrl+Shift+C: {}", err);
+            }
+            let benchmark_shortcut =
+                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyB);
+            if let Err(err) = app.global_shortcut().register(benchmark_shortcut) {
+                log::warn!("Failed to register global hotkey Ctrl+Shift+B: {}", err);
             }
 
             let delay = if start_minimized {
@@ -221,6 +320,13 @@ pub fn run() {
             commands::save_overlay_config,
             commands::set_overlay_preview,
             commands::set_game_completed,
+            commands::list_benchmarks,
+            commands::delete_benchmark,
+            commands::save_csv_file,
+            commands::save_png_file,
+            commands::fetch_image_data_url,
+            commands::open_benchmark_video,
+            commands::reveal_benchmark_video,
             commands::show_game_celebration,
             commands::set_celebration_preview,
             commands::get_global_playtime,

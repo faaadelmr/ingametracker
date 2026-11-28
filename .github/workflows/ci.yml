@@ -21,17 +21,45 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Verify i18n locale parity (en.json <-> id.json)
+        run: npm run check:i18n
+
       - name: Typecheck & build frontend
         run: npm run build
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
-      - name: Cargo check & test
+      - name: Cargo clippy (zero warnings)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Cargo test
         working-directory: src-tauri
         run: cargo test
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build C# sensor helper sidecar
+        run: dotnet build sensor-helper/IgtSensor.csproj -c Release
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Typecheck Supabase Edge Functions
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -Path "supabase/functions" -Filter "*.ts" | Select-Object -ExpandProperty FullName
+          deno check @files

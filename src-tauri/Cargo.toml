@@ -1,6 +1,6 @@
 [package]
 name = "igt"
-version = "0.1.0"
+version = "0.2.0"
 description = "In Game Tracker"
 authors = ["IGT Contributors"]
 license = "GPL-3.0-only"
@@ -26,8 +26,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
-log = "0.4"
-env_logger = "0.11"
+log = { version = "0.4", features = ["std"] }
 walkdir = "2"
 sha2 = "0.10"
 hex = "0.4"
@@ -40,14 +39,27 @@ flate2 = "1"
 winreg = "0.55"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_XboxController",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+env_logger = "0.11"
