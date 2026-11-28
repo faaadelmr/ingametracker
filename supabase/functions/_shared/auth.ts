@@ -74,11 +74,13 @@ export async function sha256Hex(input: string): Promise<string> {
 }
 
 export function getClientIp(req: Request): string {
-  return (
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+  // Prefer edge-injected headers (Cloudflare / Supabase reverse proxy) over raw client XFF
+  const candidate =
     req.headers.get("cf-connecting-ip") ||
-    "unknown"
-  );
+    req.headers.get("x-real-ip") ||
+    req.headers.get("x-forwarded-for")?.split(",").at(-1) ||
+    "unknown";
+  return candidate.trim().slice(0, 64) || "unknown";
 }
 
 export async function checkRateLimit(
@@ -97,6 +99,17 @@ export async function checkRateLimit(
     supabase.from("rate_limits").delete().lt("window_start", cutoff).then(() => {});
   }
 
+  // Atomic Postgres RPC (zero read-modify-write race condition under concurrency)
+  const { data: rpcAllowed, error: rpcErr } = await supabase.rpc("check_rate_limit", {
+    p_key: key,
+    p_max_requests: maxRequests,
+    p_window_seconds: windowSeconds,
+  });
+  if (!rpcErr && typeof rpcAllowed === "boolean") {
+    return rpcAllowed;
+  }
+
+  // Safe fallback if Edge Function is deployed slightly before migration runs
   const { data } = await supabase
     .from("rate_limits")
     .select("count, window_start")

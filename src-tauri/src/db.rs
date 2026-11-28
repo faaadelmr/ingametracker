@@ -17,7 +17,7 @@ pub enum DbError {
 }
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     path: PathBuf,
 }
 
@@ -89,6 +89,40 @@ pub struct CompletionInfo {
     pub sessions_count: i64,
     pub first_played_at: Option<String>,
     pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkRecord {
+    pub id: String,
+    pub game_id: String,
+    pub game_name: String,
+    pub started_at: String,
+    pub duration_s: i64,
+    pub graphics_api: Option<String>,
+    pub resolution: Option<String>,
+    pub cpu_name: Option<String>,
+    pub gpu_name: Option<String>,
+    pub fps_avg: Option<f64>,
+    pub fps_min: Option<f64>,
+    pub fps_max: Option<f64>,
+    pub fps_low1: Option<f64>,
+    pub fps_low01: Option<f64>,
+    pub frametime_avg_ms: Option<f64>,
+    pub cpu_temp_avg: Option<f64>,
+    pub cpu_temp_max: Option<f64>,
+    pub gpu_temp_avg: Option<f64>,
+    pub gpu_temp_max: Option<f64>,
+    pub cpu_power_avg: Option<f64>,
+    pub gpu_power_avg: Option<f64>,
+    pub vram_max_mb: Option<f64>,
+    pub game_ram_max_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sys_ram_max_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,6 +231,8 @@ pub struct SessionRecord {
     pub gpu_max: Option<f64>,
     pub cpu_temp_max: Option<f64>,
     pub gpu_temp_max: Option<f64>,
+    pub cpu_power_avg: Option<f64>,
+    pub gpu_power_avg: Option<f64>,
     pub ram_max: Option<f64>,
     pub game_ram_max: Option<f64>,
     pub vram_max: Option<f64>,
@@ -217,6 +253,8 @@ pub struct SessionStats {
     pub gpu_max: Option<f64>,
     pub cpu_temp_max: Option<f64>,
     pub gpu_temp_max: Option<f64>,
+    pub cpu_power_avg: Option<f64>,
+    pub gpu_power_avg: Option<f64>,
     pub ram_max: Option<f64>,
     pub game_ram_max: Option<f64>,
     pub vram_max: Option<f64>,
@@ -231,9 +269,11 @@ pub struct SampleInput {
     pub cpu_usage: Option<f64>,
     pub cpu_temp: Option<f64>,
     pub cpu_clock_mhz: Option<f64>,
+    pub cpu_power_w: Option<f64>,
     pub gpu_usage: Option<f64>,
     pub gpu_temp: Option<f64>,
     pub gpu_clock_mhz: Option<f64>,
+    pub gpu_power_w: Option<f64>,
     pub vram_used_mb: Option<f64>,
     pub ram_used_mb: Option<f64>,
     pub game_ram_used_mb: Option<f64>,
@@ -249,9 +289,11 @@ pub struct SampleRecord {
     pub cpu_usage: Option<f64>,
     pub cpu_temp: Option<f64>,
     pub cpu_clock_mhz: Option<f64>,
+    pub cpu_power_w: Option<f64>,
     pub gpu_usage: Option<f64>,
     pub gpu_temp: Option<f64>,
     pub gpu_clock_mhz: Option<f64>,
+    pub gpu_power_w: Option<f64>,
     pub vram_used_mb: Option<f64>,
     pub ram_used_mb: Option<f64>,
     pub game_ram_used_mb: Option<f64>,
@@ -277,6 +319,8 @@ pub struct OutboundGame {
     pub install_size: i64,
     pub is_favorite: bool,
     pub is_hidden: bool,
+    pub is_completed: bool,
+    pub completed_at: Option<String>,
     pub cover_url: Option<String>,
     pub updated_at: String,
 }
@@ -302,6 +346,8 @@ pub struct OutboundSession {
     pub gpu_max: Option<f64>,
     pub cpu_temp_max: Option<f64>,
     pub gpu_temp_max: Option<f64>,
+    pub cpu_power_avg: Option<f64>,
+    pub gpu_power_avg: Option<f64>,
     pub ram_max: Option<f64>,
     pub game_ram_max: Option<f64>,
     pub vram_max: Option<f64>,
@@ -315,6 +361,8 @@ pub struct OutboundSyncPayload {
     pub hardware_profiles: Vec<HardwareProfileRecord>,
     pub games: Vec<OutboundGame>,
     pub sessions: Vec<OutboundSession>,
+    pub benchmarks: Vec<BenchmarkRecord>,
+    pub download: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -343,6 +391,10 @@ pub struct RemoteGame {
     pub install_size: Option<i64>,
     pub is_favorite: Option<bool>,
     pub is_hidden: Option<bool>,
+    #[serde(default)]
+    pub is_completed: Option<bool>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
     pub cover_url: Option<String>,
     pub updated_at: String,
 }
@@ -367,11 +419,42 @@ pub struct RemoteSession {
     pub gpu_max: Option<f64>,
     pub cpu_temp_max: Option<f64>,
     pub gpu_temp_max: Option<f64>,
+    #[serde(default)]
+    pub cpu_power_avg: Option<f64>,
+    #[serde(default)]
+    pub gpu_power_avg: Option<f64>,
     pub ram_max: Option<f64>,
     pub game_ram_max: Option<f64>,
     pub vram_max: Option<f64>,
     pub resolution: Option<String>,
     pub refresh_hz: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteBenchmark {
+    pub id: String,
+    pub game_id: String,
+    pub game_name: String,
+    pub started_at: String,
+    pub duration_s: i64,
+    pub graphics_api: Option<String>,
+    pub resolution: Option<String>,
+    pub cpu_name: Option<String>,
+    pub gpu_name: Option<String>,
+    pub fps_avg: Option<f64>,
+    pub fps_min: Option<f64>,
+    pub fps_max: Option<f64>,
+    pub fps_low1: Option<f64>,
+    pub fps_low01: Option<f64>,
+    pub frametime_avg_ms: Option<f64>,
+    pub cpu_temp_avg: Option<f64>,
+    pub cpu_temp_max: Option<f64>,
+    pub gpu_temp_avg: Option<f64>,
+    pub gpu_temp_max: Option<f64>,
+    pub cpu_power_avg: Option<f64>,
+    pub gpu_power_avg: Option<f64>,
+    pub vram_max_mb: Option<f64>,
+    pub game_ram_max_mb: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -381,6 +464,8 @@ pub struct RemoteSyncPayload {
     pub hardware_profiles: Vec<RemoteProfile>,
     pub games: Vec<RemoteGame>,
     pub sessions: Vec<RemoteSession>,
+    #[serde(default)]
+    pub benchmarks: Vec<RemoteBenchmark>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -391,7 +476,7 @@ pub struct MergeSummary {
     pub samples_merged: usize,
 }
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 8;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -565,6 +650,91 @@ impl Database {
                 [],
             );
             let _ = conn.execute("ALTER TABLE games ADD COLUMN completed_at TEXT", []);
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '3')",
+                [],
+            )?;
+        }
+
+        if current_version < 4 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS benchmarks (
+                    id TEXT PRIMARY KEY,
+                    game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                    game_name TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    duration_s INTEGER NOT NULL,
+                    graphics_api TEXT,
+                    resolution TEXT,
+                    cpu_name TEXT,
+                    gpu_name TEXT,
+                    fps_avg REAL,
+                    fps_min REAL,
+                    fps_max REAL,
+                    fps_low1 REAL,
+                    fps_low01 REAL,
+                    frametime_avg_ms REAL,
+                    cpu_temp_avg REAL,
+                    cpu_temp_max REAL,
+                    gpu_temp_avg REAL,
+                    gpu_temp_max REAL,
+                    cpu_power_avg REAL,
+                    gpu_power_avg REAL,
+                    vram_max_mb REAL,
+                    game_ram_max_mb REAL,
+                    synced_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_benchmarks_started ON benchmarks(started_at DESC);",
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '4')",
+                [],
+            )?;
+        }
+
+        if current_version < 5 {
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN synced_at TEXT", []);
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '5')",
+                [],
+            )?;
+        }
+
+        if current_version < 6 {
+            let _ = conn.execute("ALTER TABLE sessions ADD COLUMN cpu_power_avg REAL", []);
+            let _ = conn.execute("ALTER TABLE sessions ADD COLUMN gpu_power_avg REAL", []);
+            let _ = conn.execute("ALTER TABLE samples ADD COLUMN cpu_power_w REAL", []);
+            let _ = conn.execute("ALTER TABLE samples ADD COLUMN gpu_power_w REAL", []);
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN samples_json TEXT", []);
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN video_path TEXT", []);
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '6')",
+                [],
+            )?;
+        }
+
+        if current_version < 7 {
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN sys_ram_max_mb REAL", []);
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '7')",
+                [],
+            )?;
+        }
+
+        if current_version < 8 {
+            // Backfill sys_ram_max_mb on legacy benchmarks from the closest recorded session of the same game
+            let _ = conn.execute(
+                "UPDATE benchmarks
+                 SET sys_ram_max_mb = (
+                     SELECT s.ram_max
+                     FROM sessions s
+                     WHERE s.game_id = benchmarks.game_id AND s.ram_max IS NOT NULL
+                     ORDER BY ABS(strftime('%s', s.started_at) - strftime('%s', benchmarks.started_at)) ASC
+                     LIMIT 1
+                 )
+                 WHERE sys_ram_max_mb IS NULL",
+                [],
+            );
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
                 params![SCHEMA_VERSION.to_string()],
@@ -1000,6 +1170,110 @@ impl Database {
         Ok(info)
     }
 
+    pub fn insert_benchmark(&self, b: &BenchmarkRecord) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO benchmarks (
+                id, game_id, game_name, started_at, duration_s,
+                graphics_api, resolution, cpu_name, gpu_name,
+                fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                samples_json, video_path
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24,
+                ?25, ?26
+            )",
+            params![
+                b.id,
+                b.game_id,
+                b.game_name,
+                b.started_at,
+                b.duration_s,
+                b.graphics_api,
+                b.resolution,
+                b.cpu_name,
+                b.gpu_name,
+                b.fps_avg,
+                b.fps_min,
+                b.fps_max,
+                b.fps_low1,
+                b.fps_low01,
+                b.frametime_avg_ms,
+                b.cpu_temp_avg,
+                b.cpu_temp_max,
+                b.gpu_temp_avg,
+                b.gpu_temp_max,
+                b.cpu_power_avg,
+                b.gpu_power_avg,
+                b.vram_max_mb,
+                b.game_ram_max_mb,
+                b.sys_ram_max_mb,
+                b.samples_json,
+                b.video_path,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_benchmarks(&self, limit: usize) -> Result<Vec<BenchmarkRecord>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, game_id, game_name, started_at, duration_s,
+                    graphics_api, resolution, cpu_name, gpu_name,
+                    fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                    cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                    cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                    samples_json, video_path
+             FROM benchmarks
+             ORDER BY started_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok(BenchmarkRecord {
+                    id: row.get(0)?,
+                    game_id: row.get(1)?,
+                    game_name: row.get(2)?,
+                    started_at: row.get(3)?,
+                    duration_s: row.get(4)?,
+                    graphics_api: row.get(5)?,
+                    resolution: row.get(6)?,
+                    cpu_name: row.get(7)?,
+                    gpu_name: row.get(8)?,
+                    fps_avg: row.get(9)?,
+                    fps_min: row.get(10)?,
+                    fps_max: row.get(11)?,
+                    fps_low1: row.get(12)?,
+                    fps_low01: row.get(13)?,
+                    frametime_avg_ms: row.get(14)?,
+                    cpu_temp_avg: row.get(15)?,
+                    cpu_temp_max: row.get(16)?,
+                    gpu_temp_avg: row.get(17)?,
+                    gpu_temp_max: row.get(18)?,
+                    cpu_power_avg: row.get(19)?,
+                    gpu_power_avg: row.get(20)?,
+                    vram_max_mb: row.get(21)?,
+                    game_ram_max_mb: row.get(22)?,
+                    sys_ram_max_mb: row.get(23)?,
+                    samples_json: row.get(24)?,
+                    video_path: row.get(25)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_benchmark(&self, id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute("DELETE FROM benchmarks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn delete_game(&self, game_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute("DELETE FROM games WHERE id = ?1", params![game_id])?;
@@ -1405,10 +1679,10 @@ impl Database {
             let mut stmt = tx.prepare(
                 "INSERT INTO samples (
                     session_id, ts, fps, frametime_ms,
-                    cpu_usage, cpu_temp, cpu_clock_mhz,
-                    gpu_usage, gpu_temp, gpu_clock_mhz,
+                    cpu_usage, cpu_temp, cpu_clock_mhz, cpu_power_w,
+                    gpu_usage, gpu_temp, gpu_clock_mhz, gpu_power_w,
                     vram_used_mb, ram_used_mb, game_ram_used_mb, is_afk
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?;
             for s in samples {
                 stmt.execute(params![
@@ -1419,9 +1693,11 @@ impl Database {
                     s.cpu_usage,
                     s.cpu_temp,
                     s.cpu_clock_mhz,
+                    s.cpu_power_w,
                     s.gpu_usage,
                     s.gpu_temp,
                     s.gpu_clock_mhz,
+                    s.gpu_power_w,
                     s.vram_used_mb,
                     s.ram_used_mb,
                     s.game_ram_used_mb,
@@ -1436,8 +1712,9 @@ impl Database {
     pub fn get_session_samples(&self, session_id: &str) -> Result<Vec<SampleRecord>, DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT ts, fps, frametime_ms, cpu_usage, cpu_temp, cpu_clock_mhz,
-                    gpu_usage, gpu_temp, gpu_clock_mhz, vram_used_mb, ram_used_mb, game_ram_used_mb, is_afk
+            "SELECT ts, fps, frametime_ms, cpu_usage, cpu_temp, cpu_clock_mhz, cpu_power_w,
+                    gpu_usage, gpu_temp, gpu_clock_mhz, gpu_power_w,
+                    vram_used_mb, ram_used_mb, game_ram_used_mb, is_afk
              FROM samples
              WHERE session_id = ?1
              ORDER BY id ASC",
@@ -1451,13 +1728,15 @@ impl Database {
                     cpu_usage: row.get(3)?,
                     cpu_temp: row.get(4)?,
                     cpu_clock_mhz: row.get(5)?,
-                    gpu_usage: row.get(6)?,
-                    gpu_temp: row.get(7)?,
-                    gpu_clock_mhz: row.get(8)?,
-                    vram_used_mb: row.get(9)?,
-                    ram_used_mb: row.get(10)?,
-                    game_ram_used_mb: row.get(11)?,
-                    is_afk: row.get::<_, i64>(12)? != 0,
+                    cpu_power_w: row.get(6)?,
+                    gpu_usage: row.get(7)?,
+                    gpu_temp: row.get(8)?,
+                    gpu_clock_mhz: row.get(9)?,
+                    gpu_power_w: row.get(10)?,
+                    vram_used_mb: row.get(11)?,
+                    ram_used_mb: row.get(12)?,
+                    game_ram_used_mb: row.get(13)?,
+                    is_afk: row.get::<_, i64>(14)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1484,9 +1763,11 @@ impl Database {
              SET ended_at = ?1, last_heartbeat = ?1, duration_s = ?2, active_s = ?3,
                  fps_avg = ?4, fps_min = ?5, fps_max = ?6, fps_low1 = ?7, fps_low01 = ?8,
                  cpu_avg = ?9, cpu_max = ?10, gpu_avg = ?11, gpu_max = ?12,
-                 cpu_temp_max = ?13, gpu_temp_max = ?14, ram_max = ?15, game_ram_max = ?16, vram_max = ?17,
+                 cpu_temp_max = ?13, gpu_temp_max = ?14,
+                 cpu_power_avg = ?15, gpu_power_avg = ?16,
+                 ram_max = ?17, game_ram_max = ?18, vram_max = ?19,
                  synced_at = NULL
-             WHERE id = ?18",
+             WHERE id = ?20",
             params![
                 now,
                 duration_s,
@@ -1502,6 +1783,8 @@ impl Database {
                 st.gpu_max,
                 st.cpu_temp_max,
                 st.gpu_temp_max,
+                st.cpu_power_avg,
+                st.gpu_power_avg,
                 st.ram_max,
                 st.game_ram_max,
                 st.vram_max,
@@ -1645,7 +1928,8 @@ impl Database {
             "SELECT s.id, s.game_id, g.name, s.started_at, s.ended_at, s.duration_s, s.active_s,
                     s.fps_avg, s.fps_min, s.fps_max, s.fps_low1, s.fps_low01,
                     s.cpu_avg, s.cpu_max, s.gpu_avg, s.gpu_max,
-                    s.cpu_temp_max, s.gpu_temp_max, s.ram_max, s.game_ram_max, s.vram_max,
+                    s.cpu_temp_max, s.gpu_temp_max, s.cpu_power_avg, s.gpu_power_avg,
+                    s.ram_max, s.game_ram_max, s.vram_max,
                     s.resolution, s.refresh_hz
              FROM sessions s
              INNER JOIN games g ON g.id = s.game_id
@@ -1675,11 +1959,13 @@ impl Database {
                     gpu_max: row.get(15)?,
                     cpu_temp_max: row.get(16)?,
                     gpu_temp_max: row.get(17)?,
-                    ram_max: row.get(18)?,
-                    game_ram_max: row.get(19)?,
-                    vram_max: row.get(20)?,
-                    resolution: row.get(21)?,
-                    refresh_hz: row.get(22)?,
+                    cpu_power_avg: row.get(18)?,
+                    gpu_power_avg: row.get(19)?,
+                    ram_max: row.get(20)?,
+                    game_ram_max: row.get(21)?,
+                    vram_max: row.get(22)?,
+                    resolution: row.get(23)?,
+                    refresh_hz: row.get(24)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1696,7 +1982,8 @@ impl Database {
             "SELECT s.id, s.game_id, g.name, s.started_at, s.ended_at, s.duration_s, s.active_s,
                     s.fps_avg, s.fps_min, s.fps_max, s.fps_low1, s.fps_low01,
                     s.cpu_avg, s.cpu_max, s.gpu_avg, s.gpu_max,
-                    s.cpu_temp_max, s.gpu_temp_max, s.ram_max, s.game_ram_max, s.vram_max,
+                    s.cpu_temp_max, s.gpu_temp_max, s.cpu_power_avg, s.gpu_power_avg,
+                    s.ram_max, s.game_ram_max, s.vram_max,
                     s.resolution, s.refresh_hz
              FROM sessions s
              INNER JOIN games g ON g.id = s.game_id
@@ -1726,11 +2013,13 @@ impl Database {
                     gpu_max: row.get(15)?,
                     cpu_temp_max: row.get(16)?,
                     gpu_temp_max: row.get(17)?,
-                    ram_max: row.get(18)?,
-                    game_ram_max: row.get(19)?,
-                    vram_max: row.get(20)?,
-                    resolution: row.get(21)?,
-                    refresh_hz: row.get(22)?,
+                    cpu_power_avg: row.get(18)?,
+                    gpu_power_avg: row.get(19)?,
+                    ram_max: row.get(20)?,
+                    game_ram_max: row.get(21)?,
+                    vram_max: row.get(22)?,
+                    resolution: row.get(23)?,
+                    refresh_hz: row.get(24)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1758,313 +2047,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_sync_state(&self) -> Result<SyncStateRecord, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.query_row(
-            "SELECT account_id, device_id, device_name, sync_code_display, last_sync_at FROM sync_state WHERE id = 1",
-            [],
-            |row| {
-                Ok(SyncStateRecord {
-                    account_id: row.get(0)?,
-                    device_id: row.get(1)?,
-                    device_name: row.get(2)?,
-                    sync_code_display: row.get(3)?,
-                    last_sync_at: row.get(4)?,
-                })
-            },
-        )
-        .map_err(DbError::from)
-    }
-
-    pub fn save_sync_account(
-        &self,
-        account_id: &str,
-        sync_code_display: Option<&str>,
-    ) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE sync_state SET account_id = ?1, sync_code_display = ?2 WHERE id = 1",
-            params![account_id, sync_code_display],
-        )?;
-        Ok(())
-    }
-
-    pub fn clear_sync_account(&self) -> Result<(), DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute(
-            "UPDATE sync_state SET account_id = NULL, sync_code_display = NULL, last_sync_at = NULL WHERE id = 1",
-            [],
-        )?;
-        conn.execute("UPDATE hardware_profiles SET synced_at = NULL", [])?;
-        conn.execute("UPDATE games SET synced_at = NULL", [])?;
-        conn.execute("UPDATE sessions SET synced_at = NULL", [])?;
-        Ok(())
-    }
-
-    pub fn count_unsynced(&self) -> Result<i64, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let g: i64 = conn.query_row("SELECT COUNT(*) FROM games WHERE synced_at IS NULL", [], |r| {
-            r.get(0)
-        })?;
-        let s: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE ended_at IS NOT NULL AND synced_at IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(g + s)
-    }
-
-    pub fn get_unsynced_payload(&self) -> Result<OutboundSyncPayload, DbError> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-
-        let mut p_stmt = conn.prepare(
-            "SELECT id, cpu_name, cpu_cores, cpu_threads, gpu_name, gpu_vendor, gpu_vram_mb, gpu_driver, ram_total_mb, ram_speed_mhz, os_build, fingerprint, first_seen
-             FROM hardware_profiles WHERE synced_at IS NULL LIMIT 200",
-        )?;
-        let hardware_profiles = p_stmt
-            .query_map([], |row| {
-                Ok(HardwareProfileRecord {
-                    id: row.get(0)?,
-                    cpu_name: row.get(1)?,
-                    cpu_cores: row.get(2)?,
-                    cpu_threads: row.get(3)?,
-                    gpu_name: row.get(4)?,
-                    gpu_vendor: row.get(5)?,
-                    gpu_vram_mb: row.get(6)?,
-                    gpu_driver: row.get(7)?,
-                    ram_total_mb: row.get(8)?,
-                    ram_speed_mhz: row.get(9)?,
-                    os_build: row.get(10)?,
-                    fingerprint: row.get(11)?,
-                    first_seen: row.get(12)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut g_stmt = conn.prepare(
-            "SELECT id, source, source_id, name, install_size, is_favorite, is_hidden, cover_url, updated_at
-             FROM games WHERE synced_at IS NULL LIMIT 200",
-        )?;
-        let games = g_stmt
-            .query_map([], |row| {
-                Ok(OutboundGame {
-                    id: row.get(0)?,
-                    source: row.get(1)?,
-                    source_id: row.get(2)?,
-                    name: row.get(3)?,
-                    install_size: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                    is_favorite: row.get::<_, i64>(5)? != 0,
-                    is_hidden: row.get::<_, i64>(6)? != 0,
-                    cover_url: row.get(7)?,
-                    updated_at: row.get(8)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut s_stmt = conn.prepare(
-            "SELECT id, game_id, hardware_profile_id, started_at, ended_at, duration_s, active_s,
-                    fps_avg, fps_min, fps_max, fps_low1, fps_low01,
-                    cpu_avg, cpu_max, gpu_avg, gpu_max,
-                    cpu_temp_max, gpu_temp_max, ram_max, game_ram_max, vram_max, resolution, refresh_hz
-             FROM sessions WHERE ended_at IS NOT NULL AND synced_at IS NULL LIMIT 200",
-        )?;
-        let sessions = s_stmt
-            .query_map([], |row| {
-                Ok(OutboundSession {
-                    id: row.get(0)?,
-                    game_id: row.get(1)?,
-                    hardware_profile_id: row.get(2)?,
-                    started_at: row.get(3)?,
-                    ended_at: row.get(4)?,
-                    duration_s: row.get(5)?,
-                    active_s: row.get(6)?,
-                    fps_avg: row.get(7)?,
-                    fps_min: row.get(8)?,
-                    fps_max: row.get(9)?,
-                    fps_low1: row.get(10)?,
-                    fps_low01: row.get(11)?,
-                    cpu_avg: row.get(12)?,
-                    cpu_max: row.get(13)?,
-                    gpu_avg: row.get(14)?,
-                    gpu_max: row.get(15)?,
-                    cpu_temp_max: row.get(16)?,
-                    gpu_temp_max: row.get(17)?,
-                    ram_max: row.get(18)?,
-                    game_ram_max: row.get(19)?,
-                    vram_max: row.get(20)?,
-                    resolution: row.get(21)?,
-                    refresh_hz: row.get(22)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(OutboundSyncPayload {
-            hardware_profiles,
-            games,
-            sessions,
-        })
-    }
-
-    pub fn mark_synced(
-        &self,
-        profile_ids: &[String],
-        game_ids: &[String],
-        session_ids: &[String],
-        synced_at: &str,
-    ) -> Result<(), DbError> {
-        let mut conn = self.conn.lock().expect("db mutex poisoned");
-        let tx = conn.transaction()?;
-        for id in profile_ids {
-            tx.execute(
-                "UPDATE hardware_profiles SET synced_at = ?1 WHERE id = ?2",
-                params![synced_at, id],
-            )?;
-        }
-        for id in game_ids {
-            tx.execute(
-                "UPDATE games SET synced_at = ?1 WHERE id = ?2",
-                params![synced_at, id],
-            )?;
-        }
-        for id in session_ids {
-            tx.execute(
-                "UPDATE sessions SET synced_at = ?1 WHERE id = ?2",
-                params![synced_at, id],
-            )?;
-        }
-        tx.execute(
-            "UPDATE sync_state SET last_sync_at = ?1 WHERE id = 1",
-            params![synced_at],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn merge_remote_sync_data(
-        &self,
-        remote: &RemoteSyncPayload,
-    ) -> Result<(usize, usize), DbError> {
-        let mut conn = self.conn.lock().expect("db mutex poisoned");
-        let tx = conn.transaction()?;
-
-        for p in &remote.hardware_profiles {
-            let _ = tx.execute(
-                "INSERT OR IGNORE INTO hardware_profiles
-                 (id, cpu_name, cpu_cores, cpu_threads, gpu_name, gpu_vendor, gpu_vram_mb, gpu_driver, ram_total_mb, ram_speed_mhz, os_build, fingerprint, first_seen, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    p.id,
-                    p.cpu_name,
-                    p.cpu_cores,
-                    p.cpu_threads,
-                    p.gpu_name,
-                    p.gpu_vendor,
-                    p.gpu_vram_mb,
-                    p.gpu_driver,
-                    p.ram_total_mb,
-                    p.ram_speed_mhz,
-                    p.os_build,
-                    p.fingerprint,
-                    p.first_seen,
-                    remote.server_time
-                ],
-            );
-        }
-
-        let mut merged_games = 0usize;
-        for g in &remote.games {
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT id, updated_at FROM games WHERE id = ?1",
-                    params![g.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-
-            match existing {
-                None => {
-                    tx.execute(
-                        "INSERT INTO games (id, source, source_id, name, install_size, is_installed, is_favorite, is_hidden, cover_url, updated_at, synced_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10)",
-                        params![
-                            g.id,
-                            g.source,
-                            g.source_id,
-                            g.name,
-                            g.install_size.unwrap_or(0),
-                            if g.is_favorite.unwrap_or(false) { 1 } else { 0 },
-                            if g.is_hidden.unwrap_or(false) { 1 } else { 0 },
-                            g.cover_url,
-                            g.updated_at,
-                            remote.server_time
-                        ],
-                    )?;
-                    merged_games += 1;
-                }
-                Some((_, local_updated)) => {
-                    // Last-write-wins for user flags
-                    if g.updated_at > local_updated {
-                        tx.execute(
-                            "UPDATE games SET is_favorite = ?1, is_hidden = ?2, cover_url = COALESCE(?3, cover_url), updated_at = ?4, synced_at = ?5 WHERE id = ?6",
-                            params![
-                                if g.is_favorite.unwrap_or(false) { 1 } else { 0 },
-                                if g.is_hidden.unwrap_or(false) { 1 } else { 0 },
-                                g.cover_url,
-                                g.updated_at,
-                                remote.server_time,
-                                g.id
-                            ],
-                        )?;
-                        merged_games += 1;
-                    }
-                }
-            }
-        }
-
-        let mut merged_sessions = 0usize;
-        for s in &remote.sessions {
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO sessions
-                 (id, game_id, hardware_profile_id, started_at, ended_at, last_heartbeat, duration_s, active_s,
-                  fps_avg, fps_min, fps_max, fps_low1, fps_low01,
-                  cpu_avg, cpu_max, gpu_avg, gpu_max,
-                  cpu_temp_max, gpu_temp_max, ram_max, game_ram_max, vram_max, resolution, refresh_hz, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
-                params![
-                    s.id,
-                    s.game_id,
-                    s.hardware_profile_id,
-                    s.started_at,
-                    s.ended_at,
-                    s.duration_s,
-                    s.active_s,
-                    s.fps_avg,
-                    s.fps_min,
-                    s.fps_max,
-                    s.fps_low1,
-                    s.fps_low01,
-                    s.cpu_avg,
-                    s.cpu_max,
-                    s.gpu_avg,
-                    s.gpu_max,
-                    s.cpu_temp_max,
-                    s.gpu_temp_max,
-                    s.ram_max,
-                    s.game_ram_max,
-                    s.vram_max,
-                    s.resolution,
-                    s.refresh_hz,
-                    remote.server_time
-                ],
-            )?;
-            if inserted > 0 {
-                merged_sessions += 1;
-            }
-        }
-
-        tx.commit()?;
-        Ok((merged_games, merged_sessions))
-    }
+    // Cloud Sync methods live in `crate::db_sync` (`impl Database`).
 
     pub fn export_sqlite_snapshot(&self, dest: &Path) -> Result<(), DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -2091,7 +2074,28 @@ impl Database {
             };
 
             let bak_has_game_ram_max = bak_has_col(&conn, "sessions", "game_ram_max")?;
+            let bak_has_session_power = bak_has_col(&conn, "sessions", "cpu_power_avg")?;
             let bak_has_game_ram_sample = bak_has_col(&conn, "samples", "game_ram_used_mb")?;
+            let bak_has_sample_power = bak_has_col(&conn, "samples", "cpu_power_w")?;
+            let bak_has_completed = bak_has_col(&conn, "games", "is_completed")?;
+            let bak_has_benchmarks: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bak.sqlite_master WHERE type = 'table' AND name = 'benchmarks'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            let bak_has_bench_v6 = if bak_has_benchmarks {
+                bak_has_col(&conn, "benchmarks", "samples_json")?
+            } else {
+                false
+            };
+            let bak_has_bench_sys_ram = if bak_has_benchmarks {
+                bak_has_col(&conn, "benchmarks", "sys_ram_max_mb")?
+            } else {
+                false
+            };
 
             let tx = conn.transaction()?;
 
@@ -2104,15 +2108,21 @@ impl Database {
                  FROM bak.hardware_profiles",
                 [],
             )?;
-            let games_merged = tx.execute(
+            let completed_expr = if bak_has_completed {
+                "COALESCE(is_completed, 0), completed_at"
+            } else {
+                "0, NULL"
+            };
+            let games_sql = format!(
                 "INSERT OR IGNORE INTO games
                  (id, source, source_id, name, install_dir, install_size, is_installed,
-                  is_hidden, is_favorite, is_excluded, cover_url, updated_at, synced_at)
+                  is_hidden, is_favorite, is_excluded, is_completed, completed_at, cover_url, updated_at, synced_at)
                  SELECT id, source, source_id, name, install_dir, install_size, is_installed,
-                        is_hidden, is_favorite, is_excluded, cover_url, updated_at, synced_at
+                        is_hidden, is_favorite, is_excluded, {}, cover_url, updated_at, synced_at
                  FROM bak.games",
-                [],
-            )?;
+                completed_expr
+            );
+            let games_merged = tx.execute(&games_sql, [])?;
             tx.execute(
                 "INSERT OR IGNORE INTO game_executables (game_id, exe_path, is_primary)
                  SELECT game_id, exe_path, is_primary FROM bak.game_executables",
@@ -2124,18 +2134,25 @@ impl Database {
             } else {
                 "NULL"
             };
+            let session_power_expr = if bak_has_session_power {
+                "cpu_power_avg, gpu_power_avg"
+            } else {
+                "NULL, NULL"
+            };
             let sessions_sql = format!(
                 "INSERT OR IGNORE INTO sessions
                  (id, game_id, hardware_profile_id, started_at, ended_at, last_heartbeat,
                   duration_s, active_s, fps_avg, fps_min, fps_max, fps_low1, fps_low01,
                   cpu_avg, cpu_max, gpu_avg, gpu_max, cpu_temp_max, gpu_temp_max,
+                  cpu_power_avg, gpu_power_avg,
                   ram_max, game_ram_max, vram_max, resolution, refresh_hz, synced_at)
                  SELECT id, game_id, hardware_profile_id, started_at, ended_at, last_heartbeat,
                         duration_s, active_s, fps_avg, fps_min, fps_max, fps_low1, fps_low01,
                         cpu_avg, cpu_max, gpu_avg, gpu_max, cpu_temp_max, gpu_temp_max,
+                        {},
                         ram_max, {}, vram_max, resolution, refresh_hz, synced_at
                  FROM bak.sessions",
-                game_ram_max_expr
+                session_power_expr, game_ram_max_expr
             );
             let sessions_merged = tx.execute(&sessions_sql, [])?;
 
@@ -2145,17 +2162,60 @@ impl Database {
             } else {
                 "NULL"
             };
+            let sample_power_cpu_expr = if bak_has_sample_power {
+                "b.cpu_power_w"
+            } else {
+                "NULL"
+            };
+            let sample_power_gpu_expr = if bak_has_sample_power {
+                "b.gpu_power_w"
+            } else {
+                "NULL"
+            };
             let samples_sql = format!(
                 "INSERT INTO samples
-                 (session_id, ts, fps, frametime_ms, cpu_usage, cpu_temp, cpu_clock_mhz,
-                  gpu_usage, gpu_temp, gpu_clock_mhz, vram_used_mb, ram_used_mb, game_ram_used_mb, is_afk)
-                 SELECT b.session_id, b.ts, b.fps, b.frametime_ms, b.cpu_usage, b.cpu_temp, b.cpu_clock_mhz,
-                        b.gpu_usage, b.gpu_temp, b.gpu_clock_mhz, b.vram_used_mb, b.ram_used_mb, {}, b.is_afk
+                 (session_id, ts, fps, frametime_ms, cpu_usage, cpu_temp, cpu_clock_mhz, cpu_power_w,
+                  gpu_usage, gpu_temp, gpu_clock_mhz, gpu_power_w,
+                  vram_used_mb, ram_used_mb, game_ram_used_mb, is_afk)
+                 SELECT b.session_id, b.ts, b.fps, b.frametime_ms, b.cpu_usage, b.cpu_temp, b.cpu_clock_mhz, {},
+                        b.gpu_usage, b.gpu_temp, b.gpu_clock_mhz, {},
+                        b.vram_used_mb, b.ram_used_mb, {}, b.is_afk
                  FROM bak.samples b
                  WHERE NOT EXISTS (SELECT 1 FROM samples s WHERE s.session_id = b.session_id)",
-                sample_game_ram_expr
+                sample_power_cpu_expr, sample_power_gpu_expr, sample_game_ram_expr
             );
             let samples_merged = tx.execute(&samples_sql, [])?;
+
+            if bak_has_benchmarks {
+                let bench_sys_ram_expr = if bak_has_bench_sys_ram {
+                    "sys_ram_max_mb"
+                } else {
+                    "NULL"
+                };
+                let bench_v6_expr = if bak_has_bench_v6 {
+                    "samples_json, video_path"
+                } else {
+                    "NULL, NULL"
+                };
+                let bench_sql = format!(
+                    "INSERT OR IGNORE INTO benchmarks
+                     (id, game_id, game_name, started_at, duration_s,
+                      graphics_api, resolution, cpu_name, gpu_name,
+                      fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                      cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                      cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                      samples_json, video_path)
+                     SELECT id, game_id, game_name, started_at, duration_s,
+                            graphics_api, resolution, cpu_name, gpu_name,
+                            fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                            cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                            cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, {},
+                            {}
+                     FROM bak.benchmarks",
+                    bench_sys_ram_expr, bench_v6_expr
+                );
+                let _ = tx.execute(&bench_sql, []);
+            }
 
             tx.commit()?;
             Ok(MergeSummary {

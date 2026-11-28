@@ -243,39 +243,83 @@ pub async fn sync_now(db: &Database) -> Result<SyncResult, String> {
         return Err("Cloud sync is not enabled".to_string());
     }
     let secret = load_device_secret()?;
-
-    let outbound = db.get_unsynced_payload().map_err(|e| e.to_string())?;
-    let uploaded_games = outbound.games.len();
-    let uploaded_sessions = outbound.sessions.len();
-    let profile_ids: Vec<String> = outbound.hardware_profiles.iter().map(|p| p.id.clone()).collect();
-    let game_ids: Vec<String> = outbound.games.iter().map(|g| g.id.clone()).collect();
-    let session_ids: Vec<String> = outbound.sessions.iter().map(|s| s.id.clone()).collect();
-
     let client = build_http_client()?;
-    let resp = client
-        .post(format!("{}/sync", base))
-        .header("x-igt-device-id", &state.device_id)
-        .header("x-igt-device-secret", &secret)
-        .json(&outbound)
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {}", e))?;
 
-    if !resp.status().is_success() {
-        return Err(parse_error(resp).await);
-    }
+    const MAX_BATCHES_PER_SYNC: usize = 60;
+    let mut total_uploaded_games = 0usize;
+    let mut total_uploaded_sessions = 0usize;
+    let mut final_remote: Option<RemoteSyncPayload> = None;
 
-    let remote: RemoteSyncPayload = resp.json().await.map_err(|e| e.to_string())?;
-    db.mark_synced(&profile_ids, &game_ids, &session_ids, &remote.server_time)
+    for batch_idx in 0..MAX_BATCHES_PER_SYNC {
+        let (mut outbound, has_more) = db
+            .get_unsynced_payload_chunked(crate::db_sync::SYNC_PAYLOAD_MAX_BYTES, false)
+            .map_err(|e| e.to_string())?;
+
+        // Download full remote dataset only on the final batch (saves bandwidth during large uploads)
+        let is_final_batch = !has_more || batch_idx + 1 == MAX_BATCHES_PER_SYNC;
+        outbound.download = is_final_batch;
+
+        let batch_games = outbound.games.len();
+        let batch_sessions = outbound.sessions.len();
+        let profile_ids: Vec<String> = outbound
+            .hardware_profiles
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let game_ids: Vec<String> = outbound.games.iter().map(|g| g.id.clone()).collect();
+        let session_ids: Vec<String> = outbound.sessions.iter().map(|s| s.id.clone()).collect();
+        let benchmark_ids: Vec<String> = outbound.benchmarks.iter().map(|b| b.id.clone()).collect();
+
+        let resp = client
+            .post(format!("{}/sync", base))
+            .header("x-igt-device-id", &state.device_id)
+            .header("x-igt-device-secret", &secret)
+            .json(&outbound)
+            .send()
+            .await
+            .map_err(|e| format!("Network error: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(parse_error(resp).await);
+        }
+
+        let remote: RemoteSyncPayload = resp.json().await.map_err(|e| e.to_string())?;
+        db.mark_synced(
+            &profile_ids,
+            &game_ids,
+            &session_ids,
+            &benchmark_ids,
+            &remote.server_time,
+        )
         .map_err(|e| e.to_string())?;
 
+        total_uploaded_games += batch_games;
+        total_uploaded_sessions += batch_sessions;
+
+        if is_final_batch {
+            final_remote = Some(remote);
+            break;
+        }
+
+        // Safety guard against stalling if a batch somehow uploaded 0 items while claiming more exist
+        if profile_ids.is_empty()
+            && game_ids.is_empty()
+            && session_ids.is_empty()
+            && benchmark_ids.is_empty()
+        {
+            final_remote = Some(remote);
+            break;
+        }
+    }
+
+    let remote = final_remote.ok_or_else(|| "Sync completed without server response".to_string())?;
     let (merged_games, merged_sessions) = db
         .merge_remote_sync_data(&remote)
         .map_err(|e| e.to_string())?;
 
     Ok(SyncResult {
-        uploaded_games,
-        uploaded_sessions,
+        uploaded_games: total_uploaded_games,
+        uploaded_sessions: total_uploaded_sessions,
         merged_games,
         merged_sessions,
         server_time: remote.server_time,
