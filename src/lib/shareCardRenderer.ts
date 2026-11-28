@@ -1,9 +1,35 @@
-﻿import {
+import {
   BenchmarkRecord,
   BenchmarkSamplePoint,
   fetchImageDataUrl,
   HardwareInfo,
 } from "./tauri";
+
+const FONT_SANS = "'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif";
+const FONT_MONO = "'IBM Plex Mono', 'Consolas', monospace";
+
+// Carbon Graphite Precision Telemetry Instrument tokens (aligned with src/index.css)
+const PALETTE = {
+  bgTop: "#090C11",
+  bgBottom: "#0D1118",
+  surface: "#11161F",
+  surfaceElevated: "#151B26",
+  well: "#0B0E14",
+  border: "rgba(226, 232, 240, 0.10)",
+  borderStrong: "rgba(226, 232, 240, 0.18)",
+  hairline: "rgba(226, 232, 240, 0.08)",
+  inkPrimary: "#F1F5F9",
+  inkSecondary: "#94A3B8",
+  inkMuted: "#64748B",
+  fps: "#34D399",
+  fpsStroke: "#10B981",
+  low1: "#F59E0B",
+  low01: "#FB923C",
+  cpu: "#38BDF8",
+  gpu: "#F59E0B",
+  vram: "#A78BFA",
+  ram: "#22D3EE",
+} as const;
 
 export function fmt1(v: number | null | undefined, suffix = ""): string {
   return v != null && Number.isFinite(v) ? `${v.toFixed(1)}${suffix}` : "--";
@@ -72,7 +98,7 @@ export function formatRamPeakDisplay(
     if (totalGb) {
       const pct = Math.min(100, Math.round((sysRamMaxMb / totalMb) * 100));
       return {
-        primaryText: `${gameText}`,
+        primaryText: gameText,
         sysLine: `Sys ${usedGb} / ${totalGb} GB (${pct}%)`,
         pct,
       };
@@ -106,16 +132,17 @@ function drawRoundedRect(
   h: number,
   r: number,
 ) {
+  const rad = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h - r);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
   ctx.closePath();
 }
 
@@ -136,6 +163,15 @@ function drawCoverImage(
   const sx = (iw - sw) / 2;
   const sy = (ih - sh) / 2;
   ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h);
+}
+
+function fitText(ctx: CanvasRenderingContext2D, text: string, maxW: number): string {
+  if (ctx.measureText(text).width <= maxW) return text;
+  let out = text;
+  while (ctx.measureText(`${out}…`).width > maxW && out.length > 3) {
+    out = out.slice(0, -1);
+  }
+  return `${out.trimEnd()}…`;
 }
 
 const SHARE_CARD_SCALE = 2;
@@ -211,44 +247,226 @@ export async function loadShareCardArtwork(coverUrl?: string | null): Promise<{
   return { thumbImg: single, bannerImg: single };
 }
 
-function drawFpsSparkline(
+function drawCarbonCanvasBackdrop(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  heroBg: HTMLImageElement | null,
+  bannerH: number,
+  fullBleedBanner = false,
+) {
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, PALETTE.bgTop);
+  bg.addColorStop(1, PALETTE.bgBottom);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  if (heroBg) {
+    ctx.save();
+    ctx.globalAlpha = fullBleedBanner ? 0.42 : 0.22;
+    drawCoverImage(ctx, heroBg, 0, 0, W, bannerH);
+    ctx.restore();
+
+    const fade = ctx.createLinearGradient(0, 0, 0, bannerH + 28);
+    if (fullBleedBanner) {
+      fade.addColorStop(0, "rgba(9, 12, 17, 0.56)");
+      fade.addColorStop(0.45, "rgba(9, 12, 17, 0.34)");
+      fade.addColorStop(0.82, "rgba(9, 12, 17, 0.92)");
+      fade.addColorStop(1, PALETTE.bgTop);
+    } else {
+      fade.addColorStop(0, "rgba(9, 12, 17, 0.48)");
+      fade.addColorStop(0.72, "rgba(9, 12, 17, 0.90)");
+      fade.addColorStop(1, PALETTE.bgTop);
+    }
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, 0, W, bannerH + 28);
+  }
+
+  // Subtle architectural 2px emerald telemetry rule along top edge (replaces loud rainbow bar)
+  ctx.fillStyle = "rgba(16, 185, 129, 0.72)";
+  ctx.fillRect(0, 0, W, 3);
+}
+
+function drawCoverThumbnail(
+  ctx: CanvasRenderingContext2D,
+  coverImg: HTMLImageElement | null,
+  gameName: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+) {
+  ctx.save();
+  drawRoundedRect(ctx, x, y, w, h, radius);
+  ctx.clip();
+  if (coverImg) {
+    drawCoverImage(ctx, coverImg, x, y, w, h);
+  } else {
+    const fb = ctx.createLinearGradient(x, y, x + w, y + h);
+    fb.addColorStop(0, "#121A24");
+    fb.addColorStop(1, "#0B1018");
+    ctx.fillStyle = fb;
+    ctx.fillRect(x, y, w, h);
+    const initials =
+      gameName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((word) => word[0]?.toUpperCase() ?? "")
+        .join("") || "IGT";
+    ctx.fillStyle = "rgba(52, 211, 153, 0.88)";
+    ctx.font = `700 ${Math.round(h * 0.34)}px ${FONT_SANS}`;
+    ctx.textAlign = "center";
+    ctx.fillText(initials, x + w / 2, y + h / 2 + Math.round(h * 0.12));
+    ctx.textAlign = "left";
+  }
+  ctx.restore();
+
+  drawRoundedRect(ctx, x, y, w, h, radius);
+  ctx.strokeStyle = PALETTE.borderStrong;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+interface MetaChip {
+  text: string;
+  accent?: string;
+}
+
+function buildMetaChips(b: BenchmarkRecord, opts?: { runSuffix?: boolean; frametimeLabel?: string | null }): MetaChip[] {
+  const out: MetaChip[] = [{ text: opts?.runSuffix ? `${b.durationS}s Run` : `${b.durationS}s` }];
+  if (b.graphicsApi) out.push({ text: b.graphicsApi, accent: PALETTE.cpu });
+  if (b.resolution) out.push({ text: b.resolution });
+  if (opts?.frametimeLabel && b.frametimeAvgMs != null) {
+    out.push({ text: `${b.frametimeAvgMs.toFixed(1)} ${opts.frametimeLabel}` });
+  }
+  return out;
+}
+
+function drawMetaChips(
+  ctx: CanvasRenderingContext2D,
+  chips: MetaChip[],
+  startX: number,
+  y: number,
+  maxRight: number,
+  fontSize: number,
+  chipH: number,
+) {
+  let cx = startX;
+  ctx.font = `600 ${fontSize}px ${FONT_MONO}`;
+  for (const chip of chips) {
+    const padX = Math.round(fontSize * 0.85);
+    const pw = Math.ceil(ctx.measureText(chip.text).width) + padX * 2;
+    if (cx + pw > maxRight) break;
+    drawRoundedRect(ctx, cx, y, pw, chipH, 6);
+    ctx.fillStyle = "rgba(17, 22, 31, 0.88)";
+    ctx.fill();
+    ctx.strokeStyle = chip.accent ? "rgba(56, 189, 248, 0.34)" : PALETTE.borderStrong;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = chip.accent ?? "#CBD5E1";
+    ctx.fillText(chip.text, cx + padX, y + Math.round(chipH * 0.67));
+    cx += pw + 10;
+  }
+}
+
+function drawSignalDot(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  color: string,
+) {
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBrandSignature(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  align: "left" | "right" | "center",
+  fontSize: number,
+) {
+  const label = "IN GAME TRACKER";
+  ctx.save();
+  ctx.font = `700 ${fontSize}px ${FONT_SANS}`;
+  const tw = ctx.measureText(label).width;
+  const dotR = Math.max(3, Math.round(fontSize * 0.24));
+  const gap = Math.round(fontSize * 0.55);
+  const totalW = dotR * 2 + gap + tw;
+
+  let startX = x;
+  if (align === "right") startX = x - totalW;
+  else if (align === "center") startX = x - totalW / 2;
+
+  drawSignalDot(ctx, startX + dotR, y - Math.round(fontSize * 0.32), dotR, PALETTE.fps);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.textAlign = "left";
+  ctx.fillText(label, startX + dotR * 2 + gap, y);
+  ctx.restore();
+}
+
+function drawFpsTimeline(
   ctx: CanvasRenderingContext2D,
   samples: BenchmarkSamplePoint[],
   fpsAvg: number | null,
+  durationS: number,
   x: number,
   y: number,
   w: number,
   h: number,
   scale = 1,
 ) {
-  const r = Math.round(16 * scale);
+  const r = Math.round(14 * scale);
   drawRoundedRect(ctx, x, y, w, h, r);
-  ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+  ctx.fillStyle = PALETTE.well;
   ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,0.08)";
-  ctx.lineWidth = Math.max(1, scale);
+  ctx.strokeStyle = PALETTE.border;
+  ctx.lineWidth = 1.25;
   ctx.stroke();
 
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = `700 ${Math.round(12 * scale)}px 'Segoe UI', sans-serif`;
-  ctx.fillText("FPS TIMELINE", x + Math.round(20 * scale), y + Math.round(26 * scale));
+  const headerPadX = Math.round(22 * scale);
+  const headerY = y + Math.round(26 * scale);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `600 ${Math.round(11 * scale)}px ${FONT_SANS}`;
+  ctx.fillText("FPS TIMELINE", x + headerPadX, headerY);
 
   const fpsPoints = samples
     .map((s) => s.fps)
     .filter((v): v is number => v != null && Number.isFinite(v));
 
   if (fpsPoints.length >= 2) {
-    const gx = x + Math.round(48 * scale);
-    const gy = y + Math.round(42 * scale);
-    const gw = w - Math.round(70 * scale);
+    const minSample = Math.min(...fpsPoints);
+    const maxSample = Math.max(...fpsPoints);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 ${Math.round(11 * scale)}px ${FONT_MONO}`;
+    ctx.fillText(
+      `0s — ${durationS}s  ·  ${Math.round(minSample)}–${Math.round(maxSample)} FPS`,
+      x + w - headerPadX,
+      headerY,
+    );
+    ctx.textAlign = "left";
+
+    const gx = x + Math.round(52 * scale);
+    const gy = y + Math.round(44 * scale);
+    const gw = w - Math.round(74 * scale);
     const gh = h - Math.round(64 * scale);
-    const maxVal = Math.max(...fpsPoints, 60) * 1.08;
+    const maxVal = Math.max(maxSample, 60) * 1.12;
     const minVal = 0;
 
-    ctx.strokeStyle = "rgba(255,255,255,0.06)";
-    ctx.lineWidth = Math.max(1, scale);
-    ctx.fillStyle = "#64748b";
-    ctx.font = `600 ${Math.round(11 * scale)}px 'Consolas', monospace`;
+    // Horizontal precision gridlines
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.06)";
+    ctx.lineWidth = 1;
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 ${Math.round(10.5 * scale)}px ${FONT_MONO}`;
     ctx.textAlign = "right";
     for (let i = 0; i <= 3; i++) {
       const ly = gy + (gh * i) / 3;
@@ -257,10 +475,11 @@ function drawFpsSparkline(
       ctx.moveTo(gx, ly);
       ctx.lineTo(gx + gw, ly);
       ctx.stroke();
-      ctx.fillText(String(tickVal), gx - Math.round(8 * scale), ly + Math.round(4 * scale));
+      ctx.fillText(String(tickVal), gx - Math.round(10 * scale), ly + Math.round(3.5 * scale));
     }
     ctx.textAlign = "left";
 
+    // Smooth emerald area fill
     ctx.beginPath();
     fpsPoints.forEach((v, i) => {
       const px = gx + (gw * i) / (fpsPoints.length - 1);
@@ -272,11 +491,12 @@ function drawFpsSparkline(
     ctx.lineTo(gx, gy + gh);
     ctx.closePath();
     const fillGrad = ctx.createLinearGradient(0, gy, 0, gy + gh);
-    fillGrad.addColorStop(0, "rgba(16, 185, 129, 0.36)");
-    fillGrad.addColorStop(1, "rgba(16, 185, 129, 0.02)");
+    fillGrad.addColorStop(0, "rgba(16, 185, 129, 0.28)");
+    fillGrad.addColorStop(1, "rgba(16, 185, 129, 0.01)");
     ctx.fillStyle = fillGrad;
     ctx.fill();
 
+    // Crisp FPS stroke
     ctx.beginPath();
     fpsPoints.forEach((v, i) => {
       const px = gx + (gw * i) / (fpsPoints.length - 1);
@@ -284,34 +504,53 @@ function drawFpsSparkline(
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     });
-    ctx.strokeStyle = "#10b981";
-    ctx.lineWidth = Math.max(2.5, 2.5 * scale);
+    ctx.strokeStyle = PALETTE.fps;
+    ctx.lineWidth = Math.max(2, 2.2 * scale);
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
     ctx.stroke();
 
-    if (fpsAvg != null) {
+    // Dashed AVG reference line + clean clamped pill tag
+    if (fpsAvg != null && Number.isFinite(fpsAvg)) {
       const avgY = gy + gh - ((fpsAvg - minVal) / (maxVal - minVal)) * gh;
       ctx.save();
-      ctx.setLineDash([Math.round(6 * scale), Math.round(6 * scale)]);
-      ctx.strokeStyle = "rgba(52, 211, 153, 0.78)";
-      ctx.lineWidth = Math.max(1.5, 1.5 * scale);
+      ctx.setLineDash([Math.round(5 * scale), Math.round(5 * scale)]);
+      ctx.strokeStyle = "rgba(52, 211, 153, 0.58)";
+      ctx.lineWidth = Math.max(1.2, 1.2 * scale);
       ctx.beginPath();
       ctx.moveTo(gx, avgY);
       ctx.lineTo(gx + gw, avgY);
       ctx.stroke();
       ctx.restore();
+
+      const tag = `AVG ${fpsAvg.toFixed(1)}`;
+      ctx.font = `600 ${Math.round(10 * scale)}px ${FONT_MONO}`;
+      const tagW = Math.ceil(ctx.measureText(tag).width) + Math.round(14 * scale);
+      const tagH = Math.round(19 * scale);
+      const tagX = gx + gw - tagW - Math.round(4 * scale);
+      const tagY = Math.max(gy + 2, Math.min(gy + gh - tagH - 2, avgY - tagH / 2));
+      drawRoundedRect(ctx, tagX, tagY, tagW, tagH, Math.round(5 * scale));
+      ctx.fillStyle = "rgba(11, 14, 20, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(52, 211, 153, 0.42)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.fps;
+      ctx.fillText(tag, tagX + Math.round(7 * scale), tagY + Math.round(13.5 * scale));
     }
   } else {
-    ctx.fillStyle = "#64748b";
-    ctx.font = `500 ${Math.round(14 * scale)}px 'Segoe UI', sans-serif`;
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 ${Math.round(13 * scale)}px ${FONT_SANS}`;
     ctx.fillText(
-      "Summary-only run (per-second curve recorded on newer runs)",
-      x + Math.round(20 * scale),
-      y + h / 2 + Math.round(6 * scale),
+      "Summary-only benchmark run (per-second curve captured on newer runs)",
+      x + headerPadX,
+      y + h / 2 + Math.round(5 * scale),
     );
   }
 }
 
-/** Punches an exact alpha=0 transparent cutout rectangle for a video overlay and frames its outer edge. */
+/** Punches an exact alpha=0 transparent cutout rectangle for a video overlay and frames its outer edge
+ *  with crisp broadcast corner registration brackets strictly outside the cutout (0 video pixels obscured). */
 function punchTransparentVideoSlot(
   ctx: CanvasRenderingContext2D,
   vx: number,
@@ -325,22 +564,47 @@ function punchTransparentVideoSlot(
   ctx.fillRect(vx, vy, vw, vh);
   ctx.restore();
 
-  // Draw crisp framing border strictly outside the transparent cutout so zero video pixels are obscured
   ctx.save();
-  ctx.strokeStyle = "rgba(52, 211, 153, 0.55)";
-  ctx.lineWidth = 2;
-  ctx.strokeRect(vx - 1, vy - 1, vw + 2, vh + 2);
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+  // Subtle full perimeter hairline strictly outside cutout
+  ctx.strokeStyle = "rgba(226, 232, 240, 0.16)";
   ctx.lineWidth = 1;
-  ctx.strokeRect(vx - 3, vy - 3, vw + 6, vh + 6);
+  ctx.strokeRect(vx - 1.5, vy - 1.5, vw + 3, vh + 3);
+
+  // Subtle emerald studio corner registration ticks strictly outside the 1px hairline
+  const len = 18;
+  const o = 3.5;
+  ctx.strokeStyle = "rgba(52, 211, 153, 0.72)";
+  ctx.lineWidth = 2;
+  ctx.lineCap = "square";
+  const corners: Array<[number, number, number, number]> = [
+    [vx - o, vy - o, 1, 1],
+    [vx + vw + o, vy - o, -1, 1],
+    [vx - o, vy + vh + o, 1, -1],
+    [vx + vw + o, vy + vh + o, -1, -1],
+  ];
+  for (const [cx, cy, dx, dy] of corners) {
+    ctx.beginPath();
+    ctx.moveTo(cx + dx * len, cy);
+    ctx.lineTo(cx, cy);
+    ctx.lineTo(cx, cy + dy * len);
+    ctx.stroke();
+  }
   ctx.restore();
+}
+
+interface HwMetricCell {
+  label: string;
+  val: string;
+  sub: string;
+  color: string;
+  barPct: number | null;
 }
 
 function buildHwTiles(
   b: BenchmarkRecord,
   samples: BenchmarkSamplePoint[],
   hardware: HardwareInfo | null | undefined,
-) {
+): HwMetricCell[] {
   const vram = formatVramUsage(b.vramMaxMb, hardware);
   const sysRamMax = resolveSysRamMaxMb(b, samples);
   const ramPeak = formatRamPeakDisplay(b.gameRamMaxMb, sysRamMax, hardware);
@@ -348,17 +612,17 @@ function buildHwTiles(
   return [
     {
       label: "CPU MAX / POWER",
-      val: `${fmt0(b.cpuTempMax, "°C")}${b.cpuPowerAvg != null ? ` / ${Math.round(b.cpuPowerAvg)}W` : ""}`,
-      sub: b.cpuTempAvg != null ? `Avg Temp ${Math.round(b.cpuTempAvg)}°C` : "Package Telemetry",
-      color: "#38bdf8",
-      barPct: null as number | null,
+      val: `${fmt0(b.cpuTempMax, "°C")}${b.cpuPowerAvg != null ? ` · ${Math.round(b.cpuPowerAvg)}W` : ""}`,
+      sub: b.cpuTempAvg != null ? `Avg ${Math.round(b.cpuTempAvg)}°C` : "Package Telemetry",
+      color: PALETTE.cpu,
+      barPct: null,
     },
     {
       label: "GPU MAX / POWER",
-      val: `${fmt0(b.gpuTempMax, "°C")}${b.gpuPowerAvg != null ? ` / ${Math.round(b.gpuPowerAvg)}W` : ""}`,
-      sub: b.gpuTempAvg != null ? `Avg Temp ${Math.round(b.gpuTempAvg)}°C` : "Core Telemetry",
-      color: "#f59e0b",
-      barPct: null as number | null,
+      val: `${fmt0(b.gpuTempMax, "°C")}${b.gpuPowerAvg != null ? ` · ${Math.round(b.gpuPowerAvg)}W` : ""}`,
+      sub: b.gpuTempAvg != null ? `Avg ${Math.round(b.gpuTempAvg)}°C` : "Core Telemetry",
+      color: PALETTE.gpu,
+      barPct: null,
     },
     {
       label: "VRAM PEAK",
@@ -366,18 +630,117 @@ function buildHwTiles(
       sub:
         vram.pct != null
           ? `${vram.pct}% of ${vram.totalMb} MB dedicated`
-          : "Peak GPU Video Memory",
-      color: "#c084fc",
+          : "Dedicated Video Memory",
+      color: PALETTE.vram,
       barPct: vram.pct,
     },
     {
-      label: "RAM PEAK (GAME / SYS)",
+      label: "RAM PEAK",
       val: ramPeak.primaryText,
       sub: ramPeak.sysLine,
-      color: "#22d3ee",
+      color: PALETTE.ram,
       barPct: ramPeak.pct,
     },
   ];
+}
+
+/** Draws a unified Carbon Graphite hardware telemetry ledger (either 4x1 strip or 2x2 architectural grid)
+ *  separated internally by crisp 1px hairlines — eliminating disconnected card soup. */
+function drawHardwareLedger(
+  ctx: CanvasRenderingContext2D,
+  tiles: HwMetricCell[],
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  cols: 2 | 4,
+  scale = 1,
+) {
+  const rows = cols === 4 ? 1 : 2;
+  const r = Math.round(14 * scale);
+
+  drawRoundedRect(ctx, x, y, w, h, r);
+  ctx.fillStyle = PALETTE.surface;
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.border;
+  ctx.lineWidth = 1.25;
+  ctx.stroke();
+
+  const cellW = w / cols;
+  const cellH = h / rows;
+
+  // Internal 1px hairlines
+  ctx.strokeStyle = PALETTE.hairline;
+  ctx.lineWidth = 1;
+  for (let c = 1; c < cols; c++) {
+    const vx = Math.round(x + c * cellW) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(vx, y + 14);
+    ctx.lineTo(vx, y + h - 14);
+    ctx.stroke();
+  }
+  if (rows === 2) {
+    const hy = Math.round(y + cellH) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(x + 14, hy);
+    ctx.lineTo(x + w - 14, hy);
+    ctx.stroke();
+  }
+
+  tiles.forEach((tile, i) => {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const tx = x + col * cellW;
+    const ty = y + row * cellH;
+    const padX = Math.round(22 * scale);
+
+    // Signal dot + uppercase channel label
+    const lblY = ty + Math.round(28 * scale);
+    drawSignalDot(ctx, tx + padX + 4, lblY - Math.round(4 * scale), Math.max(3.5, 3.8 * scale), tile.color);
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `600 ${Math.round(11.5 * scale)}px ${FONT_SANS}`;
+    ctx.fillText(tile.label, tx + padX + Math.round(14 * scale), lblY);
+
+    // Primary monospace reading (auto-scales cleanly for wide VRAM strings)
+    const baseValPx = cols === 4 ? 26 : 28;
+    const valPx = Math.round((tile.val.length > 14 ? baseValPx - 4 : baseValPx) * scale);
+    ctx.fillStyle = PALETTE.inkPrimary;
+    ctx.font = `700 ${valPx}px ${FONT_MONO}`;
+    const valY = ty + Math.round((cols === 4 ? 62 : 68) * scale);
+    ctx.fillText(fitText(ctx, tile.val, cellW - padX * 2), tx + padX, valY);
+
+    // Secondary detail
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 ${Math.round(12.5 * scale)}px ${FONT_SANS}`;
+    const subY = ty + Math.round((cols === 4 ? 85 : 95) * scale);
+    ctx.fillText(fitText(ctx, tile.sub, cellW - padX * 2), tx + padX, subY);
+
+    // Precision 4px bar for VRAM / RAM percentage
+    if (tile.barPct != null) {
+      const bx = tx + padX;
+      const by = ty + cellH - Math.round(15 * scale);
+      const bw = cellW - padX * 2;
+      const bh = Math.max(4, Math.round(5 * scale));
+      drawRoundedRect(ctx, bx, by, bw, bh, bh / 2);
+      ctx.fillStyle = "rgba(226, 232, 240, 0.08)";
+      ctx.fill();
+      const fillW = Math.max(bh, (bw * tile.barPct) / 100);
+      drawRoundedRect(ctx, bx, by, fillW, bh, bh / 2);
+      ctx.fillStyle = tile.color;
+      ctx.fill();
+    }
+  });
+}
+
+function formatRigSpecLine(b: BenchmarkRecord, hardware: HardwareInfo | null | undefined): string {
+  const totalRamLabel = formatTotalRamGb(hardware?.ramTotalMb);
+  const ramSpec = totalRamLabel
+    ? `${totalRamLabel}${hardware?.ramShortLabel ? ` ${hardware.ramShortLabel}` : ""}`
+    : null;
+  return (
+    [b.cpuName || null, b.gpuName || null, ramSpec].filter(Boolean).join("   ·   ") ||
+    "Windows PC Hardware Profile"
+  );
 }
 
 /** Desktop Landscape 4K UHD Share Card (3840 x 2160 native 2x HiDPI of 1920 x 1080 layout).
@@ -396,282 +759,123 @@ export function renderDesktopShareCardPng(
   const { canvas, ctx } = createHiDpiCanvas(W, H);
   if (!ctx) return "";
 
-  const bg = ctx.createLinearGradient(0, 0, W, H);
-  bg.addColorStop(0, "#080c13");
-  bg.addColorStop(0.55, "#0d1522");
-  bg.addColorStop(1, "#081214");
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, W, H);
-
   const heroBg = bannerImg ?? coverImg;
-  if (heroBg) {
-    ctx.save();
-    ctx.globalAlpha = 0.22;
-    drawCoverImage(ctx, heroBg, 0, 0, W, includeVideoSlot ? 240 : 400);
-    ctx.restore();
-
-    const fadeH = includeVideoSlot ? 250 : 420;
-    const fade = ctx.createLinearGradient(0, 0, 0, fadeH);
-    fade.addColorStop(0, "rgba(8, 12, 19, 0.35)");
-    fade.addColorStop(0.75, "rgba(11, 18, 29, 0.90)");
-    fade.addColorStop(1, "rgba(13, 21, 34, 1.0)");
-    ctx.fillStyle = fade;
-    ctx.fillRect(0, 0, W, fadeH);
-  }
-
-  const glow1 = ctx.createRadialGradient(340, 200, 20, 340, 200, 640);
-  glow1.addColorStop(0, "rgba(16, 185, 129, 0.14)");
-  glow1.addColorStop(1, "rgba(16, 185, 129, 0)");
-  ctx.fillStyle = glow1;
-  ctx.fillRect(0, 0, W, H);
-
-  const glow2 = ctx.createRadialGradient(1660, 860, 20, 1660, 860, 600);
-  glow2.addColorStop(0, "rgba(245, 158, 11, 0.10)");
-  glow2.addColorStop(1, "rgba(245, 158, 11, 0)");
-  ctx.fillStyle = glow2;
-  ctx.fillRect(0, 0, W, H);
-
-  const accentBar = ctx.createLinearGradient(0, 0, W, 0);
-  accentBar.addColorStop(0, "#10b981");
-  accentBar.addColorStop(0.5, "#34d399");
-  accentBar.addColorStop(1, "#f59e0b");
-  ctx.fillStyle = accentBar;
-  ctx.fillRect(0, 0, W, 8);
-
-  const totalRamLabel = formatTotalRamGb(hardware?.ramTotalMb);
-  const ramSpec = totalRamLabel
-    ? `RAM: ${totalRamLabel}${hardware?.ramShortLabel ? ` ${hardware.ramShortLabel}` : ""}`
-    : null;
-  const specsRaw = [
-    b.cpuName ? `CPU: ${b.cpuName}` : null,
-    b.gpuName ? `GPU: ${b.gpuName}` : null,
-    ramSpec,
-  ]
-    .filter(Boolean)
-    .join("   ·   ");
+  drawCarbonCanvasBackdrop(ctx, W, H, heroBg, includeVideoSlot ? 220 : 380, false);
 
   const hwTiles = buildHwTiles(b, samples, hardware);
+  const specsRaw = formatRigSpecLine(b, hardware);
 
-  // --- MODE A: Desktop 1080p Studio Frame with exact 1280x720 (720p) Transparent Video Cutout ---
+  // --- MODE A: Desktop 4K Studio Frame with exact 1280x720 (720p) Transparent Video Cutout ---
   if (includeVideoSlot) {
     const pad = 48;
     const innerW = W - pad * 2; // 1824
 
-    // Compact Top Header (y: 30..150)
+    // Compact Editorial Header (y: 30..146) — Title leads directly, zero kicker pill
     const coverX = pad;
     const coverY = 32;
-    const coverW = 224;
-    const coverH = 112;
-    ctx.save();
-    drawRoundedRect(ctx, coverX, coverY, coverW, coverH, 14);
-    ctx.clip();
-    if (coverImg) {
-      drawCoverImage(ctx, coverImg, coverX, coverY, coverW, coverH);
-    } else {
-      const fb = ctx.createLinearGradient(coverX, coverY, coverX + coverW, coverY + coverH);
-      fb.addColorStop(0, "#112220");
-      fb.addColorStop(1, "#1e293b");
-      ctx.fillStyle = fb;
-      ctx.fillRect(coverX, coverY, coverW, coverH);
-      const initials =
-        b.gameName
-          .split(/\s+/)
-          .filter(Boolean)
-          .slice(0, 2)
-          .map((w) => w[0]?.toUpperCase() ?? "")
-          .join("") || "IGT";
-      ctx.fillStyle = "rgba(52, 211, 153, 0.9)";
-      ctx.font = "800 40px 'Segoe UI', sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(initials, coverX + coverW / 2, coverY + coverH / 2 + 14);
-      ctx.textAlign = "left";
-    }
-    ctx.restore();
-    drawRoundedRect(ctx, coverX, coverY, coverW, coverH, 14);
-    ctx.strokeStyle = "rgba(255,255,255,0.22)";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+    const coverW = 204;
+    const coverH = 108;
+    drawCoverThumbnail(ctx, coverImg, b.gameName, coverX, coverY, coverW, coverH, 12);
 
     const headX = coverX + coverW + 24;
-    drawRoundedRect(ctx, headX, 34, 240, 30, 8);
-    ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(16, 185, 129, 0.45)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = "#34d399";
-    ctx.font = "700 13px 'Segoe UI', sans-serif";
-    ctx.fillText("IGT · BENCHMARK REPORT", headX + 18, 54);
+    ctx.fillStyle = PALETTE.inkPrimary;
+    ctx.font = `700 44px ${FONT_SANS}`;
+    const maxTitleW = W - headX - pad - 240;
+    ctx.fillText(fitText(ctx, b.gameName, maxTitleW), headX, 80);
 
-    ctx.fillStyle = "#f8fafc";
-    ctx.font = "800 42px 'Segoe UI', sans-serif";
-    const maxTitleW = W - headX - pad;
-    let title = b.gameName;
-    while (ctx.measureText(title).width > maxTitleW && title.length > 4) {
-      title = `${title.slice(0, -2)}…`;
-    }
-    ctx.fillText(title, headX, 108);
+    // Top-right understated brand signature
+    drawBrandSignature(ctx, W - pad, 62, "right", 13);
 
-    const pills = [
-      `${b.durationS}s Run`,
-      b.graphicsApi || null,
-      b.resolution || null,
-      b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg frametime` : null,
-    ].filter((x): x is string => Boolean(x));
-    let pillX = headX;
-    const pillY = 120;
-    ctx.font = "700 14px 'Consolas', 'Segoe UI', monospace";
-    for (const text of pills) {
-      const pw = ctx.measureText(text).width + 22;
-      drawRoundedRect(ctx, pillX, pillY, pw, 28, 7);
-      ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.14)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = "#e2e8f0";
-      ctx.fillText(text, pillX + 11, pillY + 19);
-      pillX += pw + 10;
-    }
+    const chips = buildMetaChips(b, { frametimeLabel: "ms avg" });
+    drawMetaChips(ctx, chips, headX, 102, W - pad, 13.5, 28);
 
-    // Right Telemetry Sidebar (x: 1358..1872, w: 514, y: 176..896, h: 720 — matches 720p video height)
+    // Right Telemetry Sidebar (x: 1358..1872, w: 514, y: 176..896, h: 720 — flush with 720p video slot)
     const sx = 1358;
     const sw = 514;
 
-    // 1. AVG FPS Hero Card (514 x 200)
-    const avgY = 176;
-    const avgH = 200;
-    drawRoundedRect(ctx, sx, avgY, sw, avgH, 18);
-    ctx.fillStyle = "rgba(16, 185, 129, 0.10)";
+    // Unified Performance Panel (AVG FPS + 1% Low + 0.1% Low divided by 1px hairlines)
+    const perfY = 176;
+    const perfH = 368;
+    drawRoundedRect(ctx, sx, perfY, sw, perfH, 16);
+    ctx.fillStyle = PALETTE.surface;
     ctx.fill();
-    ctx.strokeStyle = "rgba(16, 185, 129, 0.40)";
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = PALETTE.border;
+    ctx.lineWidth = 1.25;
     ctx.stroke();
 
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "700 15px 'Segoe UI', sans-serif";
-    ctx.fillText("AVERAGE FPS", sx + 26, avgY + 36);
+    // Top section: Hero AVG FPS
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `600 12px ${FONT_SANS}`;
+    ctx.fillText("AVERAGE FPS", sx + 26, perfY + 34);
 
-    ctx.fillStyle = "#10b981";
-    ctx.font = "800 84px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(fmt1(b.fpsAvg), sx + 26, avgY + 128);
+    ctx.fillStyle = PALETTE.fps;
+    ctx.font = `700 88px ${FONT_MONO}`;
+    ctx.fillText(fmt1(b.fpsAvg), sx + 24, perfY + 132);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "600 16px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(`Min ${fmt0(b.fpsMin)}  ·  Max ${fmt0(b.fpsMax)}`, sx + 26, avgY + 170);
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `500 15px ${FONT_MONO}`;
+    ctx.fillText(`MIN ${fmt0(b.fpsMin)}   ·   MAX ${fmt0(b.fpsMax)}`, sx + 26, perfY + 174);
 
     ctx.textAlign = "right";
-    ctx.fillStyle = "#34d399";
-    ctx.font = "600 16px 'Consolas', monospace";
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 14px ${FONT_MONO}`;
     ctx.fillText(
-      b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg` : `${b.durationS}s`,
+      b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms` : `${b.durationS}s`,
       sx + sw - 26,
-      avgY + 170,
+      perfY + 174,
     );
     ctx.textAlign = "left";
 
-    // 2. 1% Low & 0.1% Low Side-by-Side (248 x 148 each)
-    const lowY = 396;
-    const lowH = 148;
-    const lowW = (sw - 18) / 2; // 248
-    const lowCards = [
-      {
-        label: "1% LOW FPS",
-        val: fmt1(b.fpsLow1),
-        sub: "99th pct frametime",
-        color: "#f59e0b",
-        bg: "rgba(245, 158, 11, 0.09)",
-        border: "rgba(245, 158, 11, 0.34)",
-      },
-      {
-        label: "0.1% LOW FPS",
-        val: fmt1(b.fpsLow01),
-        sub: "Micro-stutter floor",
-        color: "#fb923c",
-        bg: "rgba(251, 146, 60, 0.09)",
-        border: "rgba(251, 146, 60, 0.34)",
-      },
+    // Horizontal hairline separating AVG from 1% / 0.1%
+    const splitY = perfY + 206;
+    ctx.strokeStyle = PALETTE.hairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(sx + 20, splitY + 0.5);
+    ctx.lineTo(sx + sw - 20, splitY + 0.5);
+    ctx.stroke();
+
+    // Vertical hairline between 1% Low and 0.1% Low
+    const midX = sx + sw / 2;
+    ctx.beginPath();
+    ctx.moveTo(midX + 0.5, splitY + 18);
+    ctx.lineTo(midX + 0.5, perfY + perfH - 18);
+    ctx.stroke();
+
+    const lowMetrics = [
+      { label: "1% LOW", val: fmt1(b.fpsLow1), sub: "99th pct floor", color: PALETTE.low1 },
+      { label: "0.1% LOW", val: fmt1(b.fpsLow01), sub: "Stutter floor", color: PALETTE.low01 },
     ];
-    lowCards.forEach((c, idx) => {
-      const cx = sx + idx * (lowW + 18);
-      drawRoundedRect(ctx, cx, lowY, lowW, lowH, 16);
-      ctx.fillStyle = c.bg;
-      ctx.fill();
-      ctx.strokeStyle = c.border;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+    lowMetrics.forEach((m, idx) => {
+      const mx = sx + idx * (sw / 2) + 26;
+      ctx.fillStyle = PALETTE.inkSecondary;
+      ctx.font = `600 12px ${FONT_SANS}`;
+      ctx.fillText(m.label, mx, splitY + 34);
 
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = "700 13px 'Segoe UI', sans-serif";
-      ctx.fillText(c.label, cx + 20, lowY + 32);
+      ctx.fillStyle = m.color;
+      ctx.font = `700 50px ${FONT_MONO}`;
+      ctx.fillText(m.val, mx, splitY + 98);
 
-      ctx.fillStyle = c.color;
-      ctx.font = "800 50px 'Consolas', 'Segoe UI', monospace";
-      ctx.fillText(c.val, cx + 20, lowY + 96);
-
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "500 13px 'Segoe UI', sans-serif";
-      ctx.fillText(c.sub, cx + 20, lowY + 126);
+      ctx.fillStyle = PALETTE.inkMuted;
+      ctx.font = `500 12.5px ${FONT_SANS}`;
+      ctx.fillText(m.sub, mx, splitY + 130);
     });
 
-    // 3. FPS Timeline Sparkline (514 x 332, bottoms out cleanly at y = 896)
-    drawFpsSparkline(ctx, samples, b.fpsAvg, sx, 564, sw, 332, 1.12);
+    // Precision FPS Timeline (bottoms out flush at y = 896)
+    drawFpsTimeline(ctx, samples, b.fpsAvg, b.durationS, sx, 564, sw, 332, 1.05);
 
-    // Bottom Row: 4 Full-Width Hardware Telemetry Tiles (441 x 108 each, y: 918..1026)
-    const rowY = 918;
-    const tileH = 108;
-    const tileGap = 20;
-    const tileW = (innerW - tileGap * 3) / 4; // 441
-    hwTiles.forEach((tile, i) => {
-      const tx = pad + i * (tileW + tileGap);
-      drawRoundedRect(ctx, tx, rowY, tileW, tileH, 16);
-      ctx.fillStyle = "rgba(15, 23, 42, 0.84)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.09)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
+    // Bottom Unified 4x1 Hardware Telemetry Ledger (y: 916..1024)
+    drawHardwareLedger(ctx, hwTiles, pad, 916, innerW, 108, 4, 0.96);
 
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "700 12px 'Segoe UI', sans-serif";
-      ctx.fillText(tile.label, tx + 20, rowY + 26);
+    // Clean Footer Rig Line
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `500 14.5px ${FONT_MONO}`;
+    ctx.fillText(fitText(ctx, specsRaw, innerW - 260), pad, 1058);
 
-      ctx.fillStyle = tile.color;
-      ctx.font = "700 28px 'Consolas', 'Segoe UI', monospace";
-      ctx.fillText(tile.val, tx + 20, rowY + 60);
-
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = "500 13px 'Segoe UI', sans-serif";
-      ctx.fillText(tile.sub, tx + 20, rowY + 84);
-
-      if (tile.barPct != null) {
-        const bx = tx + 20;
-        const by = rowY + 93;
-        const bw = tileW - 40;
-        const bh = 6;
-        drawRoundedRect(ctx, bx, by, bw, bh, 3);
-        ctx.fillStyle = "rgba(255,255,255,0.10)";
-        ctx.fill();
-        const fillW = Math.max(6, (bw * tile.barPct) / 100);
-        drawRoundedRect(ctx, bx, by, fillW, bh, 3);
-        ctx.fillStyle = tile.color;
-        ctx.fill();
-      }
-    });
-
-    // Footer Specs & Watermark (y: 1058)
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "600 16px 'Consolas', 'Segoe UI', monospace";
-    let specs = specsRaw || "Windows PC Hardware Profile";
-    const maxSpecW = innerW - 340;
-    while (ctx.measureText(specs).width > maxSpecW && specs.length > 8) {
-      specs = `${specs.slice(0, -2)}…`;
-    }
-    ctx.fillText(specs, pad, 1058);
-
-    ctx.fillStyle = "#64748b";
-    ctx.font = "600 16px 'Segoe UI', sans-serif";
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 13.5px ${FONT_SANS}`;
     ctx.textAlign = "right";
-    ctx.fillText("Recorded by In Game Tracker", W - pad, 1058);
+    ctx.fillText("BENCHMARK TELEMETRY · 4K STUDIO FRAME", W - pad, 1058);
     ctx.textAlign = "left";
 
     // Punch exact 1280 x 720 (720p) transparent video slot on the left (x: 48..1328, y: 176..896)
@@ -680,210 +884,141 @@ export function renderDesktopShareCardPng(
     return canvas.toDataURL("image/png");
   }
 
-  // --- MODE B: Standard Full HD 1080p Desktop Share Card (1920 x 1080) ---
+  // --- MODE B: Standard 4K UHD Desktop Editorial Telemetry Sheet (1920 x 1080 logical @ 2x) ---
   const pad = 72;
   const innerW = W - pad * 2; // 1776
 
-  ctx.strokeStyle = "rgba(255,255,255,0.09)";
-  ctx.lineWidth = 2;
-  drawRoundedRect(ctx, 28, 30, W - 56, H - 60, 28);
+  // Subtle architectural outer frame
+  ctx.strokeStyle = PALETTE.hairline;
+  ctx.lineWidth = 1.5;
+  drawRoundedRect(ctx, 28, 28, W - 56, H - 56, 22);
   ctx.stroke();
 
-  // Header Left: Cover Art (340 x 170)
+  // Header Left: Cover Art (316 x 158)
   const coverX = pad;
   const coverY = 66;
-  const coverW = 340;
-  const coverH = 170;
-  ctx.save();
-  drawRoundedRect(ctx, coverX, coverY, coverW, coverH, 18);
-  ctx.clip();
-  if (coverImg) {
-    drawCoverImage(ctx, coverImg, coverX, coverY, coverW, coverH);
-  } else {
-    const fb = ctx.createLinearGradient(coverX, coverY, coverX + coverW, coverY + coverH);
-    fb.addColorStop(0, "#112220");
-    fb.addColorStop(1, "#1e293b");
-    ctx.fillStyle = fb;
-    ctx.fillRect(coverX, coverY, coverW, coverH);
+  const coverW = 316;
+  const coverH = 158;
+  drawCoverThumbnail(ctx, coverImg, b.gameName, coverX, coverY, coverW, coverH, 16);
 
-    const initials =
-      b.gameName
-        .split(/\s+/)
-        .filter(Boolean)
-        .slice(0, 2)
-        .map((w) => w[0]?.toUpperCase() ?? "")
-        .join("") || "IGT";
-    ctx.fillStyle = "rgba(52, 211, 153, 0.9)";
-    ctx.font = "800 58px 'Segoe UI', sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText(initials, coverX + coverW / 2, coverY + coverH / 2 + 20);
-    ctx.textAlign = "left";
-  }
-  ctx.restore();
-  drawRoundedRect(ctx, coverX, coverY, coverW, coverH, 18);
-  ctx.strokeStyle = "rgba(255,255,255,0.22)";
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  // Header Right
+  // Header Right: Game Title leads directly (zero kicker/eyebrow pill above heading!)
   const headX = coverX + coverW + 36;
-  drawRoundedRect(ctx, headX, 68, 280, 38, 10);
-  ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
+  ctx.fillStyle = PALETTE.inkPrimary;
+  ctx.font = `700 58px ${FONT_SANS}`;
+  ctx.fillText(fitText(ctx, b.gameName, W - headX - pad - 240), headX, 134);
+
+  // Top-right understated IGT brand signature
+  drawBrandSignature(ctx, W - pad, 102, "right", 14);
+
+  const metaChips = buildMetaChips(b, { runSuffix: true, frametimeLabel: "ms avg frametime" });
+  drawMetaChips(ctx, metaChips, headX, 170, W - pad, 16, 36);
+
+  // Unified Architectural Performance Strip (1776 x 208) divided by 1px vertical hairlines
+  const perfY = 266;
+  const perfH = 208;
+  drawRoundedRect(ctx, pad, perfY, innerW, perfH, 18);
+  ctx.fillStyle = PALETTE.surface;
   ctx.fill();
-  ctx.strokeStyle = "rgba(16, 185, 129, 0.45)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = PALETTE.border;
+  ctx.lineWidth = 1.25;
   ctx.stroke();
 
-  ctx.fillStyle = "#34d399";
-  ctx.font = "700 16px 'Segoe UI', sans-serif";
-  ctx.fillText("IGT · BENCHMARK REPORT", headX + 20, 93);
+  // Asymmetric editorial proportions: AVG FPS gets 44% width, 1% Low 28%, 0.1% Low 28%
+  const col1W = Math.round(innerW * 0.44);
+  const col2W = Math.round(innerW * 0.28);
+  const div1X = pad + col1W;
+  const div2X = div1X + col2W;
 
-  ctx.fillStyle = "#f8fafc";
-  ctx.font = "800 58px 'Segoe UI', sans-serif";
-  const maxTitleW = W - headX - pad;
-  let title = b.gameName;
-  while (ctx.measureText(title).width > maxTitleW && title.length > 4) {
-    title = `${title.slice(0, -2)}…`;
+  ctx.strokeStyle = PALETTE.hairline;
+  ctx.lineWidth = 1;
+  for (const dx of [div1X, div2X]) {
+    ctx.beginPath();
+    ctx.moveTo(dx + 0.5, perfY + 26);
+    ctx.lineTo(dx + 0.5, perfY + perfH - 26);
+    ctx.stroke();
   }
-  ctx.fillText(title, headX, 174);
 
-  const metaParts = [
-    `${b.durationS}s Run`,
-    b.graphicsApi || null,
-    b.resolution || null,
-    b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg frametime` : null,
-  ].filter(Boolean);
-  ctx.fillStyle = "#cbd5e1";
-  ctx.font = "600 22px 'Consolas', 'Segoe UI', monospace";
-  ctx.fillText(metaParts.join("  ·  "), headX, 222);
+  // Col 1: Dominant AVERAGE FPS hero
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `600 14px ${FONT_SANS}`;
+  ctx.fillText("AVERAGE FPS", pad + 36, perfY + 42);
 
-  // 3 Hero FPS Metric Cards (568 x 204 each)
-  const heroCards = [
+  ctx.fillStyle = PALETTE.fps;
+  ctx.font = `700 98px ${FONT_MONO}`;
+  ctx.fillText(fmt1(b.fpsAvg), pad + 34, perfY + 148);
+
+  // Right-aligned Min / Max / Frametime stats inside Col 1
+  const col1Right = div1X - 36;
+  ctx.textAlign = "right";
+  ctx.fillStyle = PALETTE.inkMuted;
+  ctx.font = `600 13px ${FONT_SANS}`;
+  ctx.fillText("MIN / MAX", col1Right, perfY + 62);
+  ctx.fillStyle = PALETTE.inkPrimary;
+  ctx.font = `600 28px ${FONT_MONO}`;
+  ctx.fillText(`${fmt0(b.fpsMin)} / ${fmt0(b.fpsMax)}`, col1Right, perfY + 102);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `500 16px ${FONT_MONO}`;
+  ctx.fillText(
+    b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms frametime` : `${b.durationS}s capture`,
+    col1Right,
+    perfY + 144,
+  );
+  ctx.textAlign = "left";
+
+  // Col 2 & Col 3: 1% Low & 0.1% Low
+  const lowCols = [
     {
-      label: "AVG FPS",
-      val: fmt1(b.fpsAvg),
-      sub: `Min ${fmt0(b.fpsMin)}  ·  Max ${fmt0(b.fpsMax)}`,
-      color: "#10b981",
-      bg: "rgba(16, 185, 129, 0.09)",
-      border: "rgba(16, 185, 129, 0.36)",
-    },
-    {
+      x: div1X,
       label: "1% LOW FPS",
       val: fmt1(b.fpsLow1),
       sub: "99th percentile frametime",
-      color: "#f59e0b",
-      bg: "rgba(245, 158, 11, 0.08)",
-      border: "rgba(245, 158, 11, 0.32)",
+      color: PALETTE.low1,
     },
     {
+      x: div2X,
       label: "0.1% LOW FPS",
       val: fmt1(b.fpsLow01),
       sub: "Micro-stutter floor",
-      color: "#fb923c",
-      bg: "rgba(251, 146, 60, 0.08)",
-      border: "rgba(251, 146, 60, 0.32)",
+      color: PALETTE.low01,
     },
   ];
+  for (const lc of lowCols) {
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `600 14px ${FONT_SANS}`;
+    ctx.fillText(lc.label, lc.x + 36, perfY + 42);
 
-  const cardY = 276;
-  const cardGap = 36;
-  const cardW = (innerW - cardGap * 2) / 3; // 568
-  const cardH = 204;
-  heroCards.forEach((c, idx) => {
-    const cx = pad + idx * (cardW + cardGap);
-    drawRoundedRect(ctx, cx, cardY, cardW, cardH, 22);
-    ctx.fillStyle = c.bg;
-    ctx.fill();
-    ctx.strokeStyle = c.border;
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    ctx.fillStyle = lc.color;
+    ctx.font = `700 76px ${FONT_MONO}`;
+    ctx.fillText(lc.val, lc.x + 34, perfY + 136);
 
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "700 18px 'Segoe UI', sans-serif";
-    ctx.fillText(c.label, cx + 32, cardY + 42);
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 15px ${FONT_SANS}`;
+    ctx.fillText(lc.sub, lc.x + 36, perfY + 174);
+  }
 
-    ctx.fillStyle = c.color;
-    ctx.font = "800 84px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(c.val, cx + 32, cardY + 138);
+  // Middle Row (y: 506..896, h: 390): Precision FPS Timeline + Unified 2x2 Hardware Telemetry Ledger
+  const midY = 506;
+  const midH = 390;
+  const graphW = 1012;
+  drawFpsTimeline(ctx, samples, b.fpsAvg, b.durationS, pad, midY, graphW, midH, 1.32);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "500 20px 'Segoe UI', sans-serif";
-    ctx.fillText(c.sub, cx + 32, cardY + 178);
-  });
-
-  // Middle Row (y: 516..888, h: 372)
-  const midY = 516;
-  const midH = 372;
-  const graphW = 1008;
-  drawFpsSparkline(ctx, samples, b.fpsAvg, pad, midY, graphW, midH, 1.45);
-
-  const hwX = pad + graphW + 32; // 1112
-  const tileGap = 24;
-  const tileW = (innerW - graphW - 32 - tileGap) / 2; // 356
-  const tileH = (midH - tileGap) / 2; // 174
-
-  hwTiles.forEach((tile, i) => {
-    const col = i % 2;
-    const row = Math.floor(i / 2);
-    const tx = hwX + col * (tileW + tileGap);
-    const ty = midY + row * (tileH + tileGap);
-    drawRoundedRect(ctx, tx, ty, tileW, tileH, 20);
-    ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.09)";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "700 15px 'Segoe UI', sans-serif";
-    ctx.fillText(tile.label, tx + 24, ty + 36);
-
-    ctx.fillStyle = tile.color;
-    const fontSize = tile.val.length > 13 ? 28 : 34;
-    ctx.font = `700 ${fontSize}px 'Consolas', 'Segoe UI', monospace`;
-    ctx.fillText(tile.val, tx + 24, ty + 90);
-
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "500 16px 'Segoe UI', sans-serif";
-    ctx.fillText(tile.sub, tx + 24, ty + 126);
-
-    if (tile.barPct != null) {
-      const bx = tx + 24;
-      const by = ty + 144;
-      const bw = tileW - 48;
-      const bh = 9;
-      drawRoundedRect(ctx, bx, by, bw, bh, 4.5);
-      ctx.fillStyle = "rgba(255,255,255,0.10)";
-      ctx.fill();
-      const fillW = Math.max(8, (bw * tile.barPct) / 100);
-      drawRoundedRect(ctx, bx, by, fillW, bh, 4.5);
-      ctx.fillStyle = tile.color;
-      ctx.fill();
-    }
-  });
+  const hwX = pad + graphW + 28;
+  const hwW = innerW - graphW - 28; // 736
+  drawHardwareLedger(ctx, hwTiles, hwX, midY, hwW, midH, 2, 1.24);
 
   // Footer
-  ctx.strokeStyle = "rgba(255,255,255,0.09)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = PALETTE.hairline;
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(pad, 932);
-  ctx.lineTo(W - pad, 932);
+  ctx.moveTo(pad, 934);
+  ctx.lineTo(W - pad, 934);
   ctx.stroke();
 
-  ctx.fillStyle = "#cbd5e1";
-  ctx.font = "600 20px 'Consolas', 'Segoe UI', monospace";
-  let specs = specsRaw || "Windows PC Hardware Profile";
-  const maxSpecW = innerW - 420;
-  while (ctx.measureText(specs).width > maxSpecW && specs.length > 8) {
-    specs = `${specs.slice(0, -2)}…`;
-  }
-  ctx.fillText(specs, pad, 992);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `500 18px ${FONT_MONO}`;
+  ctx.fillText(fitText(ctx, specsRaw, innerW - 320), pad, 986);
 
-  ctx.fillStyle = "#64748b";
-  ctx.font = "600 20px 'Segoe UI', sans-serif";
-  ctx.textAlign = "right";
-  ctx.fillText("Recorded by In Game Tracker", W - pad, 992);
-  ctx.textAlign = "left";
+  drawBrandSignature(ctx, W - pad, 986, "right", 15);
 
   return canvas.toDataURL("image/png");
 }
@@ -903,255 +1038,110 @@ export function renderMobileShareCardPng(
   const { canvas, ctx } = createHiDpiCanvas(W, H);
   if (!ctx) return "";
 
-  // Base dark background
-  const bg = ctx.createLinearGradient(0, 0, 0, H);
-  bg.addColorStop(0, "#080c13");
-  bg.addColorStop(0.45, "#0c1421");
-  bg.addColorStop(1, "#081214");
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, W, H);
+  drawCarbonCanvasBackdrop(ctx, W, H, bannerImg, 360, true);
 
-  // Top Hero Cover Banner (full-bleed 1080 x 390 logical -> 2160 x 780 physical)
-  const bannerH = 390;
-  if (bannerImg) {
-    ctx.save();
-    drawCoverImage(ctx, bannerImg, 0, 0, W, bannerH);
-    ctx.restore();
+  // Top-right understated brand signature (no kicker pill above title)
+  drawBrandSignature(ctx, W - pad, 56, "right", 13);
 
-    const bannerFade = ctx.createLinearGradient(0, 0, 0, bannerH + 20);
-    bannerFade.addColorStop(0, "rgba(8, 12, 19, 0.55)");
-    bannerFade.addColorStop(0.45, "rgba(8, 12, 19, 0.35)");
-    bannerFade.addColorStop(0.82, "rgba(11, 18, 30, 0.92)");
-    bannerFade.addColorStop(1, "rgba(12, 20, 33, 1.0)");
-    ctx.fillStyle = bannerFade;
-    ctx.fillRect(0, 0, W, bannerH + 20);
-  } else {
-    const glow = ctx.createRadialGradient(W / 2, 140, 20, W / 2, 140, 520);
-    glow.addColorStop(0, "rgba(16, 185, 129, 0.24)");
-    glow.addColorStop(1, "rgba(16, 185, 129, 0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, W, bannerH);
-  }
+  // Game Title & Metadata Chips anchored cleanly over lower vignette of hero banner
+  ctx.fillStyle = PALETTE.inkPrimary;
+  ctx.font = `700 52px ${FONT_SANS}`;
+  ctx.fillText(fitText(ctx, b.gameName, innerW), pad, 294);
 
-  // Top 8px brand accent bar
-  const accentBar = ctx.createLinearGradient(0, 0, W, 0);
-  accentBar.addColorStop(0, "#10b981");
-  accentBar.addColorStop(0.5, "#34d399");
-  accentBar.addColorStop(1, "#f59e0b");
-  ctx.fillStyle = accentBar;
-  ctx.fillRect(0, 0, W, 8);
+  const chips = buildMetaChips(b, { runSuffix: true, frametimeLabel: "ms avg" });
+  drawMetaChips(ctx, chips, pad, 316, W - pad, 14.5, 32);
 
-  // Subtle ambient lower glow
-  const lowerGlow = ctx.createRadialGradient(W * 0.85, H * 0.8, 10, W * 0.85, H * 0.8, 460);
-  lowerGlow.addColorStop(0, "rgba(245, 158, 11, 0.10)");
-  lowerGlow.addColorStop(1, "rgba(245, 158, 11, 0)");
-  ctx.fillStyle = lowerGlow;
-  ctx.fillRect(0, 0, W, H);
-
-  // Top floating badge
-  drawRoundedRect(ctx, pad, 42, 268, 38, 10);
-  ctx.fillStyle = "rgba(8, 12, 19, 0.72)";
+  // Unified Architectural Performance Panel (AVG FPS top + 1% / 0.1% bottom, 984 x 276)
+  const perfY = 382;
+  const perfH = 276;
+  drawRoundedRect(ctx, pad, perfY, innerW, perfH, 16);
+  ctx.fillStyle = PALETTE.surface;
   ctx.fill();
-  ctx.strokeStyle = "rgba(52, 211, 153, 0.55)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = PALETTE.border;
+  ctx.lineWidth = 1.25;
   ctx.stroke();
 
-  ctx.fillStyle = "#34d399";
-  ctx.font = "700 15px 'Segoe UI', sans-serif";
-  ctx.fillText("IGT · BENCHMARK REPORT", pad + 20, 66);
+  // Top Band: Dominant AVG FPS + Min/Max/Frametime
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `600 13px ${FONT_SANS}`;
+  ctx.fillText("AVERAGE FPS", pad + 28, perfY + 34);
 
-  // Game Title & Metadata Pills over bottom of hero banner
-  ctx.fillStyle = "#ffffff";
-  ctx.font = "800 50px 'Segoe UI', sans-serif";
-  let title = b.gameName;
-  while (ctx.measureText(title).width > innerW && title.length > 4) {
-    title = `${title.slice(0, -2)}…`;
-  }
-  ctx.fillText(title, pad, 314);
+  ctx.fillStyle = PALETTE.fps;
+  ctx.font = `700 84px ${FONT_MONO}`;
+  ctx.fillText(fmt1(b.fpsAvg), pad + 26, perfY + 122);
 
-  const pills = [
-    `${b.durationS}s Run`,
-    b.graphicsApi || null,
-    b.resolution || null,
-    b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg` : null,
-  ].filter((x): x is string => Boolean(x));
-
-  let pillX = pad;
-  const pillY = 334;
-  ctx.font = "700 15px 'Consolas', 'Segoe UI', monospace";
-  for (const text of pills) {
-    const tw = ctx.measureText(text).width;
-    const pw = tw + 26;
-    drawRoundedRect(ctx, pillX, pillY, pw, 32, 8);
-    ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.16)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = "#e2e8f0";
-    ctx.fillText(text, pillX + 13, pillY + 21);
-    pillX += pw + 10;
-  }
-
-  // Hero AVG FPS Banner Card (984 x 138)
-  const avgY = 404;
-  const avgH = 138;
-  drawRoundedRect(ctx, pad, avgY, innerW, avgH, 20);
-  ctx.fillStyle = "rgba(16, 185, 129, 0.10)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(16, 185, 129, 0.42)";
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  ctx.fillStyle = "#cbd5e1";
-  ctx.font = "700 15px 'Segoe UI', sans-serif";
-  ctx.fillText("AVERAGE FPS", pad + 28, avgY + 36);
-
-  ctx.fillStyle = "#10b981";
-  ctx.font = "800 72px 'Consolas', 'Segoe UI', monospace";
-  ctx.fillText(fmt1(b.fpsAvg), pad + 28, avgY + 112);
-
-  // Right-side Min / Max / Frametime stats inside AVG FPS card
   const rightX = W - pad - 28;
   ctx.textAlign = "right";
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = "600 15px 'Segoe UI', sans-serif";
-  ctx.fillText("MIN / MAX FPS", rightX, avgY + 38);
-  ctx.fillStyle = "#f8fafc";
-  ctx.font = "700 28px 'Consolas', monospace";
-  ctx.fillText(`${fmt0(b.fpsMin)}  /  ${fmt0(b.fpsMax)}`, rightX, avgY + 74);
-  ctx.fillStyle = "#34d399";
-  ctx.font = "600 16px 'Consolas', monospace";
+  ctx.fillStyle = PALETTE.inkMuted;
+  ctx.font = `600 12.5px ${FONT_SANS}`;
+  ctx.fillText("MIN / MAX FPS", rightX, perfY + 42);
+  ctx.fillStyle = PALETTE.inkPrimary;
+  ctx.font = `600 28px ${FONT_MONO}`;
+  ctx.fillText(`${fmt0(b.fpsMin)} / ${fmt0(b.fpsMax)}`, rightX, perfY + 78);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `500 15px ${FONT_MONO}`;
   ctx.fillText(
-    b.frametimeAvgMs != null ? `Avg Frametime: ${b.frametimeAvgMs.toFixed(1)} ms` : `${b.durationS}s capture`,
+    b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg frametime` : `${b.durationS}s capture`,
     rightX,
-    avgY + 108,
+    perfY + 114,
   );
   ctx.textAlign = "left";
 
-  // 1% Low & 0.1% Low Side-by-Side (480 x 118 each)
-  const lowY = avgY + avgH + 20;
-  const lowH = 118;
-  const halfW = (innerW - 24) / 2;
-  const lowCards = [
-    {
-      label: "1% LOW FPS",
-      val: fmt1(b.fpsLow1),
-      sub: "99th percentile frametime",
-      color: "#f59e0b",
-      bg: "rgba(245, 158, 11, 0.09)",
-      border: "rgba(245, 158, 11, 0.35)",
-    },
-    {
-      label: "0.1% LOW FPS",
-      val: fmt1(b.fpsLow01),
-      sub: "Micro-stutter floor",
-      color: "#fb923c",
-      bg: "rgba(251, 146, 60, 0.09)",
-      border: "rgba(251, 146, 60, 0.35)",
-    },
-  ];
-  lowCards.forEach((c, idx) => {
-    const cx = pad + idx * (halfW + 24);
-    drawRoundedRect(ctx, cx, lowY, halfW, lowH, 18);
-    ctx.fillStyle = c.bg;
-    ctx.fill();
-    ctx.strokeStyle = c.border;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "700 14px 'Segoe UI', sans-serif";
-    ctx.fillText(c.label, cx + 24, lowY + 32);
-
-    ctx.fillStyle = c.color;
-    ctx.font = "800 50px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(c.val, cx + 24, lowY + 86);
-
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "500 13px 'Segoe UI', sans-serif";
-    ctx.fillText(c.sub, cx + 24, lowY + 106);
-  });
-
-  // FPS Timeline Graph (full width 984 x 220)
-  const graphY = lowY + lowH + 22;
-  const graphH = 220;
-  drawFpsSparkline(ctx, samples, b.fpsAvg, pad, graphY, innerW, graphH);
-
-  // 2x2 Rich Hardware Telemetry Cards (480 x 124 each)
-  const hwY = graphY + graphH + 22;
-  const tileH = 124;
-  const hwTiles = buildHwTiles(b, samples, hardware);
-
-  hwTiles.forEach((tile, i) => {
-    const col = i % 2;
-    const row = Math.floor(i / 2);
-    const tx = pad + col * (halfW + 24);
-    const ty = hwY + row * (tileH + 20);
-    drawRoundedRect(ctx, tx, ty, halfW, tileH, 18);
-    ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.09)";
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "700 13px 'Segoe UI', sans-serif";
-    ctx.fillText(tile.label, tx + 24, ty + 30);
-
-    ctx.fillStyle = tile.color;
-    ctx.font = "700 32px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(tile.val, tx + 24, ty + 70);
-
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "500 14px 'Segoe UI', sans-serif";
-    ctx.fillText(tile.sub, tx + 24, ty + 96);
-
-    if (tile.barPct != null) {
-      const bx = tx + 24;
-      const by = ty + 106;
-      const bw = halfW - 48;
-      const bh = 7;
-      drawRoundedRect(ctx, bx, by, bw, bh, 3.5);
-      ctx.fillStyle = "rgba(255,255,255,0.10)";
-      ctx.fill();
-      const fillW = Math.max(6, (bw * tile.barPct) / 100);
-      drawRoundedRect(ctx, bx, by, fillW, bh, 3.5);
-      ctx.fillStyle = tile.color;
-      ctx.fill();
-    }
-  });
-
-  // Hardware Spec Footer Box + Brand Watermark
-  const footY = hwY + tileH * 2 + 44;
-  drawRoundedRect(ctx, pad, footY, innerW, 74, 14);
-  ctx.fillStyle = "rgba(15, 23, 42, 0.65)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  // Hairline dividers for 1% Low / 0.1% Low band
+  const lowSplitY = perfY + 150;
+  ctx.strokeStyle = PALETTE.hairline;
   ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad + 20, lowSplitY + 0.5);
+  ctx.lineTo(W - pad - 20, lowSplitY + 0.5);
   ctx.stroke();
 
-  const totalRamLabel = formatTotalRamGb(hardware?.ramTotalMb);
-  const ramSpec = totalRamLabel
-    ? `RAM: ${totalRamLabel}${hardware?.ramShortLabel ? ` ${hardware.ramShortLabel}` : ""}`
-    : null;
-  const line1 = [b.cpuName ? `CPU: ${b.cpuName}` : null, b.gpuName ? `GPU: ${b.gpuName}` : null]
-    .filter(Boolean)
-    .join("   ·   ");
-  const line2 = ramSpec || "Windows PC Hardware Profile";
+  ctx.beginPath();
+  ctx.moveTo(W / 2 + 0.5, lowSplitY + 16);
+  ctx.lineTo(W / 2 + 0.5, perfY + perfH - 16);
+  ctx.stroke();
 
+  const lowPairs = [
+    { x: pad, label: "1% LOW FPS", val: fmt1(b.fpsLow1), sub: "99th percentile", color: PALETTE.low1 },
+    { x: W / 2, label: "0.1% LOW FPS", val: fmt1(b.fpsLow01), sub: "Stutter floor", color: PALETTE.low01 },
+  ];
+  for (const lp of lowPairs) {
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `600 12.5px ${FONT_SANS}`;
+    ctx.fillText(lp.label, lp.x + 28, lowSplitY + 32);
+
+    ctx.fillStyle = lp.color;
+    ctx.font = `700 46px ${FONT_MONO}`;
+    ctx.fillText(lp.val, lp.x + 26, lowSplitY + 86);
+
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 13px ${FONT_SANS}`;
+    ctx.fillText(lp.sub, lp.x + 28, lowSplitY + 110);
+  }
+
+  // Precision FPS Timeline (y: 680..908, h: 228)
+  drawFpsTimeline(ctx, samples, b.fpsAvg, b.durationS, pad, 680, innerW, 228, 1.0);
+
+  // Unified 2x2 Hardware Telemetry Ledger (y: 930..1186, h: 256)
+  const hwTiles = buildHwTiles(b, samples, hardware);
+  drawHardwareLedger(ctx, hwTiles, pad, 930, innerW, 256, 2, 1.05);
+
+  // Clean Footer
+  ctx.strokeStyle = PALETTE.hairline;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad, 1218);
+  ctx.lineTo(W - pad, 1218);
+  ctx.stroke();
+
+  const specsRaw = formatRigSpecLine(b, hardware);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `500 15px ${FONT_MONO}`;
   ctx.textAlign = "center";
-  ctx.fillStyle = "#e2e8f0";
-  ctx.font = "600 16px 'Consolas', 'Segoe UI', monospace";
-  ctx.fillText(line1 || "Windows PC Hardware Profile", W / 2, footY + 31);
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = "600 15px 'Consolas', 'Segoe UI', monospace";
-  ctx.fillText(line2, W / 2, footY + 56);
-
-  ctx.fillStyle = "#64748b";
-  ctx.font = "600 16px 'Segoe UI', sans-serif";
-  ctx.fillText("Recorded by In Game Tracker", W / 2, H - 24);
+  ctx.fillText(fitText(ctx, specsRaw, innerW), W / 2, 1256);
   ctx.textAlign = "left";
+
+  drawBrandSignature(ctx, W / 2, 1304, "center", 13.5);
 
   return canvas.toDataURL("image/png");
 }
@@ -1174,524 +1164,224 @@ export function renderStoryShareCardPng(
   const { canvas, ctx } = createHiDpiCanvas(W, H);
   if (!ctx) return "";
 
-  const bg = ctx.createLinearGradient(0, 0, 0, H);
-  bg.addColorStop(0, "#080c13");
-  bg.addColorStop(0.5, "#0c1421");
-  bg.addColorStop(1, "#071113");
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, W, H);
-
-  // Top 10px brand accent bar
-  const accentBar = ctx.createLinearGradient(0, 0, W, 0);
-  accentBar.addColorStop(0, "#10b981");
-  accentBar.addColorStop(0.5, "#34d399");
-  accentBar.addColorStop(1, "#f59e0b");
-
   const heroBg = bannerImg ?? coverImg;
+  const hwTiles = buildHwTiles(b, samples, hardware);
+  const specsRaw = formatRigSpecLine(b, hardware);
 
   // --- MODE A: IG 9:16 with Centered 16:9 Transparent Video Cutout (984 x 554 logical -> 1968 x 1108 physical) ---
   if (includeVideoSlot) {
-    if (heroBg) {
-      ctx.save();
-      ctx.globalAlpha = 0.24;
-      drawCoverImage(ctx, heroBg, 0, 0, W, 380);
-      ctx.restore();
+    drawCarbonCanvasBackdrop(ctx, W, H, heroBg, 340, false);
 
-      const fade = ctx.createLinearGradient(0, 0, 0, 400);
-      fade.addColorStop(0, "rgba(8, 12, 19, 0.55)");
-      fade.addColorStop(0.75, "rgba(11, 18, 30, 0.94)");
-      fade.addColorStop(1, "rgba(12, 20, 33, 1.0)");
-      ctx.fillStyle = fade;
-      ctx.fillRect(0, 0, W, 400);
-    }
+    // Safe-zone top brand signature (below IG Story header bar, y = 122)
+    drawBrandSignature(ctx, W - pad, 126, "right", 13);
 
-    ctx.fillStyle = accentBar;
-    ctx.fillRect(0, 0, W, 10);
+    // Compact Cover Art + Game Title + Meta Chips (y: 146..260)
+    drawCoverThumbnail(ctx, coverImg, b.gameName, pad, 148, 212, 108, 12);
+    const headX = pad + 212 + 24;
+    ctx.fillStyle = PALETTE.inkPrimary;
+    ctx.font = `700 44px ${FONT_SANS}`;
+    ctx.fillText(fitText(ctx, b.gameName, W - pad - headX), headX, 200);
 
-    const lowerGlow = ctx.createRadialGradient(W * 0.82, H * 0.8, 20, W * 0.82, H * 0.8, 500);
-    lowerGlow.addColorStop(0, "rgba(245, 158, 11, 0.10)");
-    lowerGlow.addColorStop(1, "rgba(245, 158, 11, 0)");
-    ctx.fillStyle = lowerGlow;
-    ctx.fillRect(0, 0, W, H);
+    const chips = buildMetaChips(b);
+    drawMetaChips(ctx, chips, headX, 220, W - pad, 14, 30);
 
-    // Safe-zone top badge (below IG Story header bar)
-    drawRoundedRect(ctx, pad, 108, 274, 38, 10);
-    ctx.fillStyle = "rgba(8, 12, 19, 0.78)";
+    // Unified Architectural Performance Panel (y: 284..598, h: 314)
+    const perfY = 284;
+    const perfH = 314;
+    drawRoundedRect(ctx, pad, perfY, innerW, perfH, 16);
+    ctx.fillStyle = PALETTE.surface;
     ctx.fill();
-    ctx.strokeStyle = "rgba(52, 211, 153, 0.55)";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.fillStyle = "#34d399";
-    ctx.font = "700 15px 'Segoe UI', sans-serif";
-    ctx.fillText("IGT · BENCHMARK REPORT", pad + 22, 132);
-
-    // Compact Cover Art (224 x 112) + Game Title + Meta Pills (y: 168..280)
-    const coverX = pad;
-    const coverY = 168;
-    const coverW = 224;
-    const coverH = 112;
-    ctx.save();
-    drawRoundedRect(ctx, coverX, coverY, coverW, coverH, 14);
-    ctx.clip();
-    if (coverImg) {
-      drawCoverImage(ctx, coverImg, coverX, coverY, coverW, coverH);
-    } else {
-      const fb = ctx.createLinearGradient(coverX, coverY, coverX + coverW, coverY + coverH);
-      fb.addColorStop(0, "#112220");
-      fb.addColorStop(1, "#1e293b");
-      ctx.fillStyle = fb;
-      ctx.fillRect(coverX, coverY, coverW, coverH);
-      const initials =
-        b.gameName
-          .split(/\s+/)
-          .filter(Boolean)
-          .slice(0, 2)
-          .map((w) => w[0]?.toUpperCase() ?? "")
-          .join("") || "IGT";
-      ctx.fillStyle = "rgba(52, 211, 153, 0.9)";
-      ctx.font = "800 40px 'Segoe UI', sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(initials, coverX + coverW / 2, coverY + coverH / 2 + 14);
-      ctx.textAlign = "left";
-    }
-    ctx.restore();
-    drawRoundedRect(ctx, coverX, coverY, coverW, coverH, 14);
-    ctx.strokeStyle = "rgba(255,255,255,0.22)";
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = PALETTE.border;
+    ctx.lineWidth = 1.25;
     ctx.stroke();
 
-    const headX = coverX + coverW + 24;
-    const maxTitleW = W - pad - headX;
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "800 44px 'Segoe UI', sans-serif";
-    let title = b.gameName;
-    while (ctx.measureText(title).width > maxTitleW && title.length > 4) {
-      title = `${title.slice(0, -2)}…`;
-    }
-    ctx.fillText(title, headX, 224);
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `600 13px ${FONT_SANS}`;
+    ctx.fillText("AVERAGE FPS", pad + 28, perfY + 36);
 
-    const pills = [
-      `${b.durationS}s Run`,
-      b.graphicsApi || null,
-      b.resolution || null,
-    ].filter((x): x is string => Boolean(x));
-    let pillX = headX;
-    const pillY = 244;
-    ctx.font = "700 15px 'Consolas', 'Segoe UI', monospace";
-    for (const text of pills) {
-      const pw = ctx.measureText(text).width + 24;
-      if (pillX + pw > W - pad) break;
-      drawRoundedRect(ctx, pillX, pillY, pw, 32, 8);
-      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.16)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = "#e2e8f0";
-      ctx.fillText(text, pillX + 12, pillY + 21);
-      pillX += pw + 10;
-    }
-
-    // Hero AVG FPS Banner Card (y: 302..446, h: 144)
-    const avgY = 302;
-    const avgH = 144;
-    drawRoundedRect(ctx, pad, avgY, innerW, avgH, 20);
-    ctx.fillStyle = "rgba(16, 185, 129, 0.11)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(16, 185, 129, 0.44)";
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "700 15px 'Segoe UI', sans-serif";
-    ctx.fillText("AVERAGE FPS", pad + 28, avgY + 36);
-
-    ctx.fillStyle = "#10b981";
-    ctx.font = "800 76px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(fmt1(b.fpsAvg), pad + 28, avgY + 116);
+    ctx.fillStyle = PALETTE.fps;
+    ctx.font = `700 88px ${FONT_MONO}`;
+    ctx.fillText(fmt1(b.fpsAvg), pad + 26, perfY + 130);
 
     const rightX = W - pad - 28;
     ctx.textAlign = "right";
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "600 15px 'Segoe UI', sans-serif";
-    ctx.fillText("MIN / MAX FPS", rightX, avgY + 40);
-    ctx.fillStyle = "#f8fafc";
-    ctx.font = "700 30px 'Consolas', monospace";
-    ctx.fillText(`${fmt0(b.fpsMin)}  /  ${fmt0(b.fpsMax)}`, rightX, avgY + 80);
-    ctx.fillStyle = "#34d399";
-    ctx.font = "600 17px 'Consolas', monospace";
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `600 13px ${FONT_SANS}`;
+    ctx.fillText("MIN / MAX FPS", rightX, perfY + 46);
+    ctx.fillStyle = PALETTE.inkPrimary;
+    ctx.font = `600 30px ${FONT_MONO}`;
+    ctx.fillText(`${fmt0(b.fpsMin)} / ${fmt0(b.fpsMax)}`, rightX, perfY + 86);
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `500 16px ${FONT_MONO}`;
     ctx.fillText(
-      b.frametimeAvgMs != null ? `Avg Frametime: ${b.frametimeAvgMs.toFixed(1)} ms` : `${b.durationS}s capture`,
+      b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg frametime` : `${b.durationS}s capture`,
       rightX,
-      avgY + 116,
+      perfY + 122,
     );
     ctx.textAlign = "left";
 
-    // 1% Low & 0.1% Low Side-by-Side (y: 468..602, h: 134)
-    const lowY = 468;
-    const lowH = 134;
-    const halfW = (innerW - 24) / 2;
-    const lowCards = [
-      {
-        label: "1% LOW FPS",
-        val: fmt1(b.fpsLow1),
-        sub: "99th percentile frametime",
-        color: "#f59e0b",
-        bg: "rgba(245, 158, 11, 0.09)",
-        border: "rgba(245, 158, 11, 0.36)",
-      },
-      {
-        label: "0.1% LOW FPS",
-        val: fmt1(b.fpsLow01),
-        sub: "Micro-stutter floor",
-        color: "#fb923c",
-        bg: "rgba(251, 146, 60, 0.09)",
-        border: "rgba(251, 146, 60, 0.36)",
-      },
+    const splitY = perfY + 168;
+    ctx.strokeStyle = PALETTE.hairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad + 20, splitY + 0.5);
+    ctx.lineTo(W - pad - 20, splitY + 0.5);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(W / 2 + 0.5, splitY + 18);
+    ctx.lineTo(W / 2 + 0.5, perfY + perfH - 18);
+    ctx.stroke();
+
+    const lows = [
+      { x: pad, label: "1% LOW FPS", val: fmt1(b.fpsLow1), sub: "99th percentile", color: PALETTE.low1 },
+      { x: W / 2, label: "0.1% LOW FPS", val: fmt1(b.fpsLow01), sub: "Micro-stutter floor", color: PALETTE.low01 },
     ];
-    lowCards.forEach((c, idx) => {
-      const cx = pad + idx * (halfW + 24);
-      drawRoundedRect(ctx, cx, lowY, halfW, lowH, 18);
-      ctx.fillStyle = c.bg;
-      ctx.fill();
-      ctx.strokeStyle = c.border;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+    for (const lp of lows) {
+      ctx.fillStyle = PALETTE.inkSecondary;
+      ctx.font = `600 13px ${FONT_SANS}`;
+      ctx.fillText(lp.label, lp.x + 28, splitY + 34);
 
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = "700 14px 'Segoe UI', sans-serif";
-      ctx.fillText(c.label, cx + 24, lowY + 32);
+      ctx.fillStyle = lp.color;
+      ctx.font = `700 52px ${FONT_MONO}`;
+      ctx.fillText(lp.val, lp.x + 26, splitY + 94);
 
-      ctx.fillStyle = c.color;
-      ctx.font = "800 54px 'Consolas', 'Segoe UI', monospace";
-      ctx.fillText(c.val, cx + 24, lowY + 94);
-
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "500 14px 'Segoe UI', sans-serif";
-      ctx.fillText(c.sub, cx + 24, lowY + 118);
-    });
+      ctx.fillStyle = PALETTE.inkMuted;
+      ctx.font = `500 13.5px ${FONT_SANS}`;
+      ctx.fillText(lp.sub, lp.x + 28, splitY + 122);
+    }
 
     // --- CENTER 16:9 VIDEO SLOT: x = 48, y = 640, w = 984, h = 554 (bottom = 1194) ---
 
-    // Below Video Slot: FPS Timeline Graph (y: 1224..1396, h: 172)
-    drawFpsSparkline(ctx, samples, b.fpsAvg, pad, 1224, innerW, 172, 1.0);
+    // Below Video Slot: Precision FPS Timeline (y: 1224..1402, h: 178)
+    drawFpsTimeline(ctx, samples, b.fpsAvg, b.durationS, pad, 1224, innerW, 178, 1.0);
 
-    // 2x2 Hardware Telemetry Tiles (y: 1418..1674, h: 118 each)
-    const hwY = 1418;
-    const tileH = 118;
-    const hwTiles = buildHwTiles(b, samples, hardware);
-    hwTiles.forEach((tile, i) => {
-      const col = i % 2;
-      const row = Math.floor(i / 2);
-      const tx = pad + col * (halfW + 24);
-      const ty = hwY + row * (tileH + 20);
-      drawRoundedRect(ctx, tx, ty, halfW, tileH, 18);
-      ctx.fillStyle = "rgba(15, 23, 42, 0.84)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.09)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
+    // Unified 2x2 Hardware Telemetry Ledger (y: 1424..1680, h: 256)
+    drawHardwareLedger(ctx, hwTiles, pad, 1424, innerW, 256, 2, 1.05);
 
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "700 13px 'Segoe UI', sans-serif";
-      ctx.fillText(tile.label, tx + 24, ty + 28);
-
-      ctx.fillStyle = tile.color;
-      ctx.font = "700 30px 'Consolas', 'Segoe UI', monospace";
-      ctx.fillText(tile.val, tx + 24, ty + 66);
-
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = "500 14px 'Segoe UI', sans-serif";
-      ctx.fillText(tile.sub, tx + 24, ty + 90);
-
-      if (tile.barPct != null) {
-        const bx = tx + 24;
-        const by = ty + 100;
-        const bw = halfW - 48;
-        const bh = 7;
-        drawRoundedRect(ctx, bx, by, bw, bh, 3.5);
-        ctx.fillStyle = "rgba(255,255,255,0.10)";
-        ctx.fill();
-        const fillW = Math.max(6, (bw * tile.barPct) / 100);
-        drawRoundedRect(ctx, bx, by, fillW, bh, 3.5);
-        ctx.fillStyle = tile.color;
-        ctx.fill();
-      }
-    });
-
-    // Hardware Spec Footer Box + Watermark (kept above IG Story reply bar)
-    const footY = 1696;
-    drawRoundedRect(ctx, pad, footY, innerW, 88, 16);
-    ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.09)";
+    // Clean Footer above IG Story reply bar
+    ctx.strokeStyle = PALETTE.hairline;
     ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad, 1712);
+    ctx.lineTo(W - pad, 1712);
     ctx.stroke();
 
-    const totalRamLabel = formatTotalRamGb(hardware?.ramTotalMb);
-    const ramSpec = totalRamLabel
-      ? `RAM: ${totalRamLabel}${hardware?.ramShortLabel ? ` ${hardware.ramShortLabel}` : ""}`
-      : null;
-    const line1 = [b.cpuName ? `CPU: ${b.cpuName}` : null, b.gpuName ? `GPU: ${b.gpuName}` : null]
-      .filter(Boolean)
-      .join("   ·   ");
-    const line2 = ramSpec || "Windows PC Hardware Profile";
-
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `500 16px ${FONT_MONO}`;
     ctx.textAlign = "center";
-    ctx.fillStyle = "#e2e8f0";
-    ctx.font = "600 17px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(line1 || "Windows PC Hardware Profile", W / 2, footY + 36);
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "600 16px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(line2, W / 2, footY + 68);
-
-    ctx.fillStyle = "#64748b";
-    ctx.font = "600 17px 'Segoe UI', sans-serif";
-    ctx.fillText("Recorded by In Game Tracker", W / 2, footY + 126);
+    ctx.fillText(fitText(ctx, specsRaw, innerW), W / 2, 1754);
     ctx.textAlign = "left";
 
-    // Punch centered 16:9 transparent video cutout (984 x 554) right in the middle
+    drawBrandSignature(ctx, W / 2, 1806, "center", 14);
+
+    // Punch exact centered 16:9 transparent video cutout (984 x 554 logical / 1968 x 1108 physical)
     punchTransparentVideoSlot(ctx, pad, 640, innerW, 554);
 
     return canvas.toDataURL("image/png");
   }
 
-  // --- MODE B: Standard IG 9:16 Share Card (no video slot) ---
-  // Full-bleed Hero Cover Banner (1080 x 560 logical -> 2160 x 1120 physical)
-  const bannerH = 560;
-  if (heroBg) {
-    ctx.save();
-    drawCoverImage(ctx, heroBg, 0, 0, W, bannerH);
-    ctx.restore();
+  // --- MODE B: Standard IG 9:16 Editorial Story / Reels Card (no video slot) ---
+  drawCarbonCanvasBackdrop(ctx, W, H, heroBg, 540, true);
 
-    const bannerFade = ctx.createLinearGradient(0, 0, 0, bannerH + 24);
-    bannerFade.addColorStop(0, "rgba(8, 12, 19, 0.65)");
-    bannerFade.addColorStop(0.45, "rgba(8, 12, 19, 0.35)");
-    bannerFade.addColorStop(0.82, "rgba(11, 18, 30, 0.94)");
-    bannerFade.addColorStop(1, "rgba(12, 20, 33, 1.0)");
-    ctx.fillStyle = bannerFade;
-    ctx.fillRect(0, 0, W, bannerH + 24);
-  } else {
-    const glow = ctx.createRadialGradient(W / 2, 240, 20, W / 2, 240, 560);
-    glow.addColorStop(0, "rgba(16, 185, 129, 0.24)");
-    glow.addColorStop(1, "rgba(16, 185, 129, 0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, W, bannerH);
-  }
+  // Safe-zone top-right brand signature (below IG Story header bar)
+  drawBrandSignature(ctx, W - pad, 134, "right", 14);
 
-  ctx.fillStyle = accentBar;
-  ctx.fillRect(0, 0, W, 10);
+  // Hero Game Title & Metadata Chips over lower banner vignette
+  ctx.fillStyle = PALETTE.inkPrimary;
+  ctx.font = `700 58px ${FONT_SANS}`;
+  ctx.fillText(fitText(ctx, b.gameName, innerW), pad, 444);
 
-  // Ambient lower glow
-  const lowerGlow = ctx.createRadialGradient(W * 0.82, H * 0.72, 20, W * 0.82, H * 0.72, 520);
-  lowerGlow.addColorStop(0, "rgba(245, 158, 11, 0.10)");
-  lowerGlow.addColorStop(1, "rgba(245, 158, 11, 0)");
-  ctx.fillStyle = lowerGlow;
-  ctx.fillRect(0, 0, W, H);
+  const chips = buildMetaChips(b, { runSuffix: true, frametimeLabel: "ms avg" });
+  drawMetaChips(ctx, chips, pad, 470, W - pad, 15.5, 36);
 
-  // Safe-zone top badge (below IG Story header bar)
-  drawRoundedRect(ctx, pad, 116, 274, 40, 10);
-  ctx.fillStyle = "rgba(8, 12, 19, 0.76)";
+  // Unified Architectural Performance Panel (y: 544..882, h: 338)
+  const perfY = 544;
+  const perfH = 338;
+  drawRoundedRect(ctx, pad, perfY, innerW, perfH, 18);
+  ctx.fillStyle = PALETTE.surface;
   ctx.fill();
-  ctx.strokeStyle = "rgba(52, 211, 153, 0.55)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = PALETTE.border;
+  ctx.lineWidth = 1.25;
   ctx.stroke();
 
-  ctx.fillStyle = "#34d399";
-  ctx.font = "700 15px 'Segoe UI', sans-serif";
-  ctx.fillText("IGT · BENCHMARK REPORT", pad + 22, 141);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `600 14px ${FONT_SANS}`;
+  ctx.fillText("AVERAGE FPS", pad + 32, perfY + 40);
 
-  // Game Title & Metadata Pills
-  ctx.fillStyle = "#ffffff";
-  ctx.font = "800 56px 'Segoe UI', sans-serif";
-  let title = b.gameName;
-  while (ctx.measureText(title).width > innerW && title.length > 4) {
-    title = `${title.slice(0, -2)}…`;
-  }
-  ctx.fillText(title, pad, 448);
+  ctx.fillStyle = PALETTE.fps;
+  ctx.font = `700 96px ${FONT_MONO}`;
+  ctx.fillText(fmt1(b.fpsAvg), pad + 30, perfY + 144);
 
-  const pills = [
-    `${b.durationS}s Run`,
-    b.graphicsApi || null,
-    b.resolution || null,
-    b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg` : null,
-  ].filter((x): x is string => Boolean(x));
-
-  let pillX = pad;
-  const pillY = 474;
-  ctx.font = "700 16px 'Consolas', 'Segoe UI', monospace";
-  for (const text of pills) {
-    const tw = ctx.measureText(text).width;
-    const pw = tw + 28;
-    drawRoundedRect(ctx, pillX, pillY, pw, 36, 9);
-    ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.18)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = "#e2e8f0";
-    ctx.fillText(text, pillX + 14, pillY + 23);
-    pillX += pw + 12;
-  }
-
-  // Hero AVG FPS Banner Card (984 x 162)
-  const avgY = 550;
-  const avgH = 162;
-  drawRoundedRect(ctx, pad, avgY, innerW, avgH, 22);
-  ctx.fillStyle = "rgba(16, 185, 129, 0.11)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(16, 185, 129, 0.44)";
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  ctx.fillStyle = "#cbd5e1";
-  ctx.font = "700 16px 'Segoe UI', sans-serif";
-  ctx.fillText("AVERAGE FPS", pad + 30, avgY + 40);
-
-  ctx.fillStyle = "#10b981";
-  ctx.font = "800 84px 'Consolas', 'Segoe UI', monospace";
-  ctx.fillText(fmt1(b.fpsAvg), pad + 30, avgY + 130);
-
-  const rightX = W - pad - 30;
+  const rightX = W - pad - 32;
   ctx.textAlign = "right";
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = "600 16px 'Segoe UI', sans-serif";
-  ctx.fillText("MIN / MAX FPS", rightX, avgY + 44);
-  ctx.fillStyle = "#f8fafc";
-  ctx.font = "700 32px 'Consolas', monospace";
-  ctx.fillText(`${fmt0(b.fpsMin)}  /  ${fmt0(b.fpsMax)}`, rightX, avgY + 88);
-  ctx.fillStyle = "#34d399";
-  ctx.font = "600 18px 'Consolas', monospace";
+  ctx.fillStyle = PALETTE.inkMuted;
+  ctx.font = `600 13.5px ${FONT_SANS}`;
+  ctx.fillText("MIN / MAX FPS", rightX, perfY + 50);
+  ctx.fillStyle = PALETTE.inkPrimary;
+  ctx.font = `600 32px ${FONT_MONO}`;
+  ctx.fillText(`${fmt0(b.fpsMin)} / ${fmt0(b.fpsMax)}`, rightX, perfY + 94);
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `500 17px ${FONT_MONO}`;
   ctx.fillText(
-    b.frametimeAvgMs != null ? `Avg Frametime: ${b.frametimeAvgMs.toFixed(1)} ms` : `${b.durationS}s capture`,
+    b.frametimeAvgMs != null ? `${b.frametimeAvgMs.toFixed(1)} ms avg frametime` : `${b.durationS}s capture`,
     rightX,
-    avgY + 128,
+    perfY + 134,
   );
   ctx.textAlign = "left";
 
-  // 1% Low & 0.1% Low Side-by-Side (480 x 140 each)
-  const lowY = avgY + avgH + 24;
-  const lowH = 140;
-  const halfW = (innerW - 24) / 2;
-  const lowCards = [
-    {
-      label: "1% LOW FPS",
-      val: fmt1(b.fpsLow1),
-      sub: "99th percentile frametime",
-      color: "#f59e0b",
-      bg: "rgba(245, 158, 11, 0.09)",
-      border: "rgba(245, 158, 11, 0.36)",
-    },
-    {
-      label: "0.1% LOW FPS",
-      val: fmt1(b.fpsLow01),
-      sub: "Micro-stutter floor",
-      color: "#fb923c",
-      bg: "rgba(251, 146, 60, 0.09)",
-      border: "rgba(251, 146, 60, 0.36)",
-    },
-  ];
-  lowCards.forEach((c, idx) => {
-    const cx = pad + idx * (halfW + 24);
-    drawRoundedRect(ctx, cx, lowY, halfW, lowH, 20);
-    ctx.fillStyle = c.bg;
-    ctx.fill();
-    ctx.strokeStyle = c.border;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "700 15px 'Segoe UI', sans-serif";
-    ctx.fillText(c.label, cx + 26, lowY + 36);
-
-    ctx.fillStyle = c.color;
-    ctx.font = "800 58px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(c.val, cx + 26, lowY + 100);
-
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "500 14px 'Segoe UI', sans-serif";
-    ctx.fillText(c.sub, cx + 26, lowY + 124);
-  });
-
-  // Tall FPS Timeline Graph (984 x 310)
-  const graphY = lowY + lowH + 28;
-  const graphH = 310;
-  drawFpsSparkline(ctx, samples, b.fpsAvg, pad, graphY, innerW, graphH);
-
-  // 2x2 Rich Hardware Telemetry Cards (480 x 154 each)
-  const hwY = graphY + graphH + 28;
-  const tileH = 154;
-  const hwTiles = buildHwTiles(b, samples, hardware);
-
-  hwTiles.forEach((tile, i) => {
-    const col = i % 2;
-    const row = Math.floor(i / 2);
-    const tx = pad + col * (halfW + 24);
-    const ty = hwY + row * (tileH + 24);
-    drawRoundedRect(ctx, tx, ty, halfW, tileH, 20);
-    ctx.fillStyle = "rgba(15, 23, 42, 0.84)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.09)";
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "700 14px 'Segoe UI', sans-serif";
-    ctx.fillText(tile.label, tx + 26, ty + 34);
-
-    ctx.fillStyle = tile.color;
-    ctx.font = "700 36px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillText(tile.val, tx + 26, ty + 84);
-
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "500 16px 'Segoe UI', sans-serif";
-    ctx.fillText(tile.sub, tx + 26, ty + 116);
-
-    if (tile.barPct != null) {
-      const bx = tx + 26;
-      const by = ty + 130;
-      const bw = halfW - 52;
-      const bh = 8;
-      drawRoundedRect(ctx, bx, by, bw, bh, 4);
-      ctx.fillStyle = "rgba(255,255,255,0.10)";
-      ctx.fill();
-      const fillW = Math.max(8, (bw * tile.barPct) / 100);
-      drawRoundedRect(ctx, bx, by, fillW, bh, 4);
-      ctx.fillStyle = tile.color;
-      ctx.fill();
-    }
-  });
-
-  // Safe-zone Hardware Spec Footer Box & Watermark (kept above IG Story reply bar)
-  const footY = hwY + tileH * 2 + 56;
-  drawRoundedRect(ctx, pad, footY, innerW, 108, 18);
-  ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,0.09)";
+  const splitY = perfY + 182;
+  ctx.strokeStyle = PALETTE.hairline;
   ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad + 22, splitY + 0.5);
+  ctx.lineTo(W - pad - 22, splitY + 0.5);
   ctx.stroke();
 
-  const totalRamLabel = formatTotalRamGb(hardware?.ramTotalMb);
-  const ramSpec = totalRamLabel
-    ? `RAM: ${totalRamLabel}${hardware?.ramShortLabel ? ` ${hardware.ramShortLabel}` : ""}`
-    : null;
-  const line1 = [b.cpuName ? `CPU: ${b.cpuName}` : null, b.gpuName ? `GPU: ${b.gpuName}` : null]
-    .filter(Boolean)
-    .join("   ·   ");
-  const line2 = ramSpec || "Windows PC Hardware Profile";
+  ctx.beginPath();
+  ctx.moveTo(W / 2 + 0.5, splitY + 18);
+  ctx.lineTo(W / 2 + 0.5, perfY + perfH - 18);
+  ctx.stroke();
 
+  const lows = [
+    { x: pad, label: "1% LOW FPS", val: fmt1(b.fpsLow1), sub: "99th percentile frametime", color: PALETTE.low1 },
+    { x: W / 2, label: "0.1% LOW FPS", val: fmt1(b.fpsLow01), sub: "Micro-stutter floor", color: PALETTE.low01 },
+  ];
+  for (const lp of lows) {
+    ctx.fillStyle = PALETTE.inkSecondary;
+    ctx.font = `600 13.5px ${FONT_SANS}`;
+    ctx.fillText(lp.label, lp.x + 32, splitY + 38);
+
+    ctx.fillStyle = lp.color;
+    ctx.font = `700 56px ${FONT_MONO}`;
+    ctx.fillText(lp.val, lp.x + 30, splitY + 104);
+
+    ctx.fillStyle = PALETTE.inkMuted;
+    ctx.font = `500 14px ${FONT_SANS}`;
+    ctx.fillText(lp.sub, lp.x + 32, splitY + 132);
+  }
+
+  // Precision FPS Timeline (y: 912..1260, h: 348)
+  drawFpsTimeline(ctx, samples, b.fpsAvg, b.durationS, pad, 912, innerW, 348, 1.18);
+
+  // Unified 2x2 Hardware Telemetry Ledger (y: 1290..1622, h: 332)
+  drawHardwareLedger(ctx, hwTiles, pad, 1290, innerW, 332, 2, 1.2);
+
+  // Clean Footer above IG Story reply bar
+  ctx.strokeStyle = PALETTE.hairline;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad, 1666);
+  ctx.lineTo(W - pad, 1666);
+  ctx.stroke();
+
+  ctx.fillStyle = PALETTE.inkSecondary;
+  ctx.font = `500 17px ${FONT_MONO}`;
   ctx.textAlign = "center";
-  ctx.fillStyle = "#e2e8f0";
-  ctx.font = "600 18px 'Consolas', 'Segoe UI', monospace";
-  ctx.fillText(line1 || "Windows PC Hardware Profile", W / 2, footY + 44);
-  ctx.fillStyle = "#94a3b8";
-  ctx.font = "600 17px 'Consolas', 'Segoe UI', monospace";
-  ctx.fillText(line2, W / 2, footY + 80);
-
-  ctx.fillStyle = "#64748b";
-  ctx.font = "600 18px 'Segoe UI', sans-serif";
-  ctx.fillText("Recorded by In Game Tracker", W / 2, footY + 150);
+  ctx.fillText(fitText(ctx, specsRaw, innerW), W / 2, 1714);
   ctx.textAlign = "left";
+
+  drawBrandSignature(ctx, W / 2, 1776, "center", 15);
 
   return canvas.toDataURL("image/png");
 }

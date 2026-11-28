@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { useTranslation } from "react-i18next";
 import {
@@ -260,6 +260,9 @@ export default function BenchmarkDetailModal({
     setExportingMode(layout);
     setErrorMsg(null);
     try {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
       const { thumbImg, bannerImg } = await loadShareCardArtwork(coverUrl);
       const dataUrl =
         layout === "mobile916"
