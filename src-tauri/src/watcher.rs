@@ -5,7 +5,7 @@ use crate::recorder::{BenchmarkCapture, SessionRecorder};
 use crate::scanner;
 use crate::sensors::{SensorHub, SensorReading};
 use crate::sync;
-use crate::video_recorder::{self, VideoCodec, VideoQuality, VideoRecorder};
+use crate::video_recorder::{self, VideoCodec, VideoRecorder};
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -111,6 +111,8 @@ struct RunningSession {
     game_name: String,
     primary_pid: u32,
     exe_path: String,
+    tried_pids: HashSet<u32>,
+    last_retarget: Instant,
     started_at: String,
     duration_s: i64,
     active_s: i64,
@@ -290,6 +292,84 @@ fn match_process_name_to_game<'a>(
     None
 }
 
+/// Decides whether PresentMon should retarget to another running process belonging to the same game
+/// (for example Unreal Engine `b1.exe` bootstrapper -> `b1-Win64-Shipping.exe`, or a store/game
+/// launcher stub -> main 3D game engine).
+fn select_retarget_candidate<'a>(
+    current_pid: u32,
+    fg_pid: Option<u32>,
+    primary_exe: Option<&str>,
+    pids: &'a [(u32, String, u64)],
+    has_received_frames: bool,
+    consecutive_empty_ticks: u32,
+    tried_pids: &HashSet<u32>,
+) -> Option<(u32, &'a str, bool)> {
+    let matches_primary = |path: &str| {
+        primary_exe
+            .map(|prim| path.eq_ignore_ascii_case(prim))
+            .unwrap_or(false)
+    };
+
+    let current_entry = pids.iter().find(|(p, _, _)| *p == current_pid);
+
+    // 1. Current tracked PID exited while a child/sibling process of the same game is still running
+    if current_entry.is_none() {
+        if let Some(fpid) = fg_pid {
+            if let Some((p, path, _)) = pids.iter().find(|(p, _, _)| *p == fpid) {
+                return Some((*p, path.as_str(), true));
+            }
+        }
+        if let Some((p, path, _)) = pids.iter().find(|(_, path, _)| matches_primary(path)) {
+            return Some((*p, path.as_str(), true));
+        }
+        if let Some((p, path, _)) = pids.iter().max_by_key(|(_, _, mem)| *mem) {
+            return Some((*p, path.as_str(), true));
+        }
+        return None;
+    }
+
+    // 2. Foreground window belongs to a DIFFERENT process of the same game
+    if let Some(fpid) = fg_pid {
+        if fpid != current_pid {
+            if let Some((p, path, _)) = pids.iter().find(|(p, _, _)| *p == fpid) {
+                if !has_received_frames
+                    || consecutive_empty_ticks >= 2
+                    || matches_primary(path)
+                {
+                    return Some((*p, path.as_str(), false));
+                }
+            }
+        }
+    }
+
+    // 3. Game's primary (largest) executable spawned while bootstrapper has produced 0 frames
+    if !has_received_frames {
+        if let Some((p, path, _)) = pids
+            .iter()
+            .find(|(p, path, _)| *p != current_pid && !tried_pids.contains(p) && matches_primary(path))
+        {
+            return Some((*p, path.as_str(), false));
+        }
+    }
+
+    // 4. Fallback after 3 empty seconds: try highest-RAM untried sibling process (real 3D engines
+    //    use far more memory than bootstrap stubs, catching games with non-default primary exe names)
+    if !has_received_frames && consecutive_empty_ticks >= 3 {
+        let current_mem = current_entry.map(|(_, _, m)| *m).unwrap_or(0);
+        if let Some((p, path, mem)) = pids
+            .iter()
+            .filter(|(p, _, _)| *p != current_pid && !tried_pids.contains(p))
+            .max_by_key(|(_, _, m)| *m)
+        {
+            if *mem > current_mem {
+                return Some((*p, path.as_str(), false));
+            }
+        }
+    }
+
+    None
+}
+
 fn sleep_interruptible(dur: Duration, watcher_state: &WatcherState) -> bool {
     let start = Instant::now();
     while start.elapsed() < dur {
@@ -407,6 +487,8 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
             let mut cached_afk_threshold_s: u64 = 300;
             let mut cached_overlay_cfg: OverlayConfig = OverlayConfig::default();
             let mut last_cache_refresh = Instant::now() - GAME_CACHE_REFRESH;
+            let mut cached_preview_playtime: (i64, i64) = (0, 0);
+            let mut last_preview_pt_refresh = Instant::now() - Duration::from_secs(60);
             let mut active: Option<RunningSession> = None;
 
             loop {
@@ -479,7 +561,7 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                         .iter()
                         .find(|(g, _)| g.id == sess.game_id);
 
-                    if let Some((_, pids)) = still_running {
+                    if let Some((matched_game, pids)) = still_running {
                         let now_inst = Instant::now();
                         let delta_s = now_inst.duration_since(sess.last_tick).as_secs() as i64;
                         if delta_s > 0 {
@@ -491,6 +573,49 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                             let is_foreground = fg_pid.map(|p| pid_set.contains(&p)).unwrap_or(false);
                             let game_rect = if is_foreground { fg_rect } else { None };
                             let game_hwnd = if is_foreground { fg_hwnd } else { None };
+
+                            // Auto-retarget PresentMon when the real game engine spawns after a
+                            // launcher/bootstrapper stub (e.g. Unreal Engine `b1.exe` -> `b1-Win64-Shipping.exe`)
+                            let pids_with_mem: Vec<(u32, String, u64)> = pids
+                                .iter()
+                                .map(|(p, path)| {
+                                    let mem = sys
+                                        .process(Pid::from_u32(*p))
+                                        .map(|pi| pi.memory())
+                                        .unwrap_or(0);
+                                    (*p, path.clone(), mem)
+                                })
+                                .collect();
+                            if let Some((new_pid, new_path_ref, primary_exited)) =
+                                select_retarget_candidate(
+                                    sess.primary_pid,
+                                    fg_pid,
+                                    matched_game.executables.first().map(|s| s.as_str()),
+                                    &pids_with_mem,
+                                    sess.recorder.has_received_frames(),
+                                    sess.recorder.consecutive_empty_ticks(),
+                                    &sess.tried_pids,
+                                )
+                            {
+                                if primary_exited
+                                    || sess.last_retarget.elapsed() >= Duration::from_secs(2)
+                                {
+                                    let new_exe_path = new_path_ref.to_string();
+                                    let new_exe_name = Path::new(&new_exe_path)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(|s| s.to_string());
+                                    sess.primary_pid = new_pid;
+                                    sess.exe_path = new_exe_path.clone();
+                                    sess.tried_pids.insert(new_pid);
+                                    sess.last_retarget = now_inst;
+                                    sess.recorder.retarget(
+                                        new_pid,
+                                        new_exe_name,
+                                        Some(new_exe_path),
+                                    );
+                                }
+                            }
 
                             if is_foreground {
                                 sess.background_since = None;
@@ -570,22 +695,26 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                         let codec = VideoCodec::from_str_opt(
                                             &cached_overlay_cfg.benchmark_video_codec,
                                         );
-                                        let quality = VideoQuality::from_str_opt(
-                                            &cached_overlay_cfg.benchmark_video_quality,
-                                        );
+                                        let bitrate_mbps = cached_overlay_cfg
+                                            .benchmark_video_bitrate_mbps
+                                            .clamp(
+                                                video_recorder::MIN_VIDEO_BITRATE_MBPS,
+                                                video_recorder::MAX_VIDEO_BITRATE_MBPS,
+                                            );
                                         let fps = cached_overlay_cfg.benchmark_video_fps;
                                         match VideoRecorder::start(
                                             out_path,
                                             codec,
-                                            quality,
+                                            bitrate_mbps,
                                             fps,
                                             game_hwnd,
                                         ) {
                                             Ok(vr) => {
                                                 sess.active_video = Some(vr);
                                                 log::info!(
-                                                    "Started hardware video recording ({}, {}fps)",
+                                                    "Started hardware video recording ({}, {} Mbps, {}fps)",
                                                     codec.as_str(),
+                                                    bitrate_mbps,
                                                     fps
                                                 );
                                             }
@@ -693,6 +822,8 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                         }
                     } else if let Some(mut finished_sess) = active.take() {
                         finalize_session(&app, &db, &watcher_state, &mut finished_sess, true);
+                        // Force preview playtime cache refresh after a session completes
+                        last_preview_pt_refresh = Instant::now() - Duration::from_secs(60);
                     }
                 }
 
@@ -704,25 +835,40 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                             .lock()
                             .map(|mut h| h.sample())
                             .unwrap_or_default();
-                        let (today_s, all_time_s) =
-                            db.get_global_playtime_totals().unwrap_or((0, 0));
+                        if last_preview_pt_refresh.elapsed() >= Duration::from_secs(30) {
+                            if let Ok(totals) = db.get_global_playtime_totals() {
+                                cached_preview_playtime = totals;
+                            }
+                            last_preview_pt_refresh = Instant::now();
+                        }
                         overlay::render_preview_frame(
                             &app,
                             &cached_overlay_cfg,
                             sensors,
-                            today_s,
-                            all_time_s,
+                            cached_preview_playtime.0,
+                            cached_preview_playtime.1,
                         );
                     }
 
                     if let Some((game, pids)) = matched_pids_by_game.first() {
-                        // Prefer the game's primary executable (largest .exe) over any helper process
-                        let (primary_pid, exe_path) = game
-                            .executables
-                            .first()
-                            .and_then(|prim| {
+                        // Prefer foreground PID, then primary executable (largest .exe), then highest-RAM PID
+                        let (fg_pid_now, _, _) = foreground_window_info();
+                        let (primary_pid, exe_path) = fg_pid_now
+                            .and_then(|fp| pids.iter().find(|(p, _)| *p == fp).cloned())
+                            .or_else(|| {
+                                game.executables.first().and_then(|prim| {
+                                    pids.iter()
+                                        .find(|(_, p)| p.eq_ignore_ascii_case(prim))
+                                        .cloned()
+                                })
+                            })
+                            .or_else(|| {
                                 pids.iter()
-                                    .find(|(_, p)| p.eq_ignore_ascii_case(prim))
+                                    .max_by_key(|(p, _)| {
+                                        sys.process(Pid::from_u32(*p))
+                                            .map(|pi| pi.memory())
+                                            .unwrap_or(0)
+                                    })
                                     .cloned()
                             })
                             .unwrap_or_else(|| pids[0].clone());
@@ -802,12 +948,16 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     );
                                 }
 
+                                let mut tried_pids = HashSet::new();
+                                tried_pids.insert(primary_pid);
                                 active = Some(RunningSession {
                                     session_id,
                                     game_id: game.id.clone(),
                                     game_name: game.name.clone(),
                                     primary_pid,
                                     exe_path,
+                                    tried_pids,
+                                    last_retarget: now_inst,
                                     started_at,
                                     duration_s: 0,
                                     active_s: 0,
@@ -865,5 +1015,80 @@ mod tests {
 
         let unrelated = r"C:\Windows\System32\notepad.exe";
         assert!(match_process_to_game(unrelated, &unrelated.to_lowercase(), &games).is_none());
+    }
+
+    #[test]
+    fn retargets_from_unreal_bootstrapper_to_shipping_process() {
+        let bootstrap = r"D:\SteamLibrary\steamapps\common\BlackMythWukong\b1.exe";
+        let shipping =
+            r"D:\SteamLibrary\steamapps\common\BlackMythWukong\b1\Binaries\Win64\b1-Win64-Shipping.exe";
+        let pids = vec![
+            (1556_u32, bootstrap.to_string(), 25_000_000_u64),
+            (10320_u32, shipping.to_string(), 3_200_000_000_u64),
+        ];
+        let mut tried = HashSet::new();
+        tried.insert(1556);
+
+        // Case 1: Shipping engine spawns and takes foreground while b1.exe has 0 frames
+        let cand = select_retarget_candidate(
+            1556,
+            Some(10320),
+            Some(shipping),
+            &pids,
+            false,
+            1,
+            &tried,
+        );
+        assert_eq!(cand, Some((10320, shipping, false)));
+
+        // Case 2: Shipping engine spawns in background (user is on Discord) while b1.exe has 0 frames
+        let cand_bg = select_retarget_candidate(
+            1556,
+            Some(9999),
+            Some(shipping),
+            &pids,
+            false,
+            1,
+            &tried,
+        );
+        assert_eq!(cand_bg, Some((10320, shipping, false)));
+
+        // Case 3: Once locked on shipping PID with live frames, alt-tabbing to Discord must NOT flap
+        tried.insert(10320);
+        let no_flap = select_retarget_candidate(
+            10320,
+            Some(9999),
+            Some(shipping),
+            &pids,
+            true,
+            0,
+            &tried,
+        );
+        assert_eq!(no_flap, None);
+
+        // Case 4: Launcher rendered menu frames (has_received_frames=true), then real game takes foreground
+        let launcher_to_game = select_retarget_candidate(
+            1556,
+            Some(10320),
+            Some(shipping),
+            &pids,
+            true,
+            2,
+            &HashSet::from([1556]),
+        );
+        assert_eq!(launcher_to_game, Some((10320, shipping, false)));
+
+        // Case 5: Bootstrapper exits while shipping child continues running
+        let only_shipping = vec![(10320_u32, shipping.to_string(), 3_200_000_000_u64)];
+        let after_exit = select_retarget_candidate(
+            1556,
+            None,
+            Some(shipping),
+            &only_shipping,
+            false,
+            0,
+            &HashSet::from([1556]),
+        );
+        assert_eq!(after_exit, Some((10320, shipping, true)));
     }
 }

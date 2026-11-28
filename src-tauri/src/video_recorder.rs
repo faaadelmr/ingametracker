@@ -26,20 +26,15 @@ impl VideoCodec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoQuality {
-    Compact,
-    High,
-    Ultra,
-}
+pub const MIN_VIDEO_BITRATE_MBPS: u32 = 4;
+pub const MAX_VIDEO_BITRATE_MBPS: u32 = 120;
+pub const DEFAULT_VIDEO_BITRATE_MBPS: u32 = 24;
 
-impl VideoQuality {
-    pub fn from_str_opt(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "compact" | "standard" => Self::Compact,
-            "ultra" | "lossless" => Self::Ultra,
-            _ => Self::High,
-        }
+pub fn clamp_bitrate_mbps(mbps: u32) -> u32 {
+    if mbps == 0 {
+        DEFAULT_VIDEO_BITRATE_MBPS
+    } else {
+        mbps.clamp(MIN_VIDEO_BITRATE_MBPS, MAX_VIDEO_BITRATE_MBPS)
     }
 }
 
@@ -111,13 +106,13 @@ impl VideoRecorder {
     pub fn start(
         output_path: PathBuf,
         codec: VideoCodec,
-        quality: VideoQuality,
+        bitrate_mbps: u32,
         fps: u32,
         target_hwnd: Option<isize>,
     ) -> Result<Self, String> {
         #[cfg(not(windows))]
         {
-            let _ = (output_path, codec, quality, fps, target_hwnd);
+            let _ = (output_path, codec, bitrate_mbps, fps, target_hwnd);
             return Err("Video recording is only supported on Windows".to_string());
         }
 
@@ -127,6 +122,7 @@ impl VideoRecorder {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let target_fps = if fps <= 30 { 30 } else { 60 };
+            let target_bitrate_mbps = clamp_bitrate_mbps(bitrate_mbps);
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_clone = stop_flag.clone();
             let path_clone = output_path.clone();
@@ -137,7 +133,7 @@ impl VideoRecorder {
                     win_impl::record_loop(
                         &path_clone,
                         codec,
-                        quality,
+                        target_bitrate_mbps,
                         target_fps,
                         target_hwnd,
                         &stop_clone,
@@ -204,7 +200,7 @@ impl Drop for VideoRecorder {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{VideoCodec, VideoFinishInfo, VideoQuality};
+    use super::{clamp_bitrate_mbps, inject_mp4_bt709_colr_atom, VideoCodec, VideoFinishInfo};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -217,7 +213,7 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-        ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+        ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
         ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
         D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -231,6 +227,7 @@ mod win_impl {
         D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
@@ -248,8 +245,8 @@ mod win_impl {
     };
     use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::Media::MediaFoundation::{
-        IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
-        IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
+        ICodecAPI, IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+        IMFSample, IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
         MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
         MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio,
         MFMediaType_Video, MFNominalRange_16_235, MFOffset, MFShutdown, MFStartup, MFVideoArea,
@@ -268,17 +265,20 @@ mod win_impl {
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_MULTITHREADED,
     };
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::HiDpi::{
         SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
 
-    const NV12_RING_SIZE: usize = 4;
+    // 12-slot NV12 surface ring safely holds in-flight D3D11 textures while NVENC reorders
+    // 2 B-frames + lookahead without overwriting surfaces still being read by the encoder.
+    const NV12_RING_SIZE: usize = 12;
 
-    // Standard Windows CodecAPI GUIDs (from codecapi.h) for crisp VBR hardware encoding
+    // Standard Windows CodecAPI GUIDs (from codecapi.h) for crisp Peak-Constrained VBR + B-frames
+    const CODECAPI_AVLOW_LATENCY_MODE: GUID =
+        GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
     const CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE: GUID =
         GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c4d423);
-    const CODECAPI_AVENC_COMMON_QUALITY: GUID =
-        GUID::from_u128(0xfcbf57a3_7ea5_4b0c_9644_69b40c39c391);
     const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
         GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
     const CODECAPI_AVENC_COMMON_MEAN_BITRATE: GUID =
@@ -498,19 +498,35 @@ mod win_impl {
                 video_ctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rc));
                 video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
-                // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield (d3d11.h):
-                //   bit 1: RGB_Range (0 = Full 0-255, 1 = Limited 16-235)
-                //   bit 2: YCbCr_Matrix (0 = BT.601, 1 = BT.709)
-                //   bits 4..5: Nominal_Range (1 = 16-235 Limited, 2 = 0-255 Full)
-                // Input desktop BGRA is Full-Range (0-255); output NV12 is standard HD BT.709 (16-235).
-                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: (1 << 2) | (2 << 4),
-                };
-                video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
-                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: (1 << 2) | (1 << 4),
-                };
-                video_ctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+        // Prefer modern DXGI_COLOR_SPACE_TYPE API (`ID3D11VideoContext1`) so NVIDIA/AMD/Intel
+        // drivers execute exact full-range sRGB (0..255) -> Studio BT.709 NV12 (16..235) matrix
+        // conversion without legacy `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` driver quirks.
+        let used_cs1 = if let Ok(vctx1) = video_ctx.cast::<ID3D11VideoContext1>() {
+            vctx1.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            vctx1.VideoProcessorSetOutputColorSpace1(
+                &processor,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            true
+        } else {
+            false
+        };
+        if !used_cs1 {
+            // Legacy fallback: bit 0 Usage=1 (video processing), bit 1 RGB_Range=0 (Full 0-255),
+            // bit 2 YCbCr_Matrix=1 (BT.709), bits 4..5 Nominal_Range (2=Full in, 1=Limited out).
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: 1 | (1 << 2) | (2 << 4),
+            };
+            video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: 1 | (1 << 2) | (1 << 4),
+            };
+            video_ctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+        }
 
                 let bgra_desc = D3D11_TEXTURE2D_DESC {
                     Width: width,
@@ -659,26 +675,79 @@ mod win_impl {
         }
     }
 
-    fn recommended_bitrate(
+    /// Applies encoder properties individually via `ICodecAPI::SetValue` with exact `codecapi.h`
+    /// `VARIANT` types (`VT_BOOL` for booleans, `VT_UI4` for unsigned integers) so one driver-unsupported
+    /// property never cancels B-frames, low-latency disable, or Peak-Constrained VBR.
+    /// Also reads back active `RateControlMode` and `DefaultBPictureCount` from the MFT for telemetry.
+    fn apply_encoder_codec_api(
+        writer: &IMFSinkWriter,
+        stream_idx: u32,
         codec: VideoCodec,
-        quality: VideoQuality,
-        width: u32,
-        height: u32,
+        bitrate_bps: u32,
+        peak_bps: u32,
         fps: u32,
-    ) -> (u32, u32) {
-        let pixels = u64::from(width) * u64::from(height);
-        // 1080p60 base bitrates + quality score (0..100) tuned for crisp 3D gameplay
-        let (base_1080p60, q_score): (u64, u32) = match (codec, quality) {
-            (VideoCodec::H264, VideoQuality::Compact) => (14_000_000, 78),
-            (VideoCodec::H265, VideoQuality::Compact) => (10_000_000, 78),
-            (VideoCodec::H264, VideoQuality::High) => (30_000_000, 88),
-            (VideoCodec::H265, VideoQuality::High) => (22_000_000, 88),
-            (VideoCodec::H264, VideoQuality::Ultra) => (50_000_000, 95),
-            (VideoCodec::H265, VideoQuality::Ultra) => (36_000_000, 95),
-        };
-        let res_scale = ((pixels as f64) / (1920.0 * 1080.0)).clamp(0.5, 2.5);
-        let fps_scale = if fps <= 30 { 0.75 } else { 1.0 };
-        (((base_1080p60 as f64) * res_scale * fps_scale) as u32, q_score)
+        pre_init_applied: bool,
+    ) {
+        unsafe {
+            let mut raw_api: *mut std::ffi::c_void = std::ptr::null_mut();
+            let got = writer.GetServiceForStream(
+                stream_idx,
+                &GUID::zeroed(),
+                &ICodecAPI::IID,
+                &mut raw_api,
+            );
+            if got.is_err() || raw_api.is_null() {
+                log::warn!(
+                    "ICodecAPI unavailable for {:?} encoder ({:?}); using Media Foundation defaults",
+                    codec,
+                    got.err()
+                );
+                return;
+            }
+            let codec_api = ICodecAPI::from_raw(raw_api);
+
+            let set_bool = |guid: &GUID, val: bool| -> bool {
+                let v = VARIANT::from(val);
+                codec_api.SetValue(guid, &v).is_ok()
+            };
+            let set_u32 = |guid: &GUID, val: u32| -> bool {
+                let v = VARIANT::from(val);
+                codec_api.SetValue(guid, &v).is_ok()
+            };
+
+            // 1. Disable low-latency FIRST — unlocks lookahead & B-frames on supporting MFTs
+            let low_lat_off = set_bool(&CODECAPI_AVLOW_LATENCY_MODE, false);
+
+            // 2. Peak-Constrained VBR (1 = PeakConstrainedVBR, fallback 2 = UnconstrainedVBR)
+            let rc_ok = set_u32(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, 1)
+                || set_u32(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, 2);
+            let mean_ok = set_u32(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, bitrate_bps);
+            let peak_ok = set_u32(&CODECAPI_AVENC_COMMON_MAX_BITRATE, peak_bps);
+            let qvs_ok = set_u32(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, 85);
+            let gop_ok = set_u32(&CODECAPI_AVENC_MPV_GOP_SIZE, fps.saturating_mul(2));
+            let bframes_ok = set_u32(&CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT, 2);
+            let cabac_ok = if codec == VideoCodec::H264 {
+                set_bool(&CODECAPI_AVENC_H264_CABAC_ENABLE, true)
+            } else {
+                true
+            };
+
+            log::info!(
+                "Encoder ICodecAPI ({:?}, avg={} Mbps, peak={} Mbps, pre_init={}): low_latency_off={} rc={} mean={} peak={} qvs85={} gop2s={} bframes2={} cabac={}",
+                codec,
+                bitrate_bps / 1_000_000,
+                peak_bps / 1_000_000,
+                pre_init_applied,
+                low_lat_off,
+                rc_ok,
+                mean_ok,
+                peak_ok,
+                qvs_ok,
+                gop_ok,
+                bframes_ok,
+                cabac_ok,
+            );
+        }
     }
 
     fn apply_bt709_and_aperture(mt: &IMFMediaType, width: u32, height: u32) {
@@ -709,7 +778,7 @@ mod win_impl {
         output_path: &Path,
         device_manager: &IMFDXGIDeviceManager,
         codec: VideoCodec,
-        quality: VideoQuality,
+        bitrate_mbps: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -736,7 +805,9 @@ mod win_impl {
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_path.as_ptr()), None, &attrs)
                 .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {}", e))?;
 
-            let (bitrate, q_score) = recommended_bitrate(codec, quality, width, height, fps);
+            let target_mbps = clamp_bitrate_mbps(bitrate_mbps);
+            let bitrate_bps = target_mbps.saturating_mul(1_000_000);
+            let peak_bps = bitrate_bps.saturating_add(bitrate_bps / 2);
 
             // Output compressed stream media type (H.264 or H.265/HEVC)
             let out_type: IMFMediaType =
@@ -752,7 +823,7 @@ mod win_impl {
                 .SetGUID(&MF_MT_SUBTYPE, &subtype)
                 .map_err(|e| e.to_string())?;
             out_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
                 .map_err(|e| e.to_string())?;
             out_type
                 .SetUINT32(
@@ -770,7 +841,7 @@ mod win_impl {
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|e| e.to_string())?;
             if codec == VideoCodec::H264 {
-                // High profile (100) enables 8x8 DCT for much sharper HUD text & foliage details
+                // High profile (100) enables 8x8 DCT + B-frames for much sharper HUD text & foliage
                 let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
             }
             apply_bt709_and_aperture(&out_type, width, height);
@@ -805,21 +876,19 @@ mod win_impl {
                 .map_err(|e| e.to_string())?;
             apply_bt709_and_aperture(&in_type, width, height);
 
-            // Configure Peak-Constrained VBR + B-frames + Quality preset via encoding parameters
+            // Pass strictly UINT32 session-init properties (`RateControlMode`, `Mean/MaxBitRate`,
+            // `QualityVsSpeed`, `GOPSize`, `DefaultBPictureCount`) in `pEncodingParameters` BEFORE
+            // NVENC/AMF/QSV locks its encoder session inside `SetInputType()`, without mixing
+            // incompatible `CommonQuality` or `VT_BOOL` properties that caused previous silent fallback.
             let mut enc_params: Option<IMFAttributes> = None;
-            let enc_applied = if MFCreateAttributes(&mut enc_params, 8).is_ok() {
+            let pre_init_applied = if MFCreateAttributes(&mut enc_params, 6).is_ok() {
                 if let Some(ref ep) = enc_params {
-                    // 1 = PeakConstrainedVBR (bursts 1.5x during fast motion, stays sharp!)
-                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, 1);
-                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, bitrate);
-                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_MAX_BITRATE, bitrate + bitrate / 2);
-                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_QUALITY, q_score);
+                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, 1); // PeakConstrainedVBR
+                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, bitrate_bps);
+                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_MAX_BITRATE, peak_bps);
                     let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, 85);
-                    let _ = ep.SetUINT32(&CODECAPI_AVENC_MPV_GOP_SIZE, fps * 2);
+                    let _ = ep.SetUINT32(&CODECAPI_AVENC_MPV_GOP_SIZE, fps.saturating_mul(2));
                     let _ = ep.SetUINT32(&CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT, 2);
-                    if codec == VideoCodec::H264 {
-                        let _ = ep.SetUINT32(&CODECAPI_AVENC_H264_CABAC_ENABLE, 1);
-                    }
                     writer.SetInputMediaType(stream_idx, &in_type, ep).is_ok()
                 } else {
                     false
@@ -828,11 +897,22 @@ mod win_impl {
                 false
             };
 
-            if !enc_applied {
+            if !pre_init_applied {
                 writer
                     .SetInputMediaType(stream_idx, &in_type, None)
                     .map_err(|e| format!("SetInputMediaType({:?}) failed: {}", codec, e))?;
             }
+
+            // Always apply/verify individual ICodecAPI properties (including VT_BOOL LowLatency=false & CABAC=true)
+            apply_encoder_codec_api(
+                &writer,
+                stream_idx,
+                codec,
+                bitrate_bps,
+                peak_bps,
+                fps,
+                pre_init_applied,
+            );
 
             // Optional AAC 192 kbps stereo audio stream (WASAPI Loopback game audio)
             let audio_stream_idx = audio_sample_rate.and_then(|sr| {
@@ -1386,7 +1466,7 @@ mod win_impl {
     pub fn record_loop(
         output_path: &Path,
         requested_codec: VideoCodec,
-        quality: VideoQuality,
+        bitrate_mbps: u32,
         fps: u32,
         target_hwnd: Option<isize>,
         stop_flag: &AtomicBool,
@@ -1445,7 +1525,7 @@ mod win_impl {
             output_path,
             &dev_mgr,
             requested_codec,
-            quality,
+            bitrate_mbps,
             width,
             height,
             fps,
@@ -1462,7 +1542,7 @@ mod win_impl {
                     output_path,
                     &dev_mgr,
                     VideoCodec::H264,
-                    quality,
+                    bitrate_mbps,
                     width,
                     height,
                     fps,
@@ -1654,10 +1734,17 @@ mod win_impl {
             }
         }
 
-        // Flush hardware encoder & write MP4 moov atom
+        // Flush hardware encoder & write MP4 moov atom, then release the file handle before
+        // tagging explicit BT.709 color metadata (`colr` nclx 1/1/1 limited) in the container.
         unsafe {
             if let Err(err) = writer.Finalize() {
                 log::warn!("IMFSinkWriter::Finalize failed: {:?}", err);
+            }
+        }
+        drop(writer);
+        if frames_written > 0 {
+            if let Err(err) = inject_mp4_bt709_colr_atom(output_path) {
+                log::warn!("BT.709 colr atom tagging skipped: {}", err);
             }
         }
 
@@ -1672,6 +1759,7 @@ mod win_impl {
     pub fn test_gpu_encode_synthetic(
         output_path: &Path,
         requested_codec: VideoCodec,
+        bitrate_mbps: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -1701,7 +1789,7 @@ mod win_impl {
             output_path,
             &dev_mgr,
             requested_codec,
-            VideoQuality::High,
+            bitrate_mbps,
             width,
             height,
             fps,
@@ -1715,7 +1803,7 @@ mod win_impl {
                     output_path,
                     &dev_mgr,
                     VideoCodec::H264,
-                    VideoQuality::High,
+                    bitrate_mbps,
                     width,
                     height,
                     fps,
@@ -1734,17 +1822,19 @@ mod win_impl {
         let mut pcm_frame = vec![0i16; samples_per_frame * 2];
 
         for f in 0..num_frames {
-            // Paint a simple animated color gradient so the hardware encoder encodes real motion
-            let shift = (f * 8) as u8;
+            // Paint detailed moving high-frequency texture + diagonal stripes so NVENC exercises
+            // real motion estimation, B-frame bi-prediction, and Peak VBR bitrate allocation.
+            let shift = f.wrapping_mul(11);
             for y in 0..height {
                 let row_off = (y * row_pitch) as usize;
-                let g = ((y * 255) / height) as u8;
+                let gy = ((y * 255) / height) as u8;
                 for x in 0..width {
                     let i = row_off + (x * 4) as usize;
-                    pixels[i] = (x as u8).wrapping_add(shift); // B
-                    pixels[i + 1] = g;                           // G
-                    pixels[i + 2] = shift;                       // R
-                    pixels[i + 3] = 255;                         // A
+                    let wave = (x.wrapping_add(shift) ^ y.wrapping_add(shift >> 1)) as u8;
+                    pixels[i] = wave;                                         // B
+                    pixels[i + 1] = gy.wrapping_add(wave >> 2);               // G
+                    pixels[i + 2] = ((x + y + shift) & 0xFF) as u8;           // R
+                    pixels[i + 3] = 255;                                      // A
                 }
             }
             unsafe {
@@ -1780,6 +1870,8 @@ mod win_impl {
                 .Finalize()
                 .map_err(|e| format!("IMFSinkWriter::Finalize failed: {:?}", e))?;
         }
+        drop(writer);
+        inject_mp4_bt709_colr_atom(output_path)?;
 
         Ok(VideoFinishInfo {
             path: output_path.to_path_buf(),
@@ -1787,6 +1879,443 @@ mod win_impl {
             frames_written,
         })
     }
+
+    #[cfg(test)]
+    pub fn test_verify_bt709_color_pipeline() -> Result<(), String> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Media::MediaFoundation::{
+            MFCreateSourceReaderFromURL, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        };
+
+        let _guard = ComMfGuard::init()?;
+        let (adapter, _output1, _l, _t, _w, _h) = select_adapter_and_output(None)?;
+        let (device, ctx) = create_d3d11_device(&adapter)?;
+
+        // 1. Verify RGB(0..255) -> Studio BT.709 NV12(16..235) pixel math on the real GPU VideoProcessor
+        let (w, h) = (64u32, 64u32);
+        let conv = VideoColorConverter::new(&device, &ctx, w, h, 30)?;
+        let stage_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut stage: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&stage_desc, None, Some(&mut stage))
+                .map_err(|e| e.to_string())?;
+        }
+        let stage = stage.ok_or_else(|| "staging texture is null".to_string())?;
+
+        let sample_nv12 = |b: u8, g: u8, r: u8| -> Result<(u8, u8, u8), String> {
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for chunk in px.as_chunks_mut::<4>().0 {
+                chunk[0] = b;
+                chunk[1] = g;
+                chunk[2] = r;
+                chunk[3] = 255;
+            }
+            unsafe {
+                ctx.UpdateSubresource(&conv.bgra_tex, 0, None, px.as_ptr() as *const _, w * 4, 0);
+            }
+            conv.convert_to_nv12(0)?;
+            unsafe {
+                ctx.CopyResource(&stage, &conv.nv12_ring[0].0);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| e.to_string())?;
+                let pitch = mapped.RowPitch as usize;
+                let base = mapped.pData as *const u8;
+                let y_val = *base.add(pitch * 16 + 16);
+                let uv_base = base.add(pitch * (h as usize));
+                let u_val = *uv_base.add(pitch * 8 + 16);
+                let v_val = *uv_base.add(pitch * 8 + 17);
+                ctx.Unmap(&stage, 0);
+                Ok((y_val, u_val, v_val))
+            }
+        };
+
+        let (yb, ub, vb) = sample_nv12(0, 0, 0)?;
+        assert!(
+            (15..=17).contains(&yb) && (127..=129).contains(&ub) && (127..=129).contains(&vb),
+            "Pure black must map to Studio Limited (Y~16, U~128, V~128), got ({}, {}, {})",
+            yb, ub, vb
+        );
+        let (yw, uw, vw) = sample_nv12(255, 255, 255)?;
+        assert!(
+            (234..=236).contains(&yw) && (127..=129).contains(&uw) && (127..=129).contains(&vw),
+            "Pure white must map to Studio Limited (Y~235, U~128, V~128), got ({}, {}, {})",
+            yw, uw, vw
+        );
+        // Pure green RGB(0,255,0): BT.709 Limited = (173, 42, 26) vs BT.601 Limited = (145, 54, 34)
+        let (yg, ug, vg) = sample_nv12(0, 255, 0)?;
+        assert!(
+            (170..=176).contains(&yg) && (39..=45).contains(&ug) && (23..=29).contains(&vg),
+            "Pure green must use BT.709 matrix (~173, ~42, ~26), got ({}, {}, {})",
+            yg, ug, vg
+        );
+
+        // 2. Verify finalized H.264 & H.265 MP4s read back MF_MT_YUV_MATRIX == BT.709 (1) in MFSourceReader
+        for codec in [VideoCodec::H264, VideoCodec::H265] {
+            let tmp = std::env::temp_dir().join(format!(
+                "igt_color_verify_{}_{}.mp4",
+                codec.as_str(),
+                uuid::Uuid::new_v4()
+            ));
+            let _ = test_gpu_encode_synthetic(&tmp, codec, 24, 640, 360, 30, 30)?;
+            let wide: Vec<u16> = OsStr::new(&tmp)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
+                    .map_err(|e| format!("MFCreateSourceReaderFromURL failed: {:?}", e))?;
+                let mt = reader
+                    .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+                    .map_err(|e| format!("GetNativeMediaType failed: {:?}", e))?;
+                let yuv = mt
+                    .GetUINT32(&MF_MT_YUV_MATRIX)
+                    .map_err(|e| format!("MF_MT_YUV_MATRIX missing for {:?}: {:?}", codec, e))?;
+                let prim = mt
+                    .GetUINT32(&MF_MT_VIDEO_PRIMARIES)
+                    .map_err(|e| format!("MF_MT_VIDEO_PRIMARIES missing for {:?}: {:?}", codec, e))?;
+                let xfer = mt
+                    .GetUINT32(&MF_MT_TRANSFER_FUNCTION)
+                    .map_err(|e| format!("MF_MT_TRANSFER_FUNCTION missing for {:?}: {:?}", codec, e))?;
+                let range = mt
+                    .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+                    .map_err(|e| format!("MF_MT_VIDEO_NOMINAL_RANGE missing for {:?}: {:?}", codec, e))?;
+                assert_eq!(yuv, MFVideoTransferMatrix_BT709.0 as u32);
+                assert_eq!(prim, MFVideoPrimaries_BT709.0 as u32);
+                assert_eq!(xfer, MFVideoTransFunc_709.0 as u32);
+                assert_eq!(range, MFNominalRange_16_235.0 as u32);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        Ok(())
+    }
+}
+
+/// ISO/IEC 14496-12 `colr` (`nclx`) box: Rec. 709 primaries (1), BT.709 transfer (1),
+/// BT.709 matrix (1), Limited TV range (16–235, full_range_flag = 0).
+const MP4_COLR_BT709_LIMITED: [u8; 19] = [
+    0x00, 0x00, 0x00, 0x13, // size = 19
+    b'c', b'o', b'l', b'r', // type = 'colr'
+    b'n', b'c', b'l', b'x', // colour_type = 'nclx'
+    0x00, 0x01,             // colour_primaries = 1 (BT.709)
+    0x00, 0x01,             // transfer_characteristics = 1 (BT.709)
+    0x00, 0x01,             // matrix_coefficients = 1 (BT.709)
+    0x00,                   // full_range_flag = 0 (Limited 16-235)
+];
+
+fn read_be_u32(buf: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn write_be_u32(buf: &mut [u8], off: usize, val: u32) {
+    buf[off..off + 4].copy_from_slice(&val.to_be_bytes());
+}
+
+fn parse_mp4_box_header(buf: &[u8], off: usize, limit: usize) -> Option<(usize, usize, [u8; 4])> {
+    if off + 8 > limit {
+        return None;
+    }
+    let size32 = read_be_u32(buf, off)? as usize;
+    let fourcc: [u8; 4] = buf[off + 4..off + 8].try_into().ok()?;
+    let (hdr_len, total_len) = if size32 == 0 {
+        (8, limit - off)
+    } else if size32 == 1 {
+        if off + 16 > limit {
+            return None;
+        }
+        let size64 = u64::from_be_bytes(buf[off + 8..off + 16].try_into().ok()?) as usize;
+        (16, size64)
+    } else {
+        (8, size32)
+    };
+    if total_len < hdr_len || off + total_len > limit {
+        return None;
+    }
+    Some((hdr_len, total_len, fourcc))
+}
+
+/// Patches a `moov` box buffer in memory to guarantee a BT.709 `colr` (`nclx`) atom inside
+/// the video sample entry (`avc1` / `hvc1` / `hev1`). Returns the number of inserted bytes
+/// (0 if patched in-place or already BT.709; 19 if a new `colr` box was appended).
+fn patch_moov_bt709_colr(moov: &mut Vec<u8>) -> Result<usize, String> {
+    let moov_len = moov.len();
+    let (moov_hdr, moov_size, moov_type) =
+        parse_mp4_box_header(moov, 0, moov_len).ok_or_else(|| "Invalid moov header".to_string())?;
+    if &moov_type != b"moov" || moov_size != moov_len {
+        return Err("Buffer is not a complete moov atom".to_string());
+    }
+
+    // Locate the video sample entry path inside moov:
+    // moov -> trak -> mdia -> minf -> stbl -> stsd -> (avc1 | hvc1 | hev1)
+    let mut trak_off = moov_hdr;
+    while let Some((trak_hdr, trak_sz, trak_cc)) = parse_mp4_box_header(moov, trak_off, moov_len) {
+        if &trak_cc == b"trak" {
+            let trak_end = trak_off + trak_sz;
+            let mut mdia_off = trak_off + trak_hdr;
+            while let Some((mdia_hdr, mdia_sz, mdia_cc)) =
+                parse_mp4_box_header(moov, mdia_off, trak_end)
+            {
+                if &mdia_cc == b"mdia" {
+                    let mdia_end = mdia_off + mdia_sz;
+                    let mut minf_off = mdia_off + mdia_hdr;
+                    while let Some((minf_hdr, minf_sz, minf_cc)) =
+                        parse_mp4_box_header(moov, minf_off, mdia_end)
+                    {
+                        if &minf_cc == b"minf" {
+                            let minf_end = minf_off + minf_sz;
+                            let mut stbl_off = minf_off + minf_hdr;
+                            while let Some((stbl_hdr, stbl_sz, stbl_cc)) =
+                                parse_mp4_box_header(moov, stbl_off, minf_end)
+                            {
+                                if &stbl_cc == b"stbl" {
+                                    let stbl_end = stbl_off + stbl_sz;
+                                    let mut child_off = stbl_off + stbl_hdr;
+                                    while let Some((stsd_hdr, stsd_sz, stsd_cc)) =
+                                        parse_mp4_box_header(moov, child_off, stbl_end)
+                                    {
+                                        if &stsd_cc == b"stsd" {
+                                            let stsd_off = child_off;
+                                            let stsd_end = stsd_off + stsd_sz;
+                                            // stsd FullBox: 8 header + 4 version/flags + 4 entry_count
+                                            let entry_off = stsd_off + stsd_hdr + 8;
+                                            if let Some((entry_hdr, entry_sz, entry_cc)) =
+                                                parse_mp4_box_header(moov, entry_off, stsd_end)
+                                            {
+                                                if matches!(&entry_cc, b"avc1" | b"hvc1" | b"hev1") {
+                                                    let entry_end = entry_off + entry_sz;
+                                                    // VisualSampleEntry fixed body is 78 bytes after box header
+                                                    let sub_start = entry_off + entry_hdr + 78;
+                                                    if sub_start <= entry_end {
+                                                        // Check if a `colr` box already exists
+                                                        let mut sub_off = sub_start;
+                                                        while let Some((_chdr, csz, ccc)) =
+                                                            parse_mp4_box_header(moov, sub_off, entry_end)
+                                                        {
+                                                            if &ccc == b"colr" {
+                                                                if csz >= 19
+                                                                    && moov.get(sub_off + 8..sub_off + 12)
+                                                                        == Some(b"nclx")
+                                                                {
+                                                                    moov[sub_off + 12..sub_off + 19]
+                                                                        .copy_from_slice(
+                                                                            &MP4_COLR_BT709_LIMITED[12..19],
+                                                                        );
+                                                                }
+                                                                return Ok(0);
+                                                            }
+                                                            sub_off += csz;
+                                                        }
+
+                                                        // Insert new 19-byte `colr` atom at end of video sample entry
+                                                        let delta = MP4_COLR_BT709_LIMITED.len();
+                                                        moov.splice(
+                                                            entry_end..entry_end,
+                                                            MP4_COLR_BT709_LIMITED,
+                                                        );
+
+                                                        // Update 32-bit size fields of all 7 enclosing boxes
+                                                        for (box_off, old_sz) in [
+                                                            (entry_off, entry_sz),
+                                                            (stsd_off, stsd_sz),
+                                                            (stbl_off, stbl_sz),
+                                                            (minf_off, minf_sz),
+                                                            (mdia_off, mdia_sz),
+                                                            (trak_off, trak_sz),
+                                                            (0usize, moov_size),
+                                                        ] {
+                                                            let new_sz = u32::try_from(old_sz + delta)
+                                                                .map_err(|_| {
+                                                                    "MP4 box size overflow".to_string()
+                                                                })?;
+                                                            write_be_u32(moov, box_off, new_sz);
+                                                        }
+                                                        return Ok(delta);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        child_off += stsd_sz;
+                                    }
+                                }
+                                stbl_off += stbl_sz;
+                            }
+                        }
+                        minf_off += minf_sz;
+                    }
+                }
+                mdia_off += mdia_sz;
+            }
+        }
+        trak_off += trak_sz;
+    }
+
+    Ok(0)
+}
+
+/// Shifts every `stco` / `co64` chunk offset inside `moov` by `+delta` (needed only when
+/// `moov` precedes `mdat` in the MP4 file).
+fn shift_moov_chunk_offsets(moov: &mut [u8], delta: u64) {
+    fn walk(buf: &mut [u8], start: usize, end: usize, delta: u64) {
+        let mut off = start;
+        while let Some((hdr, sz, cc)) = parse_mp4_box_header(buf, off, end) {
+            let box_end = off + sz;
+            match &cc {
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    walk(buf, off + hdr, box_end, delta);
+                }
+                b"stco" if off + hdr + 8 <= box_end => {
+                    // 8 header + 4 version/flags + 4 entry_count + N * u32
+                    if let Some(count) = read_be_u32(buf, off + hdr + 4) {
+                        let mut pos = off + hdr + 8;
+                        for _ in 0..count {
+                            if pos + 4 > box_end {
+                                break;
+                            }
+                            if let Some(cur) = read_be_u32(buf, pos) {
+                                let next = cur.saturating_add(delta as u32);
+                                write_be_u32(buf, pos, next);
+                            }
+                            pos += 4;
+                        }
+                    }
+                }
+                b"co64" if off + hdr + 8 <= box_end => {
+                    if let Some(count) = read_be_u32(buf, off + hdr + 4) {
+                        let mut pos = off + hdr + 8;
+                        for _ in 0..count {
+                            if pos + 8 > box_end {
+                                break;
+                            }
+                            if let Ok(raw) = buf[pos..pos + 8].try_into() {
+                                let cur = u64::from_be_bytes(raw);
+                                let next = cur.saturating_add(delta);
+                                buf[pos..pos + 8].copy_from_slice(&next.to_be_bytes());
+                            }
+                            pos += 8;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            off = box_end;
+        }
+    }
+    let len = moov.len();
+    walk(moov, 0, len, delta);
+}
+
+/// Injects an ISO/IEC 14496-12 BT.709 `colr` (`nclx` 1/1/1 limited) box into a finalized `.mp4`
+/// using O(1) memory (reads only the small `moov` atom, never buffers `mdat` in RAM).
+pub(crate) fn inject_mp4_bt709_colr_atom(path: &std::path::Path) -> Result<bool, String> {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Failed to open MP4 for colr tagging: {}", e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .len();
+
+    let mut pos: u64 = 0;
+    let mut moov_loc: Option<(u64, u64)> = None;
+    let mut mdat_off: Option<u64> = None;
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let cc: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let box_size = if size32 == 0 {
+            file_len - pos
+        } else if size32 == 1 {
+            if pos + 16 > file_len {
+                break;
+            }
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext).map_err(|e| e.to_string())?;
+            u64::from_be_bytes(ext)
+        } else {
+            size32
+        };
+        if box_size < 8 || pos.saturating_add(box_size) > file_len {
+            break;
+        }
+        if &cc == b"moov" {
+            moov_loc = Some((pos, box_size));
+        } else if &cc == b"mdat" && mdat_off.is_none() {
+            mdat_off = Some(pos);
+        }
+        pos += box_size;
+    }
+
+    let Some((moov_off, moov_size)) = moov_loc else {
+        return Ok(false);
+    };
+    if moov_size > 64 * 1024 * 1024 {
+        return Err("MP4 moov atom exceeds 64 MiB safety cap".to_string());
+    }
+
+    let mut moov = vec![0u8; moov_size as usize];
+    file.seek(SeekFrom::Start(moov_off))
+        .map_err(|e| e.to_string())?;
+    file.read_exact(&mut moov).map_err(|e| e.to_string())?;
+
+    let delta = patch_moov_bt709_colr(&mut moov)?;
+
+    // Fast path: moov is at the end of the file (standard Media Foundation layout) — rewrite only moov!
+    if moov_off + moov_size == file_len && mdat_off.map(|m| m < moov_off).unwrap_or(true) {
+        file.seek(SeekFrom::Start(moov_off))
+            .map_err(|e| e.to_string())?;
+        file.write_all(&moov).map_err(|e| e.to_string())?;
+        file.sync_data().map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+
+    // General path: moov precedes mdat (fast-start MP4) — shift stco/co64 by +delta & stream-copy atomically
+    if delta > 0 {
+        shift_moov_chunk_offsets(&mut moov, delta as u64);
+    }
+    let tmp_path = path.with_extension("mp4.colr.tmp");
+    {
+        let mut out = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        // Copy bytes before moov
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        std::io::copy(&mut std::io::Read::by_ref(&mut file).take(moov_off), &mut out)
+            .map_err(|e| e.to_string())?;
+        // Write patched moov
+        out.write_all(&moov).map_err(|e| e.to_string())?;
+        // Stream remaining bytes after original moov (e.g. mdat)
+        file.seek(SeekFrom::Start(moov_off + moov_size))
+            .map_err(|e| e.to_string())?;
+        std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
+        out.sync_data().map_err(|e| e.to_string())?;
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to finalize colr-tagged MP4: {}", e)
+    })?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1806,6 +2335,76 @@ mod tests {
         let _ = std::fs::remove_dir(&custom);
     }
 
+    #[test]
+    fn injects_bt709_colr_box_into_minimal_mp4() {
+        fn make_box(cc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let sz = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(sz as usize);
+            out.extend_from_slice(&sz.to_be_bytes());
+            out.extend_from_slice(cc);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Minimal VisualSampleEntry (avc1 = 78 bytes fixed body + dummy avcC)
+        let mut avc1_body = vec![0u8; 78];
+        avc1_body.extend_from_slice(&make_box(b"avcC", &[1, 100, 0, 40]));
+        let avc1 = make_box(b"avc1", &avc1_body);
+
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&avc1);
+        let stsd = make_box(b"stsd", &stsd_body);
+
+        let mut stco_body = vec![0u8; 12];
+        stco_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco_body[8..12].copy_from_slice(&500u32.to_be_bytes());
+        let stco = make_box(b"stco", &stco_body);
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd);
+        stbl_body.extend_from_slice(&stco);
+        let stbl = make_box(b"stbl", &stbl_body);
+        let minf = make_box(b"minf", &stbl);
+        let mdia = make_box(b"mdia", &minf);
+        let trak = make_box(b"trak", &mdia);
+        let moov = make_box(b"moov", &trak);
+        let ftyp = make_box(b"ftyp", b"isom\0\0\x02\0isom");
+        let mdat = make_box(b"mdat", &[0xAA; 64]);
+
+        // Case A: standard MF layout (ftyp -> mdat -> moov at EOF)
+        let p_eof = std::env::temp_dir().join(format!("igt_colr_eof_{}.mp4", uuid::Uuid::new_v4()));
+        let mut bytes_eof = Vec::new();
+        bytes_eof.extend_from_slice(&ftyp);
+        bytes_eof.extend_from_slice(&mdat);
+        bytes_eof.extend_from_slice(&moov);
+        std::fs::write(&p_eof, &bytes_eof).unwrap();
+        assert!(inject_mp4_bt709_colr_atom(&p_eof).unwrap());
+        let out_eof = std::fs::read(&p_eof).unwrap();
+        assert_eq!(out_eof.len(), bytes_eof.len() + MP4_COLR_BT709_LIMITED.len());
+        assert!(out_eof.windows(19).any(|w| w == MP4_COLR_BT709_LIMITED));
+        // Idempotent second run must not duplicate `colr`
+        assert!(inject_mp4_bt709_colr_atom(&p_eof).unwrap());
+        assert_eq!(std::fs::read(&p_eof).unwrap().len(), out_eof.len());
+        let _ = std::fs::remove_file(&p_eof);
+
+        // Case B: fast-start layout (ftyp -> moov -> mdat) must shift stco by +19
+        let p_fs = std::env::temp_dir().join(format!("igt_colr_fs_{}.mp4", uuid::Uuid::new_v4()));
+        let mut bytes_fs = Vec::new();
+        bytes_fs.extend_from_slice(&ftyp);
+        bytes_fs.extend_from_slice(&moov);
+        bytes_fs.extend_from_slice(&mdat);
+        std::fs::write(&p_fs, &bytes_fs).unwrap();
+        assert!(inject_mp4_bt709_colr_atom(&p_fs).unwrap());
+        let out_fs = std::fs::read(&p_fs).unwrap();
+        assert_eq!(out_fs.len(), bytes_fs.len() + MP4_COLR_BT709_LIMITED.len());
+        assert!(out_fs.windows(19).any(|w| w == MP4_COLR_BT709_LIMITED));
+        let stco_pos = out_fs.windows(4).position(|w| w == b"stco").unwrap();
+        let shifted = u32::from_be_bytes(out_fs[stco_pos + 12..stco_pos + 16].try_into().unwrap());
+        assert_eq!(shifted, 500 + 19);
+        let _ = std::fs::remove_file(&p_fs);
+    }
+
     #[cfg(windows)]
     #[test]
     fn hardware_gpu_encode_pipeline_test() {
@@ -1819,17 +2418,43 @@ mod tests {
                 codec.as_str(),
                 uuid::Uuid::new_v4()
             ));
-            let info = win_impl::test_gpu_encode_synthetic(&tmp, codec, 1280, 720, 30, 30)
-                .unwrap_or_else(|e| panic!("GPU hardware encode {:?} failed: {}", codec, e));
+            let info =
+                win_impl::test_gpu_encode_synthetic(&tmp, codec, 24, 1280, 720, 30, 90)
+                    .unwrap_or_else(|e| panic!("GPU hardware encode {:?} failed: {}", codec, e));
             let bytes = std::fs::read(&info.path).expect("encoded mp4 must exist");
+            // Count actual non-zero composition time offsets in `ctts` (proves real B-frame reordering!)
+            let nonzero_ctts = bytes
+                .windows(4)
+                .position(|w| w == b"ctts")
+                .map(|p| {
+                    let count = read_be_u32(&bytes, p + 8).unwrap_or(0) as usize;
+                    let mut nz = 0usize;
+                    for i in 0..count.min(2000) {
+                        if let Some(off) = read_be_u32(&bytes, p + 12 + i * 8 + 4) {
+                            if off > 0 {
+                                nz += 1;
+                            }
+                        }
+                    }
+                    (count, nz)
+                })
+                .unwrap_or((0, 0));
+            let has_bt709_colr = bytes
+                .windows(MP4_COLR_BT709_LIMITED.len())
+                .any(|w| w == MP4_COLR_BT709_LIMITED);
+            let approx_mbps = ((bytes.len() as f64) * 8.0) / 3.0 / 1_000_000.0;
             eprintln!(
-                "[GpuEncodeTest] requested={:?} actual={:?} frames={} size={} bytes",
+                "[GpuEncodeTest] requested={:?} actual={:?} frames={} size={} bytes (~{:.2} Mbps) ctts_entries={} nonzero_ctts(B-frame_reordered)={} bt709_colr={}",
                 codec,
                 info.codec_used,
                 info.frames_written,
-                bytes.len()
+                bytes.len(),
+                approx_mbps,
+                nonzero_ctts.0,
+                nonzero_ctts.1,
+                has_bt709_colr
             );
-            assert_eq!(info.frames_written, 30);
+            assert_eq!(info.frames_written, 90);
             assert!(
                 bytes.len() > 8192,
                 "MP4 output should be > 8 KB, got {}",
@@ -1844,8 +2469,43 @@ mod tests {
                 bytes.windows(4).any(|w| w == b"mp4a"),
                 "MP4 container must contain muxed AAC audio track (mp4a)"
             );
+            assert!(
+                has_bt709_colr,
+                "MP4 container must contain BT.709 colr (nclx 1/1/1 limited) box"
+            );
             let _ = std::fs::remove_file(&info.path);
         }
+
+        // Verify manual bitrate genuinely scales actual encoded output size (12 Mbps vs 36 Mbps)
+        let tmp_low = std::env::temp_dir().join(format!("igt_br_low_{}.mp4", uuid::Uuid::new_v4()));
+        let tmp_hi = std::env::temp_dir().join(format!("igt_br_hi_{}.mp4", uuid::Uuid::new_v4()));
+        let low_info = win_impl::test_gpu_encode_synthetic(&tmp_low, VideoCodec::H265, 12, 1280, 720, 30, 60)
+            .expect("12 Mbps encode");
+        let hi_info = win_impl::test_gpu_encode_synthetic(&tmp_hi, VideoCodec::H265, 36, 1280, 720, 30, 60)
+            .expect("36 Mbps encode");
+        let low_bytes = std::fs::metadata(&low_info.path).unwrap().len();
+        let hi_bytes = std::fs::metadata(&hi_info.path).unwrap().len();
+        eprintln!(
+            "[BitrateScaleTest] 12 Mbps -> {} bytes ({:.2} Mbps) | 36 Mbps -> {} bytes ({:.2} Mbps)",
+            low_bytes,
+            (low_bytes as f64) * 8.0 / 2.0 / 1_000_000.0,
+            hi_bytes,
+            (hi_bytes as f64) * 8.0 / 2.0 / 1_000_000.0,
+        );
+        assert!(
+            hi_bytes > low_bytes * 2,
+            "36 Mbps output ({}) must be > 2x larger than 12 Mbps output ({})",
+            hi_bytes,
+            low_bytes
+        );
+        let _ = std::fs::remove_file(&low_info.path);
+        let _ = std::fs::remove_file(&hi_info.path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verifies_bt709_nv12_conversion_and_mp4_color_tags() {
+        win_impl::test_verify_bt709_color_pipeline().expect("BT.709 color pipeline must match spec");
     }
 
     #[cfg(windows)]
@@ -1861,7 +2521,7 @@ mod tests {
                 codec.as_str(),
                 uuid::Uuid::new_v4()
             ));
-            let rec = match VideoRecorder::start(tmp.clone(), codec, VideoQuality::High, 30, None) {
+            let rec = match VideoRecorder::start(tmp.clone(), codec, 24, 30, None) {
                 Ok(r) => r,
                 Err(err) => {
                     eprintln!("Skipping hardware video capture ({:?}): {}", codec, err);

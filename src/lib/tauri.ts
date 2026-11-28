@@ -369,7 +369,7 @@ export interface OverlayConfig {
   benchmarkDurationS: number;
   recordBenchmarkVideo: boolean;
   benchmarkVideoCodec: "h264" | "h265";
-  benchmarkVideoQuality: "compact" | "high" | "ultra";
+  benchmarkVideoBitrateMbps: number;
   benchmarkVideoFps: 30 | 60;
   benchmarkVideoDir: string;
 }
@@ -409,7 +409,7 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   benchmarkDurationS: 60,
   recordBenchmarkVideo: false,
   benchmarkVideoCodec: "h264",
-  benchmarkVideoQuality: "high",
+  benchmarkVideoBitrateMbps: 24,
   benchmarkVideoFps: 60,
   benchmarkVideoDir: "",
 };

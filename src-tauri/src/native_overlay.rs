@@ -428,7 +428,7 @@ mod win32_impl {
         // 0. Active Benchmark Recorder banner (if Ctrl+Shift+B is recording)
         if let Some(rem) = frame.benchmark_remaining_s {
             rows.push(HudRow {
-                label: "BENCH".to_string(),
+                label: "Benchmark".to_string(),
                 label_rgb: RED,
                 spans: vec![
                     span_bold(format!("REC {}s", rem), AMBER_SOFT),

@@ -17,6 +17,9 @@ export default function OverlaySettingsPanel() {
   const [durationDraft, setDurationDraft] = useState<string>(
     String(DEFAULT_OVERLAY_CONFIG.benchmarkDurationS),
   );
+  const [bitrateDraft, setBitrateDraft] = useState<string>(
+    String(DEFAULT_OVERLAY_CONFIG.benchmarkVideoBitrateMbps),
+  );
   const [previewing, setPreviewing] = useState(false);
   const [celebrating, setCelebrating] = useState(false);
 
@@ -24,6 +27,7 @@ export default function OverlaySettingsPanel() {
     getOverlayConfig().then((cfg) => {
       setConfig(cfg);
       setDurationDraft(String(cfg.benchmarkDurationS || 60));
+      setBitrateDraft(String(cfg.benchmarkVideoBitrateMbps || 24));
     });
     return () => {
       setOverlayPreview(false);
@@ -37,6 +41,9 @@ export default function OverlaySettingsPanel() {
     if (patch.benchmarkDurationS !== undefined) {
       setDurationDraft(String(patch.benchmarkDurationS));
     }
+    if (patch.benchmarkVideoBitrateMbps !== undefined) {
+      setBitrateDraft(String(patch.benchmarkVideoBitrateMbps));
+    }
     await saveOverlayConfig(next);
   }
 
@@ -48,6 +55,17 @@ export default function OverlaySettingsPanel() {
     setDurationDraft(String(clamped));
     if (clamped !== config.benchmarkDurationS) {
       update({ benchmarkDurationS: clamped });
+    }
+  }
+
+  function commitVideoBitrate(raw: string) {
+    const parsed = parseInt(raw, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(120, Math.max(4, parsed))
+      : config.benchmarkVideoBitrateMbps || 24;
+    setBitrateDraft(String(clamped));
+    if (clamped !== config.benchmarkVideoBitrateMbps) {
+      update({ benchmarkVideoBitrateMbps: clamped });
     }
   }
 
@@ -355,7 +373,7 @@ export default function OverlaySettingsPanel() {
         </div>
 
         <div
-          className={`grid grid-cols-1 gap-4 sm:grid-cols-3 ${
+          className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${
             !config.recordBenchmarkVideo ? "pointer-events-none opacity-45" : ""
           }`}
         >
@@ -376,24 +394,6 @@ export default function OverlaySettingsPanel() {
           </div>
           <div className="min-w-0 space-y-1.5">
             <label className="block text-xs font-medium text-[var(--ink-secondary)]">
-              {t("overlay.videoQuality")}
-            </label>
-            <select
-              value={config.benchmarkVideoQuality || "high"}
-              onChange={(e) =>
-                update({
-                  benchmarkVideoQuality: e.target.value as "compact" | "high" | "ultra",
-                })
-              }
-              className="igt-select w-full min-w-0 px-3 py-1.5 text-xs"
-            >
-              <option value="compact">{t("overlay.videoQualityCompact")}</option>
-              <option value="high">{t("overlay.videoQualityHigh")}</option>
-              <option value="ultra">{t("overlay.videoQualityUltra")}</option>
-            </select>
-          </div>
-          <div className="min-w-0 space-y-1.5">
-            <label className="block text-xs font-medium text-[var(--ink-secondary)]">
               {t("overlay.videoFps")}
             </label>
             <select
@@ -406,6 +406,64 @@ export default function OverlaySettingsPanel() {
               <option value={60}>60 FPS</option>
               <option value={30}>30 FPS</option>
             </select>
+          </div>
+        </div>
+
+        {/* Manual target bitrate input (same pattern as Benchmark duration) */}
+        <div
+          className={`space-y-1.5 ${
+            !config.recordBenchmarkVideo ? "pointer-events-none opacity-45" : ""
+          }`}
+        >
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.videoBitrate")}
+          </label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="relative min-w-[116px] flex-1">
+              <input
+                type="number"
+                min={4}
+                max={120}
+                step={2}
+                value={bitrateDraft}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setBitrateDraft(raw);
+                  const n = parseInt(raw, 10);
+                  if (Number.isFinite(n) && n >= 4 && n <= 120) {
+                    const next = { ...config, benchmarkVideoBitrateMbps: n };
+                    setConfig(next);
+                    saveOverlayConfig(next);
+                  }
+                }}
+                onBlur={() => commitVideoBitrate(bitrateDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    commitVideoBitrate(bitrateDraft);
+                  }
+                }}
+                className="igt-input w-full py-1.5 pl-3 pr-12 font-mono text-xs"
+              />
+              <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--ink-muted)]">
+                Mbps
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {[12, 20, 30, 50].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => update({ benchmarkVideoBitrateMbps: preset })}
+                  className={`rounded-md border px-2 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
+                    (config.benchmarkVideoBitrateMbps || 24) === preset
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                      : "border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  {preset}M
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

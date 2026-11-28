@@ -60,6 +60,10 @@ fn default_video_quality() -> String {
     "high".to_string()
 }
 
+fn default_video_bitrate_mbps() -> u32 {
+    24
+}
+
 fn default_video_fps() -> u32 {
     60
 }
@@ -122,6 +126,8 @@ pub struct OverlayConfig {
     pub benchmark_video_codec: String,
     #[serde(default = "default_video_quality")]
     pub benchmark_video_quality: String,
+    #[serde(default = "default_video_bitrate_mbps")]
+    pub benchmark_video_bitrate_mbps: u32,
     #[serde(default = "default_video_fps")]
     pub benchmark_video_fps: u32,
     #[serde(default)]
@@ -166,6 +172,7 @@ impl Default for OverlayConfig {
             record_benchmark_video: false,
             benchmark_video_codec: default_video_codec(),
             benchmark_video_quality: default_video_quality(),
+            benchmark_video_bitrate_mbps: default_video_bitrate_mbps(),
             benchmark_video_fps: default_video_fps(),
             benchmark_video_dir: String::new(),
         }

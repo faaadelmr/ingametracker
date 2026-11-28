@@ -513,6 +513,7 @@ pub struct SessionRecorder {
     api_probed: bool,
     presentmon: Option<PresentMonHandle>,
     ticks_without_frames: u32,
+    consecutive_empty_ticks: u32,
     used_name_fallback: bool,
     pending_batch: Vec<SampleInput>,
     /// Dedicated time-based rolling ring buffer (2s, RTSS-style) so live 1% low responds immediately.
@@ -582,6 +583,7 @@ impl SessionRecorder {
             api_probed: false,
             presentmon,
             ticks_without_frames: 0,
+            consecutive_empty_ticks: 0,
             used_name_fallback: false,
             pending_batch: Vec::with_capacity(16),
             recent_frametimes_ms: VecDeque::with_capacity(300),
@@ -651,6 +653,50 @@ impl SessionRecorder {
             .as_ref()
             .map(|p| p.is_alive())
             .unwrap_or(false)
+    }
+
+    pub fn has_received_frames(&self) -> bool {
+        self.total_frames_seen > 0
+    }
+
+    pub fn consecutive_empty_ticks(&self) -> u32 {
+        self.consecutive_empty_ticks
+    }
+
+    /// Retargets PresentMon to a newly discovered rendering child/sibling process for the same game
+    /// (e.g. Unreal Engine `b1.exe` bootstrapper -> `b1-Win64-Shipping.exe`, or game launcher -> engine).
+    pub fn retarget(
+        &mut self,
+        new_pid: u32,
+        new_exe_name: Option<String>,
+        new_exe_path: Option<String>,
+    ) {
+        if self.pid == new_pid && self.is_presentmon_active() {
+            return;
+        }
+        log::info!(
+            "Retargeting PresentMon from PID {} ({:?}) -> PID {} ({:?})",
+            self.pid,
+            self.exe_name,
+            new_pid,
+            new_exe_name
+        );
+        // Drop previous PresentMon handle first so the ETW session is released cleanly
+        self.presentmon = None;
+        self.pid = new_pid;
+        self.exe_name = new_exe_name;
+        self.exe_path = new_exe_path;
+        self.ticks_without_frames = 0;
+        self.consecutive_empty_ticks = 0;
+        self.used_name_fallback = false;
+        self.api_probed = false;
+        self.detected_api = None;
+        self.recent_frametimes_ms.clear();
+        self.recent_frametime_sum_ms = 0.0;
+        self.presentmon = PresentMonHandle::try_spawn_pid(new_pid);
+        if self.presentmon.is_some() {
+            log::info!("PresentMon attached to PID {}", new_pid);
+        }
     }
 
     pub fn graphics_api(&self) -> Option<String> {
@@ -730,10 +776,12 @@ impl SessionRecorder {
 
         let (fps, frametime_ms) = if !frametimes.is_empty() {
             self.ticks_without_frames = 0;
+            self.consecutive_empty_ticks = 0;
             let avg_ft: f64 = frametimes.iter().sum::<f64>() / (frametimes.len() as f64);
             let fps_val = if avg_ft > 0.0 { 1000.0 / avg_ft } else { 0.0 };
             (Some(fps_val), Some(avg_ft))
         } else {
+            self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
             // If --process_id yielded 0 frames after 4s (e.g. multi-process engine/Chromium GPU child),
             // automatically switch PresentMon to --process_name so FPS is captured across sibling processes.
             if self.total_frames_seen == 0 && !self.used_name_fallback && self.presentmon.is_some()
