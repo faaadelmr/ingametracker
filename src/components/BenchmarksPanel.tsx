@@ -11,6 +11,7 @@ import {
   onBenchmarkCompleted,
 } from "../lib/tauri";
 import GameCoverArt from "./GameCoverArt";
+import ConfirmDialog from "./ConfirmDialog";
 
 const BenchmarkDetailModal = lazy(() => import("./BenchmarkDetailModal"));
 const PAGE_SIZE = 10;
@@ -36,6 +37,8 @@ export default function BenchmarksPanel({
   const [rows, setRows] = useState<BenchmarkRecord[]>([]);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<BenchmarkRecord | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<BenchmarkRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -65,9 +68,18 @@ export default function BenchmarksPanel({
     };
   }, [load]);
 
-  async function handleDelete(id: string) {
-    await deleteBenchmark(id);
-    await load();
+  async function handleConfirmDelete() {
+    if (!pendingDelete) return;
+    setDeleting(true);
+    try {
+      const targetId = pendingDelete.id;
+      if (selected?.id === targetId) setSelected(null);
+      await deleteBenchmark(targetId);
+      setPendingDelete(null);
+      await load();
+    } finally {
+      setDeleting(false);
+    }
   }
 
   async function handleExportCsv() {
@@ -248,11 +260,10 @@ export default function BenchmarksPanel({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (selected?.id === r.id) setSelected(null);
-                            handleDelete(r.id);
+                            setPendingDelete(r);
                           }}
                           className="rounded p-1 text-[var(--ink-muted)] hover:bg-red-500/15 hover:text-[var(--signal-danger)]"
-                          title={t("library.delete")}
+                          title={t("benchmarks.deleteBtn")}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -316,6 +327,23 @@ export default function BenchmarksPanel({
           />
         </Suspense>
       )}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={t("benchmarks.deleteConfirmTitle")}
+        message={t("benchmarks.deleteConfirmBody")}
+        detail={
+          pendingDelete
+            ? `${pendingDelete.gameName} · ${new Date(pendingDelete.startedAt).toLocaleString()} · ${pendingDelete.durationS}s`
+            : undefined
+        }
+        confirmLabel={t("benchmarks.deleteBtn")}
+        cancelLabel={t("library.cancel")}
+        tone="danger"
+        busy={deleting}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 }

@@ -15,10 +15,19 @@ import {
   syncNow,
   SyncStatus,
 } from "../lib/tauri";
+import ConfirmDialog from "./ConfirmDialog";
 
 interface SyncBackupPanelProps {
   onDataChanged: () => void;
 }
+
+type PendingConfirm =
+  | { kind: "enable" }
+  | { kind: "syncNow" }
+  | { kind: "rotateCode" }
+  | { kind: "deleteCloud" }
+  | { kind: "restore"; code: string }
+  | { kind: "importBackup"; path: string };
 
 export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps) {
   const { t } = useTranslation();
@@ -28,6 +37,7 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
   const [copied, setCopied] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingConfirm | null>(null);
 
   const loadStatus = useCallback(async () => {
     const st = await getSyncStatus();
@@ -57,6 +67,123 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   }
+
+  async function executePending() {
+    if (!pending) return;
+    const action = pending;
+    setPending(null);
+
+    if (action.kind === "enable") {
+      await runAction(async () => {
+        await enableCloudSync();
+        await loadStatus();
+        onDataChanged();
+      });
+    } else if (action.kind === "syncNow") {
+      await runAction(async () => {
+        const res = await syncNow();
+        await loadStatus();
+        onDataChanged();
+        setMessage(
+          t("sync.syncSuccess", {
+            upGames: res.uploadedGames,
+            upSessions: res.uploadedSessions,
+            inGames: res.mergedGames,
+            inSessions: res.mergedSessions,
+          }),
+        );
+      });
+    } else if (action.kind === "rotateCode") {
+      await runAction(async () => {
+        await rotateSyncCode();
+        await loadStatus();
+      });
+    } else if (action.kind === "deleteCloud") {
+      await runAction(async () => {
+        await deleteCloudData();
+        await loadStatus();
+      });
+    } else if (action.kind === "restore") {
+      await runAction(async () => {
+        const res = await restoreWithCode(action.code);
+        setRestoreCode("");
+        await loadStatus();
+        onDataChanged();
+        setMessage(
+          t("sync.syncSuccess", {
+            upGames: res.uploadedGames,
+            upSessions: res.uploadedSessions,
+            inGames: res.mergedGames,
+            inSessions: res.mergedSessions,
+          }),
+        );
+      });
+    } else if (action.kind === "importBackup") {
+      await runAction(async () => {
+        const res = await importLocalBackup(action.path);
+        onDataChanged();
+        setMessage(
+          t("sync.importSuccess", {
+            games: res.gamesMerged,
+            sessions: res.sessionsMerged,
+            samples: res.samplesMerged,
+          }),
+        );
+      });
+    }
+  }
+
+  const confirmConfig = (() => {
+    if (!pending) return null;
+    switch (pending.kind) {
+      case "enable":
+        return {
+          title: t("sync.enableConfirmTitle"),
+          message: t("sync.enableConfirm"),
+          confirmLabel: t("sync.enableBtn"),
+          tone: "primary" as const,
+        };
+      case "syncNow":
+        return {
+          title: t("sync.syncNowConfirmTitle"),
+          message: t("sync.syncNowConfirm", { count: status?.pendingCount ?? 0 }),
+          confirmLabel: t("sync.syncNow"),
+          tone: "primary" as const,
+        };
+      case "rotateCode":
+        return {
+          title: t("sync.rotateConfirmTitle"),
+          message: t("sync.rotateConfirm"),
+          detail: status?.syncCodeDisplay ?? undefined,
+          confirmLabel: t("sync.rotateCode"),
+          tone: "danger" as const,
+        };
+      case "deleteCloud":
+        return {
+          title: t("sync.deleteConfirmTitle"),
+          message: t("sync.deleteConfirm"),
+          detail: status?.syncCodeDisplay ?? undefined,
+          confirmLabel: t("sync.deleteCloud"),
+          tone: "danger" as const,
+        };
+      case "restore":
+        return {
+          title: t("sync.restoreConfirmTitle"),
+          message: t("sync.restoreConfirm"),
+          detail: pending.code,
+          confirmLabel: t("sync.restoreBtn"),
+          tone: "primary" as const,
+        };
+      case "importBackup":
+        return {
+          title: t("sync.importConfirmTitle"),
+          message: t("sync.importConfirm"),
+          detail: pending.path.split(/[\\/]/).pop() ?? pending.path,
+          confirmLabel: t("sync.importBtn"),
+          tone: "primary" as const,
+        };
+    }
+  })();
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -95,21 +222,7 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
               <button
                 type="button"
                 disabled={busy}
-                onClick={() =>
-                  runAction(async () => {
-                    const res = await syncNow();
-                    await loadStatus();
-                    onDataChanged();
-                    setMessage(
-                      t("sync.syncSuccess", {
-                        upGames: res.uploadedGames,
-                        upSessions: res.uploadedSessions,
-                        inGames: res.mergedGames,
-                        inSessions: res.mergedSessions,
-                      }),
-                    );
-                  })
-                }
+                onClick={() => setPending({ kind: "syncNow" })}
                 className="igt-btn-primary"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
@@ -119,12 +232,7 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
               <button
                 type="button"
                 disabled={busy}
-                onClick={() =>
-                  runAction(async () => {
-                    await rotateSyncCode();
-                    await loadStatus();
-                  })
-                }
+                onClick={() => setPending({ kind: "rotateCode" })}
                 className="igt-btn-secondary"
               >
                 <KeyRound className="h-3.5 w-3.5" />
@@ -134,13 +242,7 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => {
-                  if (!window.confirm(t("sync.deleteConfirm"))) return;
-                  runAction(async () => {
-                    await deleteCloudData();
-                    await loadStatus();
-                  });
-                }}
+                onClick={() => setPending({ kind: "deleteCloud" })}
                 className="igt-btn-danger"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -153,13 +255,7 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
-                runAction(async () => {
-                  await enableCloudSync();
-                  await loadStatus();
-                  onDataChanged();
-                })
-              }
+              onClick={() => setPending({ kind: "enable" })}
               className="igt-btn-primary"
             >
               <Cloud className="h-3.5 w-3.5" />
@@ -182,22 +278,7 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
                 <button
                   type="button"
                   disabled={busy || restoreCode.replace(/[^A-Z0-9]/g, "").length !== 8}
-                  onClick={() =>
-                    runAction(async () => {
-                      const res = await restoreWithCode(restoreCode);
-                      setRestoreCode("");
-                      await loadStatus();
-                      onDataChanged();
-                      setMessage(
-                        t("sync.syncSuccess", {
-                          upGames: res.uploadedGames,
-                          upSessions: res.uploadedSessions,
-                          inGames: res.mergedGames,
-                          inSessions: res.mergedSessions,
-                        }),
-                      );
-                    })
-                  }
+                  onClick={() => setPending({ kind: "restore", code: restoreCode })}
                   className="igt-btn-secondary"
                 >
                   {t("sync.restoreBtn")}
@@ -236,21 +317,11 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
           <button
             type="button"
             disabled={busy}
-            onClick={() =>
-              runAction(async () => {
-                const src = await pickBackupOpenPath();
-                if (!src) return;
-                const res = await importLocalBackup(src);
-                onDataChanged();
-                setMessage(
-                  t("sync.importSuccess", {
-                    games: res.gamesMerged,
-                    sessions: res.sessionsMerged,
-                    samples: res.samplesMerged,
-                  }),
-                );
-              })
-            }
+            onClick={async () => {
+              const src = await pickBackupOpenPath();
+              if (!src) return;
+              setPending({ kind: "importBackup", path: src });
+            }}
             className="igt-btn-secondary"
           >
             <Upload className="h-3.5 w-3.5" />
@@ -258,6 +329,19 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
           </button>
         </div>
       </section>
+
+      <ConfirmDialog
+        open={confirmConfig !== null}
+        title={confirmConfig?.title ?? ""}
+        message={confirmConfig?.message ?? ""}
+        detail={confirmConfig?.detail}
+        confirmLabel={confirmConfig?.confirmLabel ?? ""}
+        cancelLabel={t("library.cancel")}
+        tone={confirmConfig?.tone ?? "primary"}
+        busy={busy}
+        onConfirm={executePending}
+        onCancel={() => setPending(null)}
+      />
     </div>
   );
 }

@@ -146,36 +146,42 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
       </div>
 
       <div className="overflow-x-auto pb-1">
-        <div className="inline-flex flex-col gap-1.5">
-          <div className="relative ml-8 h-4 text-[11px] text-[var(--ink-muted)]">
+        <div className="flex w-full min-w-[740px] flex-col gap-1.5">
+          <div
+            className="ml-8 grid h-4 gap-[3px] text-[11px] text-[var(--ink-muted)]"
+            style={{ gridTemplateColumns: `repeat(${weeks.length}, minmax(0, 1fr))` }}
+          >
             {monthLabels.map((m) => (
               <span
                 key={`${m.colIdx}-${m.label}`}
-                style={{ left: `${m.colIdx * 15}px` }}
-                className="absolute top-0 select-none whitespace-nowrap"
+                style={{ gridColumn: m.colIdx + 1, gridRow: 1 }}
+                className="w-0 overflow-visible whitespace-nowrap select-none"
               >
                 {m.label}
               </span>
             ))}
           </div>
 
-          <div className="flex items-start gap-2">
-            <div className="grid w-6 grid-rows-7 gap-[3px] text-[10px] leading-[12px] text-[var(--ink-muted)] select-none">
+          <div className="flex items-stretch gap-2">
+            <div className="grid w-6 shrink-0 grid-rows-7 gap-[3px] text-[10px] text-[var(--ink-muted)] select-none">
               <span />
-              <span>Mon</span>
+              <span className="flex items-center">Mon</span>
               <span />
-              <span>Wed</span>
+              <span className="flex items-center">Wed</span>
               <span />
-              <span>Fri</span>
+              <span className="flex items-center">Fri</span>
               <span />
             </div>
 
-            <div className="flex gap-[3px]">
+            <div
+              className="grid flex-1 gap-[3px]"
+              style={{ gridTemplateColumns: `repeat(${weeks.length}, minmax(0, 1fr))` }}
+            >
               {weeks.map((col, colIdx) => (
                 <div key={colIdx} className="grid grid-rows-7 gap-[3px]">
                   {col.map((cell) => {
                     if (!cell.inRange) {
-                      return <div key={cell.dateKey} className="h-[12px] w-[12px]" />;
+                      return <div key={cell.dateKey} className="aspect-square w-full" />;
                     }
                     const lvl = getLevel(cell.playtimeS);
                     return (
@@ -184,7 +190,7 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
                         onMouseEnter={() => setHovered(cell)}
                         onMouseLeave={() => setHovered(null)}
                         style={{ backgroundColor: palette[lvl] }}
-                        className="h-[12px] w-[12px] rounded-[2px] transition-transform hover:scale-125 hover:ring-1 hover:ring-[var(--ink-primary)]/40"
+                        className="aspect-square w-full rounded-[3px] transition-transform hover:scale-125 hover:ring-1 hover:ring-[var(--ink-primary)]/40"
                       />
                     );
                   })}

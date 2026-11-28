@@ -24,6 +24,7 @@ import {
   pickExecutableFile,
 } from "../lib/tauri";
 import GameCoverArt from "./GameCoverArt";
+import ConfirmDialog from "./ConfirmDialog";
 
 const STORE_LABELS: Record<string, string> = {
   steam: "Steam",
@@ -70,6 +71,7 @@ export default function LibraryView({
 }: LibraryViewProps) {
   const { t } = useTranslation();
   const [showManualModal, setShowManualModal] = useState(false);
+  const [pendingDeleteGame, setPendingDeleteGame] = useState<GameRecord | null>(null);
   const [manualName, setManualName] = useState("");
   const [manualExe, setManualExe] = useState("");
   const [manualError, setManualError] = useState<string | null>(null);
@@ -350,7 +352,7 @@ export default function LibraryView({
                   {(game.source === "manual" || !game.isInstalled) && (
                     <button
                       type="button"
-                      onClick={() => onDeleteGame(game.id)}
+                      onClick={() => setPendingDeleteGame(game)}
                       title={t("library.delete")}
                       aria-label={t("library.delete")}
                       className="rounded p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-red-500/15 hover:text-[var(--signal-danger)]"
@@ -436,6 +438,22 @@ export default function LibraryView({
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={pendingDeleteGame !== null}
+        title={t("library.deleteConfirmTitle")}
+        message={t("library.deleteConfirmBody")}
+        detail={pendingDeleteGame?.name}
+        confirmLabel={t("library.delete")}
+        cancelLabel={t("library.cancel")}
+        tone="danger"
+        onConfirm={() => {
+          if (pendingDeleteGame) {
+            onDeleteGame(pendingDeleteGame.id);
+          }
+          setPendingDeleteGame(null);
+        }}
+        onCancel={() => setPendingDeleteGame(null)}
+      />
     </div>
   );
 }

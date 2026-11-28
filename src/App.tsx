@@ -130,10 +130,9 @@ export default function App() {
         i18n.changeLanguage(resolvedLang);
       },
     );
-    refreshData(false);
     refreshHardware();
     getActiveSession().then(setActiveSession);
-  }, [i18n, refreshData, refreshHardware]);
+  }, [i18n, refreshHardware]);
 
   // Pause polling & DOM updates when main window is hidden in System Tray (~0% idle WebView CPU)
   useEffect(() => {
@@ -322,13 +321,13 @@ export default function App() {
             <line x1="3" y1="18" x2="18" y2="18" stroke="#06b6d4" strokeWidth="1.5" strokeLinecap="butt" />
             <circle cx="18" cy="18" r="1.5" fill="#ffffff" />
             <path d="M 2 18 L 2 10.5 A 8.5 8.5 0 0 1 10.5 2 L 18 2" fill="none" stroke="#38bdf8" strokeWidth="1.8" />
-            <path d="M 18 2 L 25.5 2 A 8.5 8.5 0 0 1 34 10.5 L 34 18" fill="none" stroke="#facc15" strokeWidth="1.8" />
-            <path d="M 34 18 L 34 25.5 A 8.5 8.5 0 0 1 25.5 34 L 18 34" fill="none" stroke="#f87171" strokeWidth="1.8" />
+            <path d="M 18 2 L 25.5 2 A 8.5 8.5 0 0 1 34 10.5 L 34 18" fill="none" stroke="#f87171" strokeWidth="1.8" />
+            <path d="M 34 18 L 34 25.5 A 8.5 8.5 0 0 1 25.5 34 L 18 34" fill="none" stroke="#facc15" strokeWidth="1.8" />
             <path d="M 18 34 L 10.5 34 A 8.5 8.5 0 0 1 2 25.5 L 2 18" fill="none" stroke="#22c55e" strokeWidth="1.8" />
             <text x="10" y="13.5" textAnchor="middle" fill="#38bdf8" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">Y</text>
-            <text x="26" y="13.5" textAnchor="middle" fill="#facc15" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">A</text>
+            <text x="26" y="13.5" textAnchor="middle" fill="#f87171" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">B</text>
             <text x="10" y="29" textAnchor="middle" fill="#22c55e" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">X</text>
-            <text x="26" y="29" textAnchor="middle" fill="#f87171" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">B</text>
+            <text x="26" y="29" textAnchor="middle" fill="#facc15" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">A</text>
           </svg>
           <div className="hidden min-w-0 md:block">
             <div className="text-sm font-bold tracking-tight">{t("app.name")}</div>
