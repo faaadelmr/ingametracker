@@ -97,7 +97,25 @@ fn run_ps_privileged(ps_script: &str) -> Result<(), String> {
     run_elevated_ps(ps_script)
 }
 
-/// Returns `igt-sensor.exe` ONLY if it resides inside `%ProgramFiles%` (admin-only write ACL).
+#[cfg(any(windows, test))]
+fn is_path_strictly_inside_dir(candidate: &std::path::Path, allowed_root: &std::path::Path) -> bool {
+    let root_norm = allowed_root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase();
+    let root_trimmed = root_norm.trim_end_matches('\\');
+    if root_trimmed.is_empty() {
+        return false;
+    }
+    let root_prefix = format!("{}\\", root_trimmed);
+    let cand_norm = candidate
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase();
+    cand_norm.starts_with(&root_prefix)
+}
+
+/// Returns `igt-sensor.exe` ONLY if it resides strictly inside `%ProgramFiles%` (admin-only write ACL).
 /// This guarantees that registering an elevated Scheduled Task cannot be abused for Local Privilege Escalation.
 pub fn find_trusted_program_files_sensor() -> Option<PathBuf> {
     #[cfg(not(windows))]
@@ -112,10 +130,8 @@ pub fn find_trusted_program_files_sensor() -> Option<PathBuf> {
         let sensor = crate::sensors::find_sidecar_binary("igt-sensor.exe")?;
         let sensor_canon = std::fs::canonicalize(&sensor).ok()?;
 
-        let pf_lower = pf_canon.to_string_lossy().to_lowercase();
-        let sensor_lower = sensor_canon.to_string_lossy().to_lowercase();
-        if sensor_lower.starts_with(&pf_lower) {
-            Some(sensor)
+        if is_path_strictly_inside_dir(&sensor_canon, &pf_canon) {
+            Some(sensor_canon)
         } else {
             None
         }
@@ -256,5 +272,30 @@ mod tests {
     fn escapes_powershell_single_quotes_safely() {
         assert_eq!(escape_ps_single_quoted("O'Brien"), "O''Brien");
         assert_eq!(escape_ps_single_quoted("plain"), "plain");
+    }
+
+    #[test]
+    fn rejects_program_files_prefix_bypass_paths() {
+        let root = std::path::Path::new(r"\\?\C:\Program Files");
+        assert!(is_path_strictly_inside_dir(
+            std::path::Path::new(r"\\?\C:\Program Files\In Game Tracker\binaries\igt-sensor.exe"),
+            root,
+        ));
+        assert!(is_path_strictly_inside_dir(
+            std::path::Path::new(r"\\?\c:\program files\igt\igt-sensor.exe"),
+            root,
+        ));
+        assert!(!is_path_strictly_inside_dir(
+            std::path::Path::new(r"\\?\C:\Program Files2\igt-sensor.exe"),
+            root,
+        ));
+        assert!(!is_path_strictly_inside_dir(
+            std::path::Path::new(r"\\?\C:\Program Files (x86)\In Game Tracker\igt-sensor.exe"),
+            root,
+        ));
+        assert!(!is_path_strictly_inside_dir(
+            std::path::Path::new(r"\\?\C:\Program Files"),
+            root,
+        ));
     }
 }

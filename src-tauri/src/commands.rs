@@ -66,7 +66,8 @@ pub fn get_db_status(db: State<'_, Database>) -> Result<DbStatus, String> {
 #[tauri::command]
 pub async fn scan_libraries(db: State<'_, Database>) -> Result<ScanSummary, String> {
     let mut scanned = scanner::scan_all_libraries();
-    scanner::resolve_missing_covers(&mut scanned).await;
+    let existing_covers = db.get_existing_cover_map().unwrap_or_default();
+    scanner::resolve_missing_covers(&mut scanned, &existing_covers).await;
     db.upsert_scanned_games(&scanned).map_err(|e| e.to_string())
 }
 
@@ -498,30 +499,76 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Fetches a remote game cover image (https://) in Rust and returns a data URL so HTML5
-/// `<canvas>` Share Card PNG export never hits WebView2 cross-origin canvas tainting.
+/// Exact CDN allowlist matching `tauri.conf.json` CSP `img-src` to eliminate SSRF.
+const ALLOWED_COVER_HOSTS: &[&str] = &[
+    "shared.fastly.steamstatic.com",
+    "cdn.akamai.steamstatic.com",
+    "cdn.cloudflare.steamstatic.com",
+];
+const MAX_COVER_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+fn validate_cover_image_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid cover image URL".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid cover image URL".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Only https:// cover image URLs are allowed".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Credentials are not allowed in cover image URLs".to_string());
+    }
+    if parsed.port().is_some() && parsed.port() != Some(443) {
+        return Err("Non-standard ports are not allowed for cover image URLs".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| "Missing cover image host".to_string())?;
+    if !ALLOWED_COVER_HOSTS.contains(&host.as_str()) {
+        return Err("Cover image host is not in the allowed CDN list".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Fetches a remote game cover image from an allowlisted Steam CDN over HTTPS (no redirects,
+/// streaming 5 MiB cap) and returns a data URL so HTML5 `<canvas>` Share Card PNG export never
+/// hits WebView2 cross-origin canvas tainting.
 #[tauri::command]
 pub async fn fetch_image_data_url(url: String) -> Result<String, String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://")
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err("Only valid https:// image URLs are allowed".to_string());
-    }
+    let parsed = validate_cover_image_url(&url)?;
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(trimmed)
+    let mut resp = client
+        .get(parsed)
         .send()
         .await
         .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("Image HTTP status {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
+    if let Some(len) = resp.content_length() {
+        if len == 0 || len > MAX_COVER_IMAGE_BYTES as u64 {
+            return Err("Image size out of bounds".to_string());
+        }
+    }
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(MAX_COVER_IMAGE_BYTES))
+            .unwrap_or(64 * 1024),
+    );
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_COVER_IMAGE_BYTES {
+            return Err("Image size out of bounds".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
         return Err("Image size out of bounds".to_string());
     }
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -613,12 +660,7 @@ fn validate_benchmark_video_path(
 #[tauri::command]
 pub fn open_benchmark_video(db: State<'_, Database>, path: String) -> Result<(), String> {
     let cfg = overlay::load_config(&db);
-    let recorded: Vec<String> = db
-        .list_benchmarks(500)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|b| b.video_path)
-        .collect();
+    let recorded = db.list_benchmark_video_paths().unwrap_or_default();
     let canon = validate_benchmark_video_path(&path, Some(&cfg.benchmark_video_dir), &recorded)?;
     let display = canon.to_string_lossy();
     let clean = display.strip_prefix(r"\\?\").unwrap_or(&display);
@@ -636,12 +678,7 @@ pub fn open_benchmark_video(db: State<'_, Database>, path: String) -> Result<(),
 #[tauri::command]
 pub fn reveal_benchmark_video(db: State<'_, Database>, path: String) -> Result<(), String> {
     let cfg = overlay::load_config(&db);
-    let recorded: Vec<String> = db
-        .list_benchmarks(500)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|b| b.video_path)
-        .collect();
+    let recorded = db.list_benchmark_video_paths().unwrap_or_default();
     let canon = validate_benchmark_video_path(&path, Some(&cfg.benchmark_video_dir), &recorded)?;
     let display = canon.to_string_lossy();
     let clean = display.strip_prefix(r"\\?\").unwrap_or(&display);
@@ -683,23 +720,15 @@ pub fn set_celebration_preview(
     if enabled {
         let cfg = overlay::load_config(&db);
         let preview_info = db
-            .list_games(false)
+            .get_top_played_game_completion_info()
             .ok()
-            .and_then(|games| {
-                games
-                    .into_iter()
-                    .find(|g| g.active_playtime_s > 0)
-                    .map(|g| CompletionInfo {
-                        game_id: g.id,
-                        game_name: g.name,
-                        is_completed: true,
-                        total_playtime_s: g.active_playtime_s,
-                        sessions_count: g.sessions_count,
-                        first_played_at: g.first_played_at,
-                        completed_at: g
-                            .completed_at
-                            .or_else(|| Some(chrono::Utc::now().to_rfc3339())),
-                    })
+            .flatten()
+            .map(|mut info| {
+                info.is_completed = true;
+                if info.completed_at.is_none() {
+                    info.completed_at = Some(chrono::Utc::now().to_rfc3339());
+                }
+                info
             })
             .unwrap_or_else(|| CompletionInfo {
                 game_id: "preview".to_string(),
@@ -818,10 +847,9 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn launch_game(db: State<'_, Database>, game_id: String) -> Result<(), String> {
-    let games = db.list_games(true).map_err(|e| e.to_string())?;
-    let game = games
-        .into_iter()
-        .find(|g| g.id == game_id)
+    let game = db
+        .get_game_by_id(&game_id)
+        .map_err(|e| e.to_string())?
         .ok_or_else(|| "Game not found".to_string())?;
 
     if !game.is_installed {
@@ -898,5 +926,33 @@ mod tests {
         assert_eq!(&decoded, b"\x89PNG\r\n\x1a\n");
         assert!(validate_benchmark_video_path(r"C:\Windows\System32\cmd.exe", None, &[]).is_err());
         assert!(validate_benchmark_video_path(r"C:\Temp\evil.mp4", None, &[]).is_err());
+    }
+
+    #[test]
+    fn blocks_ssrf_and_unlisted_hosts_in_cover_image_urls() {
+        assert!(validate_cover_image_url(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1091500/header.jpg"
+        )
+        .is_ok());
+        assert!(validate_cover_image_url(
+            "https://cdn.akamai.steamstatic.com/steam/apps/1091500/header.jpg"
+        )
+        .is_ok());
+        assert!(validate_cover_image_url("https://127.0.0.1/secret.png").is_err());
+        assert!(validate_cover_image_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_cover_image_url("https://[::1]/img.png").is_err());
+        assert!(validate_cover_image_url("https://evil.example/header.jpg").is_err());
+        assert!(
+            validate_cover_image_url("https://cdn.akamai.steamstatic.com@evil.example/header.jpg")
+                .is_err()
+        );
+        assert!(
+            validate_cover_image_url("http://cdn.akamai.steamstatic.com/steam/apps/1/header.jpg")
+                .is_err()
+        );
+        assert!(validate_cover_image_url(
+            "https://shared.fastly.steamstatic.com:8443/header.jpg"
+        )
+        .is_err());
     }
 }

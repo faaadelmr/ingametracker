@@ -263,6 +263,32 @@ mod tests {
         }
         assert!(import_backup(&db_b, &bad_file).is_err());
 
+        // Malicious SQLite backup spoofing `games` as a VIEW instead of a real TABLE must be rejected
+        let spoof_db_path = base.join("spoof.db");
+        {
+            let spoof_conn = rusqlite::Connection::open(&spoof_db_path).unwrap();
+            spoof_conn
+                .execute_batch(
+                    "CREATE TABLE hardware_profiles(id TEXT);
+                     CREATE VIEW games AS SELECT 'x' AS id;
+                     CREATE TABLE game_executables(game_id TEXT);
+                     CREATE TABLE sessions(id TEXT);
+                     CREATE TABLE samples(session_id TEXT);",
+                )
+                .unwrap();
+        }
+        let spoof_bak = base.join("spoof.igtbackup");
+        {
+            let raw = fs::read(&spoof_db_path).unwrap();
+            let mut f = File::create(&spoof_bak).unwrap();
+            f.write_all(MAGIC_HEADER).unwrap();
+            f.write_all(&[2u8]).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::default());
+            enc.write_all(&raw).unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(import_backup(&db_b, &spoof_bak).is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

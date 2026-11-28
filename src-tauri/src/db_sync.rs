@@ -1,10 +1,11 @@
 use crate::db::{
-    BenchmarkRecord, Database, DbError, HardwareProfileRecord, OutboundGame, OutboundSession,
-    OutboundSyncPayload, RemoteSyncPayload, SyncStateRecord,
+    BenchmarkRecord, Database, DbError, HardwareProfileRecord, OutboundGame, OutboundGameIdentity,
+    OutboundProfileIdentity, OutboundSession, OutboundSyncPayload, RemoteSyncPayload,
+    SyncStateRecord,
 };
 use chrono::DateTime;
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Safe byte cap per outbound sync HTTP payload (well below the 256 KB Edge Function limit).
 pub const SYNC_PAYLOAD_MAX_BYTES: usize = 175 * 1024;
@@ -185,6 +186,8 @@ impl Database {
             games: Vec::new(),
             sessions: Vec::new(),
             benchmarks: Vec::new(),
+            game_identities: Vec::new(),
+            profile_identities: Vec::new(),
             download,
         };
         let mut cur_bytes: usize = 96; // outer JSON keys overhead
@@ -339,6 +342,77 @@ impl Database {
             payload.benchmarks.push(b);
         }
 
+        // Attach lightweight canonical identities for any already-synced parent games or hardware
+        // profiles referenced by child rows in this batch so multi-PC / multi-batch sync never
+        // drops sessions or benchmarks when local UUIDs differ from server canonical UUIDs.
+        let games_in_batch: HashSet<&str> = payload.games.iter().map(|g| g.id.as_str()).collect();
+        let mut needed_game_ids: HashSet<String> = HashSet::new();
+        for s in &payload.sessions {
+            if !games_in_batch.contains(s.game_id.as_str()) {
+                needed_game_ids.insert(s.game_id.clone());
+            }
+        }
+        for b in &payload.benchmarks {
+            if !games_in_batch.contains(b.game_id.as_str()) {
+                needed_game_ids.insert(b.game_id.clone());
+            }
+        }
+        if !needed_game_ids.is_empty() {
+            let mut id_stmt = conn.prepare(
+                "SELECT id, source, source_id FROM games WHERE id = ?1",
+            )?;
+            for gid in needed_game_ids {
+                if let Some((id, source, source_id)) = id_stmt
+                    .query_row(params![gid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    if let Some((_, sid)) = store_identity_key(&source, source_id.as_deref()) {
+                        payload.game_identities.push(OutboundGameIdentity {
+                            id,
+                            source,
+                            source_id: sid,
+                        });
+                    }
+                }
+            }
+        }
+
+        let profiles_in_batch: HashSet<&str> = payload
+            .hardware_profiles
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        let mut needed_profile_ids: HashSet<String> = HashSet::new();
+        for s in &payload.sessions {
+            if let Some(ref pid) = s.hardware_profile_id {
+                if !profiles_in_batch.contains(pid.as_str()) {
+                    needed_profile_ids.insert(pid.clone());
+                }
+            }
+        }
+        if !needed_profile_ids.is_empty() {
+            let mut pid_stmt =
+                conn.prepare("SELECT id, fingerprint FROM hardware_profiles WHERE id = ?1")?;
+            for pid in needed_profile_ids {
+                if let Some((id, fingerprint)) = pid_stmt
+                    .query_row(params![pid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                {
+                    payload
+                        .profile_identities
+                        .push(OutboundProfileIdentity { id, fingerprint });
+                }
+            }
+        }
+
         Ok((payload, has_more_children))
     }
 
@@ -484,6 +558,118 @@ impl Database {
                             remote.server_time
                         ],
                     )?;
+                    game_id_map.insert(g.id.clone(), g.id.clone());
+                    merged_games += 1;
+                }
+                Some((local_id, local_updated)) if local_id != g.id => {
+                    // Two PCs scanned the same store game under different UUIDs.
+                    // Converge local storage onto the canonical server UUID `g.id` while preserving
+                    // this PC's install_dir, is_installed, is_excluded, executables, sessions & benchmarks.
+                    struct LocalGameMergeRow {
+                        install_dir: Option<String>,
+                        install_size: Option<i64>,
+                        is_installed: i64,
+                        is_hidden: i64,
+                        is_favorite: i64,
+                        is_excluded: i64,
+                        is_completed: i64,
+                        completed_at: Option<String>,
+                        cover_url: Option<String>,
+                    }
+                    let local_row = tx.query_row(
+                        "SELECT install_dir, install_size, is_installed, is_hidden, is_favorite,
+                                is_excluded, COALESCE(is_completed, 0), completed_at, cover_url
+                         FROM games WHERE id = ?1",
+                        params![local_id],
+                        |r| {
+                            Ok(LocalGameMergeRow {
+                                install_dir: r.get(0)?,
+                                install_size: r.get(1)?,
+                                is_installed: r.get(2)?,
+                                is_hidden: r.get(3)?,
+                                is_favorite: r.get(4)?,
+                                is_excluded: r.get(5)?,
+                                is_completed: r.get(6)?,
+                                completed_at: r.get(7)?,
+                                cover_url: r.get(8)?,
+                            })
+                        },
+                    )?;
+
+                    let remote_newer = is_remote_timestamp_newer(&g.updated_at, &local_updated);
+                    let final_favorite = if remote_newer {
+                        if g.is_favorite.unwrap_or(false) { 1 } else { 0 }
+                    } else {
+                        local_row.is_favorite
+                    };
+                    let final_hidden = if remote_newer {
+                        if g.is_hidden.unwrap_or(false) { 1 } else { 0 }
+                    } else {
+                        local_row.is_hidden
+                    };
+                    let final_completed = if remote_newer {
+                        if g.is_completed.unwrap_or(false) { 1 } else { 0 }
+                    } else {
+                        local_row.is_completed
+                    };
+                    let final_completed_at = if remote_newer {
+                        g.completed_at.clone()
+                    } else {
+                        local_row.completed_at
+                    };
+                    let final_cover = if remote_newer {
+                        g.cover_url.clone().or(local_row.cover_url)
+                    } else {
+                        local_row.cover_url.or_else(|| g.cover_url.clone())
+                    };
+                    let final_updated = if remote_newer {
+                        g.updated_at.clone()
+                    } else {
+                        local_updated
+                    };
+                    let final_install_size = local_row
+                        .install_size
+                        .filter(|&sz| sz > 0)
+                        .or(g.install_size)
+                        .unwrap_or(0);
+
+                    tx.execute(
+                        "INSERT INTO games
+                         (id, source, source_id, name, install_dir, install_size, is_installed,
+                          is_hidden, is_favorite, is_excluded, is_completed, completed_at, cover_url, updated_at, synced_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        params![
+                            g.id,
+                            g.source,
+                            g.source_id,
+                            g.name,
+                            local_row.install_dir,
+                            final_install_size,
+                            local_row.is_installed,
+                            final_hidden,
+                            final_favorite,
+                            local_row.is_excluded,
+                            final_completed,
+                            final_completed_at,
+                            final_cover,
+                            final_updated,
+                            remote.server_time,
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE game_executables SET game_id = ?1 WHERE game_id = ?2",
+                        params![g.id, local_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE sessions SET game_id = ?1 WHERE game_id = ?2",
+                        params![g.id, local_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE benchmarks SET game_id = ?1 WHERE game_id = ?2",
+                        params![g.id, local_id],
+                    )?;
+                    tx.execute("DELETE FROM games WHERE id = ?1", params![local_id])?;
+
                     game_id_map.insert(g.id.clone(), g.id.clone());
                     merged_games += 1;
                 }
@@ -663,6 +849,12 @@ mod tests {
         assert_eq!(local_games.len(), 1);
         let local_game_id = local_games[0].id.clone();
 
+        // Add a local session on PC B before first sync to verify rekeying preserves local sessions too
+        let local_sess_id = db
+            .start_session(&local_game_id, None, Some("1920x1080"), Some(144))
+            .unwrap();
+        db.finish_session(&local_sess_id, 600, 600, None).unwrap();
+
         // PC A previously synced the same Steam game under UUID_A with a completed badge, session & benchmark
         let remote_game_id = uuid::Uuid::new_v4().to_string();
         let remote_prof_id = uuid::Uuid::new_v4().to_string();
@@ -728,7 +920,7 @@ mod tests {
             }],
             benchmarks: vec![RemoteBenchmark {
                 id: remote_bench_id,
-                game_id: remote_game_id,
+                game_id: remote_game_id.clone(),
                 game_name: "Cyberpunk 2077".into(),
                 started_at: "2026-11-26T11:00:00Z".into(),
                 duration_s: 60,
@@ -757,18 +949,32 @@ mod tests {
         assert_eq!(merged_g, 1);
         assert_eq!(merged_s, 1);
 
-        // Must STILL be exactly 1 game (zero duplication!) with merged flags and full remapped playtime
+        // Must STILL be exactly 1 game, now converged to canonical `remote_game_id` with PC B's
+        // install info, executables, local session (600s), AND remote session (5100s) intact!
         let after = db.list_games(true).unwrap();
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].id, local_game_id);
+        assert_eq!(after[0].id, remote_game_id);
+        assert!(after[0].is_installed);
+        assert_eq!(after[0].install_dir.as_deref(), Some(r"D:\Steam\Cyberpunk"));
+        assert_eq!(after[0].executables, vec![r"D:\Steam\Cyberpunk\Cyberpunk2077.exe"]);
         assert!(after[0].is_favorite);
         assert!(after[0].is_completed);
-        assert_eq!(after[0].active_playtime_s, 5100);
-        assert_eq!(after[0].sessions_count, 1);
+        assert_eq!(after[0].active_playtime_s, 5700);
+        assert_eq!(after[0].sessions_count, 2);
 
         let benches = db.list_benchmarks(10).unwrap();
         assert_eq!(benches.len(), 1);
-        assert_eq!(benches[0].game_id, local_game_id);
+        assert_eq!(benches[0].game_id, remote_game_id);
+
+        // Next sync batch with ONLY a newly recorded session must include `game_identities`
+        let (outbound, _) = db.get_unsynced_payload_chunked(SYNC_PAYLOAD_MAX_BYTES, true).unwrap();
+        assert!(outbound.games.is_empty());
+        assert_eq!(outbound.sessions.len(), 1);
+        assert_eq!(outbound.sessions[0].game_id, remote_game_id);
+        assert_eq!(outbound.game_identities.len(), 1);
+        assert_eq!(outbound.game_identities[0].id, remote_game_id);
+        assert_eq!(outbound.game_identities[0].source, "steam");
+        assert_eq!(outbound.game_identities[0].source_id, "1091500");
 
         let _ = std::fs::remove_dir_all(dir);
     }

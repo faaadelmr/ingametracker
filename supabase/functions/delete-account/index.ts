@@ -20,7 +20,10 @@ Deno.serve(async (req) => {
   if (!auth) return jsonResponse({ error: "Unauthorized" }, 401);
 
   const { error } = await supabase.from("sync_accounts").delete().eq("id", auth.accountId);
-  if (error) return jsonResponse({ error: error.message }, 500);
+  if (error) {
+    console.error("[delete-account] delete failed:", error.code, error.message);
+    return jsonResponse({ error: "Failed to delete sync account" }, 500);
+  }
 
   return jsonResponse({ deleted: true });
 });

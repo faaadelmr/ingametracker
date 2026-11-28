@@ -27,6 +27,75 @@ export function isValidUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_RE.test(value.trim());
 }
 
+export function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (trimmed.length < 10 || trimmed.length > 64) return false;
+  return Number.isFinite(Date.parse(trimmed));
+}
+
+/**
+ * Streams and parses a JSON object body while strictly enforcing a byte cap BEFORE allocating
+ * unbounded memory (prevents OOM DoS on Edge Function isolates).
+ */
+export async function readJsonBodyCapped(
+  req: Request,
+  maxBytes: number,
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; response: Response }
+> {
+  const clHeader = req.headers.get("content-length");
+  if (clHeader !== null) {
+    const parsedLen = Number(clHeader);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      return { ok: false, response: jsonResponse({ error: "Payload too large" }, 413) };
+    }
+  }
+
+  if (!req.body) {
+    return { ok: false, response: jsonResponse({ error: "Invalid JSON payload" }, 400) };
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, response: jsonResponse({ error: "Payload too large" }, 413) };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, response: jsonResponse({ error: "Failed to read request body" }, 400) };
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    const text = new TextDecoder().decode(combined);
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, response: jsonResponse({ error: "Invalid JSON payload" }, 400) };
+    }
+    return { ok: true, data: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, response: jsonResponse({ error: "Invalid JSON payload" }, 400) };
+  }
+}
+
 export function normalizeSyncCode(raw: string): string {
   return raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
@@ -142,6 +211,8 @@ export async function checkRateLimit(
   return true;
 }
 
+const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+
 export async function verifyDevice(
   supabase: SupabaseClient,
   req: Request,
@@ -153,17 +224,20 @@ export async function verifyDevice(
   const secretHash = await sha256Hex(deviceSecret);
   const { data } = await supabase
     .from("devices")
-    .select("id, account_id, secret_hash")
+    .select("id, account_id, secret_hash, last_seen")
     .eq("id", deviceId)
     .maybeSingle();
 
   if (!data || !timingSafeEqual(data.secret_hash, secretHash)) return null;
 
-  await supabase
-    .from("devices")
-    .update({ last_seen: new Date().toISOString() })
-    .eq("id", deviceId)
-    .eq("account_id", data.account_id);
+  const lastSeenMs = data.last_seen ? Date.parse(data.last_seen) : NaN;
+  if (!Number.isFinite(lastSeenMs) || Date.now() - lastSeenMs > LAST_SEEN_THROTTLE_MS) {
+    await supabase
+      .from("devices")
+      .update({ last_seen: new Date().toISOString() })
+      .eq("id", deviceId)
+      .eq("account_id", data.account_id);
+  }
 
   return { accountId: data.account_id, deviceId: data.id };
 }

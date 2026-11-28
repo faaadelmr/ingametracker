@@ -77,9 +77,13 @@ FunctionEnd
       ${EndIf}
     ${EndIf}
 
-    ; Register and start the read-only Named Pipe CPU Temp helper in Program Files
+    ; Register and start the read-only Named Pipe CPU Temp helper ONLY when $INSTDIR resolves
+    ; strictly inside 64-bit Program Files (admin-only write ACL), preventing Local Privilege Escalation
+    ; if a user selects a custom user-writable directory. Pass $INSTDIR via environment variable to
+    ; eliminate all PowerShell quoting/escaping issues.
     ${If} ${FileExists} "$INSTDIR\binaries\igt-sensor.exe"
-      nsExec::Exec "powershell.exe -NoProfile -WindowStyle Hidden -Command $\"$$a = New-ScheduledTaskAction -Execute '$INSTDIR\binaries\igt-sensor.exe' -Argument '--pipe'; $$t = New-ScheduledTaskTrigger -AtLogOn; $$p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; $$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName 'IGT Sensor Helper' -Action $$a -Trigger $$t -Principal $$p -Settings $$s -Force | Out-Null; Start-ScheduledTask -TaskName 'IGT Sensor Helper' -ErrorAction SilentlyContinue; exit 0$\""
+      System::Call 'Kernel32::SetEnvironmentVariable(t, t) i ("IGT_INSTDIR", "$INSTDIR")'
+      nsExec::Exec "powershell.exe -NoProfile -WindowStyle Hidden -Command $\"$$pfRoot = if ($$env:ProgramW6432) { $$env:ProgramW6432 } else { $$env:ProgramFiles }; $$pf = [System.IO.Path]::GetFullPath($$pfRoot).TrimEnd('\') + '\'; $$exe = [System.IO.Path]::GetFullPath((Join-Path $$env:IGT_INSTDIR 'binaries\igt-sensor.exe')); if ($$exe.StartsWith($$pf, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $$exe)) { $$a = New-ScheduledTaskAction -Execute $$exe -Argument '--pipe'; $$t = New-ScheduledTaskTrigger -AtLogOn; $$p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; $$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName 'IGT Sensor Helper' -Action $$a -Trigger $$t -Principal $$p -Settings $$s -Force | Out-Null; Start-ScheduledTask -TaskName 'IGT Sensor Helper' -ErrorAction SilentlyContinue } else { Unregister-ScheduledTask -TaskName 'IGT Sensor Helper' -Confirm:$$false -ErrorAction SilentlyContinue }; exit 0$\""
     ${EndIf}
   ${Else}
     ; User opted out: ensure no IGT Sensor Helper Scheduled Task remains active

@@ -57,22 +57,35 @@ struct ErrorResponse {
 }
 
 fn build_http_client() -> Result<reqwest::Client, String> {
+    // Disable HTTP redirects so custom auth headers (`x-igt-device-secret`, `x-igt-device-id`)
+    // can never be forwarded to a third-party redirect destination.
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(HTTP_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))
 }
 
-/// Ensures any configured Supabase base URL uses HTTPS to prevent device secret leakage over plaintext HTTP.
+/// Ensures any configured Supabase base URL is a clean HTTPS origin with no credentials, query, or fragment
+/// to prevent device secret leakage over plaintext HTTP or URL manipulation.
 pub fn validate_supabase_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if !trimmed.starts_with("https://") {
         return Err("Supabase URL must start with https://".to_string());
     }
-    let rest = &trimmed["https://".len()..];
-    if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Invalid Supabase URL format".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid Supabase URL format".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Supabase URL must be a plain https:// host without credentials or query".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -361,5 +374,8 @@ mod tests {
         assert!(validate_supabase_url("http://abc.supabase.co").is_err());
         assert!(validate_supabase_url("https://").is_err());
         assert!(validate_supabase_url("https://evil.com/ bad").is_err());
+        assert!(validate_supabase_url("https://user:pass@abc.supabase.co").is_err());
+        assert!(validate_supabase_url("https://abc.supabase.co?foo=bar").is_err());
+        assert!(validate_supabase_url("https://abc.supabase.co#frag").is_err());
     }
 }

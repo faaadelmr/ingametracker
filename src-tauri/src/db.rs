@@ -357,11 +357,30 @@ pub struct OutboundSession {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutboundGameIdentity {
+    pub id: String,
+    pub source: String,
+    pub source_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundProfileIdentity {
+    pub id: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutboundSyncPayload {
     pub hardware_profiles: Vec<HardwareProfileRecord>,
     pub games: Vec<OutboundGame>,
     pub sessions: Vec<OutboundSession>,
     pub benchmarks: Vec<BenchmarkRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub game_identities: Vec<OutboundGameIdentity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_identities: Vec<OutboundProfileIdentity>,
     pub download: bool,
 }
 
@@ -476,7 +495,7 @@ pub struct MergeSummary {
     pub samples_merged: usize,
 }
 
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -735,6 +754,17 @@ impl Database {
                  WHERE sys_ram_max_mb IS NULL",
                 [],
             );
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '8')",
+                [],
+            )?;
+        }
+
+        if current_version < 9 {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_ended ON sessions(ended_at)",
+                [],
+            )?;
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
                 params![SCHEMA_VERSION.to_string()],
@@ -1007,7 +1037,36 @@ impl Database {
         Ok(game_id)
     }
 
+    pub fn get_existing_cover_map(&self) -> Result<HashMap<(String, String), String>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT source, source_id, cover_url
+             FROM games
+             WHERE source_id IS NOT NULL AND cover_url IS NOT NULL AND LENGTH(TRIM(cover_url)) > 0",
+        )?;
+        let mut map = HashMap::new();
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (source, source_id, cover_url) = row?;
+            map.insert((source, source_id), cover_url);
+        }
+        Ok(map)
+    }
+
     pub fn list_games(&self, include_hidden: bool) -> Result<Vec<GameRecord>, DbError> {
+        self.list_games_inner(include_hidden, true)
+    }
+
+    fn list_games_inner(
+        &self,
+        include_hidden: bool,
+        include_executables: bool,
+    ) -> Result<Vec<GameRecord>, DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = if include_hidden {
             "SELECT g.id, g.source, g.source_id, g.name, g.install_dir, g.install_size,
@@ -1065,26 +1124,114 @@ impl Database {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Populate executables
-        let mut exe_stmt = conn.prepare(
-            "SELECT game_id, exe_path FROM game_executables ORDER BY is_primary DESC, id ASC",
-        )?;
-        let mut exe_map: HashMap<String, Vec<String>> = HashMap::new();
-        let exe_rows = exe_stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for r in exe_rows {
-            let (gid, path) = r?;
-            exe_map.entry(gid).or_default().push(path);
-        }
+        if include_executables {
+            let mut exe_stmt = conn.prepare(
+                "SELECT game_id, exe_path FROM game_executables ORDER BY is_primary DESC, id ASC",
+            )?;
+            let mut exe_map: HashMap<String, Vec<String>> = HashMap::new();
+            let exe_rows = exe_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for r in exe_rows {
+                let (gid, path) = r?;
+                exe_map.entry(gid).or_default().push(path);
+            }
 
-        for g in &mut games {
-            if let Some(exes) = exe_map.remove(&g.id) {
-                g.executables = exes;
+            for g in &mut games {
+                if let Some(exes) = exe_map.remove(&g.id) {
+                    g.executables = exes;
+                }
             }
         }
 
         Ok(games)
+    }
+
+    pub fn get_game_by_id(&self, game_id: &str) -> Result<Option<GameRecord>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut game: Option<GameRecord> = conn
+            .query_row(
+                "SELECT g.id, g.source, g.source_id, g.name, g.install_dir, g.install_size,
+                        g.is_installed, g.is_hidden, g.is_favorite, g.is_excluded,
+                        COALESCE(g.is_completed, 0), g.completed_at, g.cover_url,
+                        COALESCE(SUM(s.duration_s), 0) AS total_playtime_s,
+                        COALESCE(SUM(s.active_s), 0) AS active_playtime_s,
+                        COUNT(s.id) AS sessions_count,
+                        MIN(s.started_at) AS first_played_at,
+                        MAX(s.started_at) AS last_played_at
+                 FROM games g
+                 LEFT JOIN sessions s ON s.game_id = g.id
+                 WHERE g.id = ?1
+                 GROUP BY g.id",
+                params![game_id],
+                |row| {
+                    Ok(GameRecord {
+                        id: row.get(0)?,
+                        source: row.get(1)?,
+                        source_id: row.get(2)?,
+                        name: row.get(3)?,
+                        install_dir: row.get(4)?,
+                        install_size: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                        is_installed: row.get::<_, i64>(6)? != 0,
+                        is_hidden: row.get::<_, i64>(7)? != 0,
+                        is_favorite: row.get::<_, i64>(8)? != 0,
+                        is_excluded: row.get::<_, i64>(9)? != 0,
+                        is_completed: row.get::<_, i64>(10)? != 0,
+                        completed_at: row.get(11)?,
+                        cover_url: row.get(12)?,
+                        executables: Vec::new(),
+                        total_playtime_s: row.get(13)?,
+                        active_playtime_s: row.get(14)?,
+                        sessions_count: row.get(15)?,
+                        first_played_at: row.get(16)?,
+                        last_played_at: row.get(17)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(ref mut g) = game {
+            let mut exe_stmt = conn.prepare(
+                "SELECT exe_path FROM game_executables WHERE game_id = ?1 ORDER BY is_primary DESC, id ASC",
+            )?;
+            g.executables = exe_stmt
+                .query_map(params![game_id], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+        }
+
+        Ok(game)
+    }
+
+    pub fn get_top_played_game_completion_info(&self) -> Result<Option<CompletionInfo>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT g.id, g.name, COALESCE(g.is_completed, 0),
+                    COALESCE(SUM(s.active_s), 0) AS active_playtime_s,
+                    COUNT(s.id),
+                    MIN(s.started_at),
+                    g.completed_at
+             FROM games g
+             INNER JOIN sessions s ON s.game_id = g.id
+             WHERE g.is_hidden = 0
+             GROUP BY g.id
+             HAVING active_playtime_s > 0
+             ORDER BY g.is_favorite DESC, active_playtime_s DESC
+             LIMIT 1",
+            [],
+            |row| {
+                Ok(CompletionInfo {
+                    game_id: row.get(0)?,
+                    game_name: row.get(1)?,
+                    is_completed: row.get::<_, i64>(2)? != 0,
+                    total_playtime_s: row.get(3)?,
+                    sessions_count: row.get(4)?,
+                    first_played_at: row.get(5)?,
+                    completed_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
     }
 
     pub fn toggle_game_flag(&self, game_id: &str, flag: &str) -> Result<bool, DbError> {
@@ -1268,6 +1415,17 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn list_benchmark_video_paths(&self) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT video_path FROM benchmarks WHERE video_path IS NOT NULL AND LENGTH(TRIM(video_path)) > 0",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn delete_benchmark(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute("DELETE FROM benchmarks WHERE id = ?1", params![id])?;
@@ -1281,7 +1439,7 @@ impl Database {
     }
 
     pub fn get_dashboard_stats(&self, include_hidden: bool) -> Result<DashboardStats, DbError> {
-        let games = self.list_games(include_hidden)?;
+        let games = self.list_games_inner(include_hidden, false)?;
         let settings = self.get_settings()?;
 
         let total_games = games.len() as i64;
@@ -1794,9 +1952,10 @@ impl Database {
         Ok(true)
     }
 
-    /// Compute `(today_active_s, all_time_active_s)` for a game from finalized sessions,
-    /// splitting any session that crosses local midnight (00:00).
-    pub fn get_playtime_totals(&self, game_id: &str) -> Result<(i64, i64), DbError> {
+    /// Shared SQL-optimized playtime calculator:
+    /// - Computes `all_time_s` with a single SQL `SUM()` aggregate (zero per-row RFC3339 parsing on history).
+    /// - Scans only recent sessions (`ended_at >= midnight_utc - 2d`) to prorate sessions crossing local midnight.
+    fn get_playtime_totals_for(&self, game_id: Option<&str>) -> Result<(i64, i64), DbError> {
         let settings = self.get_settings()?;
         let now_local = Local::now();
         let midnight_naive = now_local
@@ -1808,35 +1967,71 @@ impl Database {
             .earliest()
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(Utc::now);
+        // 2-day lookback window safely covers every valid RFC3339 timezone offset (-12:00..+14:00)
+        let recent_cutoff = (midnight_utc - chrono::Duration::days(2)).to_rfc3339();
+        let col = if settings.active_playtime_primary {
+            "active_s"
+        } else {
+            "duration_s"
+        };
 
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT started_at, COALESCE(ended_at, last_heartbeat), duration_s, active_s
-             FROM sessions
-             WHERE game_id = ?1 AND ended_at IS NOT NULL",
-        )?;
+        let all_time_s: i64 = match game_id {
+            Some(gid) => conn.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM({}), 0) FROM sessions WHERE game_id = ?1 AND ended_at IS NOT NULL",
+                    col
+                ),
+                params![gid],
+                |r| r.get(0),
+            )?,
+            None => conn.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM({}), 0) FROM sessions WHERE ended_at IS NOT NULL",
+                    col
+                ),
+                [],
+                |r| r.get(0),
+            )?,
+        };
 
         let mut today_s: i64 = 0;
-        let mut all_time_s: i64 = 0;
-
-        let rows = stmt.query_map(params![game_id], |row| {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, i64)> {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
             ))
-        })?;
+        };
 
-        for row in rows {
-            let (start_str, end_str, duration_s, active_s) = row?;
-            let counted_s = if settings.active_playtime_primary {
-                active_s
-            } else {
-                duration_s
-            };
-            all_time_s += counted_s;
+        let recent_rows: Vec<(String, String, i64)> = match game_id {
+            Some(gid) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT started_at, ended_at, {}
+                     FROM sessions
+                     WHERE game_id = ?1 AND ended_at IS NOT NULL AND ended_at >= ?2",
+                    col
+                ))?;
+                let out = stmt
+                    .query_map(params![gid, recent_cutoff], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            }
+            None => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT started_at, ended_at, {}
+                     FROM sessions
+                     WHERE ended_at IS NOT NULL AND ended_at >= ?1",
+                    col
+                ))?;
+                let out = stmt
+                    .query_map(params![recent_cutoff], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            }
+        };
 
+        for (start_str, end_str, counted_s) in recent_rows {
             if let (Ok(start_dt), Ok(end_dt)) = (
                 DateTime::parse_from_rfc3339(&start_str),
                 DateTime::parse_from_rfc3339(&end_str),
@@ -1847,7 +2042,7 @@ impl Database {
                     if s_utc >= midnight_utc {
                         today_s += counted_s;
                     } else {
-                        // Session crossed midnight: prorate active time inside today
+                        // Session crossed local midnight: prorate playtime inside today
                         let total_span = (e_utc - s_utc).num_seconds().max(1);
                         let today_span = (e_utc - midnight_utc).num_seconds().max(0);
                         today_s += (counted_s * today_span) / total_span;
@@ -1859,67 +2054,15 @@ impl Database {
         Ok((today_s, all_time_s))
     }
 
+    /// Compute `(today_active_s, all_time_active_s)` for a single game,
+    /// splitting any session that crosses local midnight (00:00).
+    pub fn get_playtime_totals(&self, game_id: &str) -> Result<(i64, i64), DbError> {
+        self.get_playtime_totals_for(Some(game_id))
+    }
+
     /// Compute `(today_active_s, all_time_active_s)` across ALL games (for overlay `playtimeScope: "all"`).
     pub fn get_global_playtime_totals(&self) -> Result<(i64, i64), DbError> {
-        let settings = self.get_settings()?;
-        let now_local = Local::now();
-        let midnight_naive = now_local
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .expect("valid midnight");
-        let midnight_utc: DateTime<Utc> = Local
-            .from_local_datetime(&midnight_naive)
-            .earliest()
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(Utc::now);
-
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT started_at, COALESCE(ended_at, last_heartbeat), duration_s, active_s
-             FROM sessions
-             WHERE ended_at IS NOT NULL",
-        )?;
-
-        let mut today_s: i64 = 0;
-        let mut all_time_s: i64 = 0;
-
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (start_str, end_str, duration_s, active_s) = row?;
-            let counted_s = if settings.active_playtime_primary {
-                active_s
-            } else {
-                duration_s
-            };
-            all_time_s += counted_s;
-
-            if let (Ok(start_dt), Ok(end_dt)) = (
-                DateTime::parse_from_rfc3339(&start_str),
-                DateTime::parse_from_rfc3339(&end_str),
-            ) {
-                let s_utc = start_dt.with_timezone(&Utc);
-                let e_utc = end_dt.with_timezone(&Utc);
-                if e_utc > midnight_utc {
-                    if s_utc >= midnight_utc {
-                        today_s += counted_s;
-                    } else {
-                        let total_span = (e_utc - s_utc).num_seconds().max(1);
-                        let today_span = (e_utc - midnight_utc).num_seconds().max(0);
-                        today_s += (counted_s * today_span) / total_span;
-                    }
-                }
-            }
-        }
-
-        Ok((today_s, all_time_s))
+        self.get_playtime_totals_for(None)
     }
 
     pub fn list_recent_sessions(&self, limit: i64) -> Result<Vec<SessionRecord>, DbError> {
@@ -2056,79 +2199,170 @@ impl Database {
         Ok(())
     }
 
+    /// Safely merges an untrusted `.igtbackup` SQLite file using an isolated read-only connection
+    /// with `PRAGMA trusted_schema = OFF` and strict `type = 'table'` verification (never `ATTACH`es
+    /// external SQLite files onto the live connection, preventing malicious VIEW/trigger execution).
     pub fn merge_from_sqlite_file(&self, src: &Path) -> Result<MergeSummary, DbError> {
+        let bak_conn = Connection::open_with_flags(
+            src,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        bak_conn.execute_batch(
+            "PRAGMA trusted_schema = OFF;
+             PRAGMA query_only = ON;",
+        )?;
+
+        let bak_is_real_table = |table: &str| -> Result<bool, rusqlite::Error> {
+            let cnt: i64 = bak_conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |r| r.get(0),
+            )?;
+            Ok(cnt == 1)
+        };
+
+        for required in [
+            "hardware_profiles",
+            "games",
+            "game_executables",
+            "sessions",
+            "samples",
+        ] {
+            if !bak_is_real_table(required)? {
+                return Err(DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Backup database is missing valid '{}' table", required),
+                )));
+            }
+        }
+
+        let bak_has_col = |table: &str, col: &str| -> Result<bool, rusqlite::Error> {
+            let sql = format!("PRAGMA table_info({})", table);
+            let mut stmt = bak_conn.prepare(&sql)?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(cols.iter().any(|c| c == col))
+        };
+
+        let bak_has_game_ram_max = bak_has_col("sessions", "game_ram_max")?;
+        let bak_has_session_power = bak_has_col("sessions", "cpu_power_avg")?;
+        let bak_has_game_ram_sample = bak_has_col("samples", "game_ram_used_mb")?;
+        let bak_has_sample_power = bak_has_col("samples", "cpu_power_w")?;
+        let bak_has_completed = bak_has_col("games", "is_completed")?;
+        let bak_has_benchmarks = bak_is_real_table("benchmarks")?;
+        let bak_has_bench_v6 = if bak_has_benchmarks {
+            bak_has_col("benchmarks", "samples_json")?
+        } else {
+            false
+        };
+        let bak_has_bench_sys_ram = if bak_has_benchmarks {
+            bak_has_col("benchmarks", "sys_ram_max_mb")?
+        } else {
+            false
+        };
+
         let mut conn = self.conn.lock().expect("db mutex poisoned");
-        let src_str = src.to_string_lossy().to_string();
-        conn.execute("ATTACH DATABASE ?1 AS bak", params![src_str])?;
+        let tx = conn.transaction()?;
 
-        let merge_result = (|| -> Result<MergeSummary, rusqlite::Error> {
-            // Detect whether the backup DB uses schema v2 columns so both v1 and v2 backups merge safely
-            let bak_has_col = |conn: &Connection, table: &str, col: &str| -> Result<bool, rusqlite::Error> {
-                let sql = format!("PRAGMA bak.table_info({})", table);
-                let mut stmt = conn.prepare(&sql)?;
-                let cols: Vec<String> = stmt
-                    .query_map([], |row| row.get::<_, String>(1))?
-                    .filter_map(|r| r.ok())
-                    .collect();
-                Ok(cols.iter().any(|c| c == col))
-            };
-
-            let bak_has_game_ram_max = bak_has_col(&conn, "sessions", "game_ram_max")?;
-            let bak_has_session_power = bak_has_col(&conn, "sessions", "cpu_power_avg")?;
-            let bak_has_game_ram_sample = bak_has_col(&conn, "samples", "game_ram_used_mb")?;
-            let bak_has_sample_power = bak_has_col(&conn, "samples", "cpu_power_w")?;
-            let bak_has_completed = bak_has_col(&conn, "games", "is_completed")?;
-            let bak_has_benchmarks: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM bak.sqlite_master WHERE type = 'table' AND name = 'benchmarks'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                > 0;
-            let bak_has_bench_v6 = if bak_has_benchmarks {
-                bak_has_col(&conn, "benchmarks", "samples_json")?
-            } else {
-                false
-            };
-            let bak_has_bench_sys_ram = if bak_has_benchmarks {
-                bak_has_col(&conn, "benchmarks", "sys_ram_max_mb")?
-            } else {
-                false
-            };
-
-            let tx = conn.transaction()?;
-
-            tx.execute(
+        // 1. Hardware profiles
+        {
+            let mut sel = bak_conn.prepare(
+                "SELECT id, cpu_name, cpu_cores, cpu_threads, gpu_name, gpu_vendor, gpu_vram_mb,
+                        gpu_driver, ram_total_mb, ram_speed_mhz, os_build, fingerprint, first_seen, synced_at
+                 FROM hardware_profiles",
+            )?;
+            let mut ins = tx.prepare(
                 "INSERT OR IGNORE INTO hardware_profiles
                  (id, cpu_name, cpu_cores, cpu_threads, gpu_name, gpu_vendor, gpu_vram_mb,
                   gpu_driver, ram_total_mb, ram_speed_mhz, os_build, fingerprint, first_seen, synced_at)
-                 SELECT id, cpu_name, cpu_cores, cpu_threads, gpu_name, gpu_vendor, gpu_vram_mb,
-                        gpu_driver, ram_total_mb, ram_speed_mhz, os_build, fingerprint, first_seen, synced_at
-                 FROM bak.hardware_profiles",
-                [],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i32>>(2)?,
+                    r.get::<_, Option<i32>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i32>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                ])?;
+            }
+        }
+
+        // 2. Games
+        let mut games_merged = 0usize;
+        {
             let completed_expr = if bak_has_completed {
                 "COALESCE(is_completed, 0), completed_at"
             } else {
                 "0, NULL"
             };
-            let games_sql = format!(
+            let sel_sql = format!(
+                "SELECT id, source, source_id, name, install_dir, install_size, is_installed,
+                        is_hidden, is_favorite, is_excluded, {}, cover_url, updated_at, synced_at
+                 FROM games",
+                completed_expr
+            );
+            let mut sel = bak_conn.prepare(&sel_sql)?;
+            let mut ins = tx.prepare(
                 "INSERT OR IGNORE INTO games
                  (id, source, source_id, name, install_dir, install_size, is_installed,
                   is_hidden, is_favorite, is_excluded, is_completed, completed_at, cover_url, updated_at, synced_at)
-                 SELECT id, source, source_id, name, install_dir, install_size, is_installed,
-                        is_hidden, is_favorite, is_excluded, {}, cover_url, updated_at, synced_at
-                 FROM bak.games",
-                completed_expr
-            );
-            let games_merged = tx.execute(&games_sql, [])?;
-            tx.execute(
-                "INSERT OR IGNORE INTO game_executables (game_id, exe_path, is_primary)
-                 SELECT game_id, exe_path, is_primary FROM bak.game_executables",
-                [],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                games_merged += ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, Option<String>>(14)?,
+                ])?;
+            }
+        }
 
+        // 3. Game executables
+        {
+            let mut sel =
+                bak_conn.prepare("SELECT game_id, exe_path, is_primary FROM game_executables")?;
+            let mut ins = tx.prepare(
+                "INSERT OR IGNORE INTO game_executables (game_id, exe_path, is_primary) VALUES (?1, ?2, ?3)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let _ = ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ]);
+            }
+        }
+
+        // 4. Sessions
+        let mut sessions_merged = 0usize;
+        {
             let game_ram_max_expr = if bak_has_game_ram_max {
                 "game_ram_max"
             } else {
@@ -2139,93 +2373,207 @@ impl Database {
             } else {
                 "NULL, NULL"
             };
-            let sessions_sql = format!(
+            let sel_sql = format!(
+                "SELECT id, game_id, hardware_profile_id, started_at, ended_at, last_heartbeat,
+                        duration_s, active_s, fps_avg, fps_min, fps_max, fps_low1, fps_low01,
+                        cpu_avg, cpu_max, gpu_avg, gpu_max, cpu_temp_max, gpu_temp_max,
+                        {},
+                        ram_max, {}, vram_max, resolution, refresh_hz, synced_at
+                 FROM sessions",
+                session_power_expr, game_ram_max_expr
+            );
+            let mut sel = bak_conn.prepare(&sel_sql)?;
+            let mut ins = tx.prepare(
                 "INSERT OR IGNORE INTO sessions
                  (id, game_id, hardware_profile_id, started_at, ended_at, last_heartbeat,
                   duration_s, active_s, fps_avg, fps_min, fps_max, fps_low1, fps_low01,
                   cpu_avg, cpu_max, gpu_avg, gpu_max, cpu_temp_max, gpu_temp_max,
                   cpu_power_avg, gpu_power_avg,
                   ram_max, game_ram_max, vram_max, resolution, refresh_hz, synced_at)
-                 SELECT id, game_id, hardware_profile_id, started_at, ended_at, last_heartbeat,
-                        duration_s, active_s, fps_avg, fps_min, fps_max, fps_low1, fps_low01,
-                        cpu_avg, cpu_max, gpu_avg, gpu_max, cpu_temp_max, gpu_temp_max,
-                        {},
-                        ram_max, {}, vram_max, resolution, refresh_hz, synced_at
-                 FROM bak.sessions",
-                session_power_expr, game_ram_max_expr
-            );
-            let sessions_merged = tx.execute(&sessions_sql, [])?;
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                sessions_merged += ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                    r.get::<_, Option<f64>>(10)?,
+                    r.get::<_, Option<f64>>(11)?,
+                    r.get::<_, Option<f64>>(12)?,
+                    r.get::<_, Option<f64>>(13)?,
+                    r.get::<_, Option<f64>>(14)?,
+                    r.get::<_, Option<f64>>(15)?,
+                    r.get::<_, Option<f64>>(16)?,
+                    r.get::<_, Option<f64>>(17)?,
+                    r.get::<_, Option<f64>>(18)?,
+                    r.get::<_, Option<f64>>(19)?,
+                    r.get::<_, Option<f64>>(20)?,
+                    r.get::<_, Option<f64>>(21)?,
+                    r.get::<_, Option<f64>>(22)?,
+                    r.get::<_, Option<f64>>(23)?,
+                    r.get::<_, Option<String>>(24)?,
+                    r.get::<_, Option<i32>>(25)?,
+                    r.get::<_, Option<String>>(26)?,
+                ])?;
+            }
+        }
 
-            // Merge samples only for sessions that don't already have samples locally
+        // 5. Samples (only for sessions that don't already have samples locally)
+        let mut samples_merged = 0usize;
+        {
+            let existing_sample_sessions: HashSet<String> = {
+                let mut stmt = tx.prepare("SELECT DISTINCT session_id FROM samples")?;
+                let out = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                out
+            };
+            let valid_sessions: HashSet<String> = {
+                let mut stmt = tx.prepare("SELECT id FROM sessions")?;
+                let out = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                out
+            };
+
             let sample_game_ram_expr = if bak_has_game_ram_sample {
-                "b.game_ram_used_mb"
+                "game_ram_used_mb"
             } else {
                 "NULL"
             };
             let sample_power_cpu_expr = if bak_has_sample_power {
-                "b.cpu_power_w"
+                "cpu_power_w"
             } else {
                 "NULL"
             };
             let sample_power_gpu_expr = if bak_has_sample_power {
-                "b.gpu_power_w"
+                "gpu_power_w"
             } else {
                 "NULL"
             };
-            let samples_sql = format!(
+            let sel_sql = format!(
+                "SELECT session_id, ts, fps, frametime_ms, cpu_usage, cpu_temp, cpu_clock_mhz, {},
+                        gpu_usage, gpu_temp, gpu_clock_mhz, {},
+                        vram_used_mb, ram_used_mb, {}, is_afk
+                 FROM samples",
+                sample_power_cpu_expr, sample_power_gpu_expr, sample_game_ram_expr
+            );
+            let mut sel = bak_conn.prepare(&sel_sql)?;
+            let mut ins = tx.prepare(
                 "INSERT INTO samples
                  (session_id, ts, fps, frametime_ms, cpu_usage, cpu_temp, cpu_clock_mhz, cpu_power_w,
                   gpu_usage, gpu_temp, gpu_clock_mhz, gpu_power_w,
                   vram_used_mb, ram_used_mb, game_ram_used_mb, is_afk)
-                 SELECT b.session_id, b.ts, b.fps, b.frametime_ms, b.cpu_usage, b.cpu_temp, b.cpu_clock_mhz, {},
-                        b.gpu_usage, b.gpu_temp, b.gpu_clock_mhz, {},
-                        b.vram_used_mb, b.ram_used_mb, {}, b.is_afk
-                 FROM bak.samples b
-                 WHERE NOT EXISTS (SELECT 1 FROM samples s WHERE s.session_id = b.session_id)",
-                sample_power_cpu_expr, sample_power_gpu_expr, sample_game_ram_expr
-            );
-            let samples_merged = tx.execute(&samples_sql, [])?;
-
-            if bak_has_benchmarks {
-                let bench_sys_ram_expr = if bak_has_bench_sys_ram {
-                    "sys_ram_max_mb"
-                } else {
-                    "NULL"
-                };
-                let bench_v6_expr = if bak_has_bench_v6 {
-                    "samples_json, video_path"
-                } else {
-                    "NULL, NULL"
-                };
-                let bench_sql = format!(
-                    "INSERT OR IGNORE INTO benchmarks
-                     (id, game_id, game_name, started_at, duration_s,
-                      graphics_api, resolution, cpu_name, gpu_name,
-                      fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
-                      cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
-                      cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
-                      samples_json, video_path)
-                     SELECT id, game_id, game_name, started_at, duration_s,
-                            graphics_api, resolution, cpu_name, gpu_name,
-                            fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
-                            cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
-                            cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, {},
-                            {}
-                     FROM bak.benchmarks",
-                    bench_sys_ram_expr, bench_v6_expr
-                );
-                let _ = tx.execute(&bench_sql, []);
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                if existing_sample_sessions.contains(&sid) || !valid_sessions.contains(&sid) {
+                    continue;
+                }
+                samples_merged += ins.execute(params![
+                    sid,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, Option<f64>>(6)?,
+                    r.get::<_, Option<f64>>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                    r.get::<_, Option<f64>>(10)?,
+                    r.get::<_, Option<f64>>(11)?,
+                    r.get::<_, Option<f64>>(12)?,
+                    r.get::<_, Option<f64>>(13)?,
+                    r.get::<_, Option<f64>>(14)?,
+                    r.get::<_, i64>(15)?,
+                ])?;
             }
+        }
 
-            tx.commit()?;
-            Ok(MergeSummary {
-                games_merged,
-                sessions_merged,
-                samples_merged,
-            })
-        })();
+        // 6. Benchmarks (optional on v1/v2 legacy backups)
+        if bak_has_benchmarks {
+            let bench_sys_ram_expr = if bak_has_bench_sys_ram {
+                "sys_ram_max_mb"
+            } else {
+                "NULL"
+            };
+            let bench_v6_expr = if bak_has_bench_v6 {
+                "samples_json, video_path"
+            } else {
+                "NULL, NULL"
+            };
+            let sel_sql = format!(
+                "SELECT id, game_id, game_name, started_at, duration_s,
+                        graphics_api, resolution, cpu_name, gpu_name,
+                        fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                        cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                        cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, {},
+                        {}
+                 FROM benchmarks",
+                bench_sys_ram_expr, bench_v6_expr
+            );
+            let mut sel = bak_conn.prepare(&sel_sql)?;
+            let mut ins = tx.prepare(
+                "INSERT OR IGNORE INTO benchmarks
+                 (id, game_id, game_name, started_at, duration_s,
+                  graphics_api, resolution, cpu_name, gpu_name,
+                  fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                  cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                  cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                  samples_json, video_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+            )?;
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let _ = ins.execute(params![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                    r.get::<_, Option<f64>>(10)?,
+                    r.get::<_, Option<f64>>(11)?,
+                    r.get::<_, Option<f64>>(12)?,
+                    r.get::<_, Option<f64>>(13)?,
+                    r.get::<_, Option<f64>>(14)?,
+                    r.get::<_, Option<f64>>(15)?,
+                    r.get::<_, Option<f64>>(16)?,
+                    r.get::<_, Option<f64>>(17)?,
+                    r.get::<_, Option<f64>>(18)?,
+                    r.get::<_, Option<f64>>(19)?,
+                    r.get::<_, Option<f64>>(20)?,
+                    r.get::<_, Option<f64>>(21)?,
+                    r.get::<_, Option<f64>>(22)?,
+                    r.get::<_, Option<f64>>(23)?,
+                    r.get::<_, Option<String>>(24)?,
+                    r.get::<_, Option<String>>(25)?,
+                ]);
+            }
+        }
 
-        let _ = conn.execute("DETACH DATABASE bak", []);
-        merge_result.map_err(DbError::from)
+        tx.commit()?;
+        Ok(MergeSummary {
+            games_merged,
+            sessions_merged,
+            samples_merged,
+        })
     }
 }

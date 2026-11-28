@@ -176,48 +176,129 @@ if (pipeMode)
         PipeAccessRights.FullControl,
         AccessControlType.Allow));
 
+    const int maxPipeInstances = 4;
     var utf8NoBom = new UTF8Encoding(false);
+    var clientLock = new object();
+    var activeClients = 0;
+    var hasClients = new ManualResetEventSlim(false);
+    var sampleReady = new ManualResetEventSlim(false);
+    string? latestJson = null;
 
-    while (true)
+    // Single-threaded LibreHardwareMonitor sampler (0% CPU while no clients are connected)
+    var samplerThread = new Thread(() =>
     {
-        try
+        var tick = 0;
+        while (true)
         {
-            using var server = NamedPipeServerStreamAcl.Create(
-                "IGT_Sensor_Pipe",
-                PipeDirection.Out,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.None,
-                0,
-                4096,
-                pipeSecurity);
-
-            // Idle at 0% CPU while In Game Tracker is not connected
-            server.WaitForConnection();
-
-            using var writer = new StreamWriter(server, utf8NoBom) { AutoFlush = true };
-            var tick = 0;
-            while (server.IsConnected)
+            hasClients.Wait();
+            try
             {
-                writer.WriteLine(SampleJson(computer));
+                var json = SampleJson(computer);
+                Volatile.Write(ref latestJson, json);
+                sampleReady.Set();
                 if (++tick % 60 == 0) TrimMemory();
-                Thread.Sleep(1000);
             }
-        }
-        catch (IOException)
-        {
-            // Client disconnected — trim memory aggressively while idle
-            TrimMemory();
-        }
-        catch (ObjectDisposedException)
-        {
-            TrimMemory();
-        }
-        catch
-        {
+            catch
+            {
+                // Ignore transient sensor poll failures
+            }
             Thread.Sleep(1000);
         }
+    })
+    {
+        IsBackground = true,
+        Name = "igt-sensor-sampler",
+    };
+    samplerThread.Start();
+
+    // Run up to `maxPipeInstances` concurrent read-only pipe listeners so a single rogue local
+    // process holding one pipe handle cannot starve In Game Tracker.
+    void ServePipeSlot()
+    {
+        while (true)
+        {
+            var counted = false;
+            try
+            {
+                using var server = NamedPipeServerStreamAcl.Create(
+                    "IGT_Sensor_Pipe",
+                    PipeDirection.Out,
+                    maxPipeInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.None,
+                    0,
+                    4096,
+                    pipeSecurity);
+
+                server.WaitForConnection();
+
+                lock (clientLock)
+                {
+                    if (++activeClients == 1)
+                    {
+                        hasClients.Set();
+                    }
+                    counted = true;
+                }
+
+                // Wait briefly for the first fresh sample after waking from idle
+                sampleReady.Wait(1500);
+
+                using var writer = new StreamWriter(server, utf8NoBom) { AutoFlush = true };
+                while (server.IsConnected)
+                {
+                    var snapshot = Volatile.Read(ref latestJson);
+                    if (snapshot is not null)
+                    {
+                        writer.WriteLine(snapshot);
+                    }
+                    Thread.Sleep(1000);
+                }
+            }
+            catch (IOException)
+            {
+                // Client disconnected
+            }
+            catch (ObjectDisposedException)
+            {
+                // Pipe disposed
+            }
+            catch
+            {
+                Thread.Sleep(1000);
+            }
+            finally
+            {
+                var becameIdle = false;
+                if (counted)
+                {
+                    lock (clientLock)
+                    {
+                        if (--activeClients == 0)
+                        {
+                            hasClients.Reset();
+                            sampleReady.Reset();
+                            becameIdle = true;
+                        }
+                    }
+                }
+                if (becameIdle)
+                {
+                    TrimMemory();
+                }
+            }
+        }
     }
+
+    for (var i = 0; i < maxPipeInstances - 1; i++)
+    {
+        new Thread(ServePipeSlot)
+        {
+            IsBackground = true,
+            Name = $"igt-pipe-slot-{i + 1}",
+        }.Start();
+    }
+    ServePipeSlot();
 }
 else
 {

@@ -7,8 +7,11 @@ import {
   isValidUuid,
   jsonResponse,
   normalizeSyncCode,
+  readJsonBodyCapped,
   sha256Hex,
 } from "../_shared/auth.ts";
+
+const MAX_BODY_BYTES = 4 * 1024;
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS_HEADERS });
@@ -21,9 +24,11 @@ Deno.serve(async (req) => {
   const allowed = await checkRateLimit(supabase, "register", ip, 3, 3600);
   if (!allowed) return jsonResponse({ error: "Rate limit exceeded" }, 429);
 
-  const body = await req.json().catch(() => null);
-  const deviceId = typeof body?.deviceId === "string" ? body.deviceId.trim() : "";
-  const deviceName = typeof body?.deviceName === "string" ? body.deviceName.slice(0, 80) : "Windows PC";
+  const parsedBody = await readJsonBodyCapped(req, MAX_BODY_BYTES);
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.data;
+  const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+  const deviceName = typeof body.deviceName === "string" ? body.deviceName.slice(0, 80) : "Windows PC";
   if (!isValidUuid(deviceId)) {
     return jsonResponse({ error: "Invalid or missing deviceId" }, 400);
   }
@@ -69,8 +74,11 @@ Deno.serve(async (req) => {
   });
   if (devErr) {
     await supabase.from("sync_accounts").delete().eq("id", accountId);
-    const status = devErr.code === "23505" ? 409 : 500;
-    return jsonResponse({ error: devErr.message }, status);
+    console.error("[register] insert device failed:", devErr.code, devErr.message);
+    if (devErr.code === "23505") {
+      return jsonResponse({ error: "Device is already registered" }, 409);
+    }
+    return jsonResponse({ error: "Failed to register device" }, 500);
   }
 
   return jsonResponse({ accountId, syncCode, deviceSecret });

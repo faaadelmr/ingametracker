@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +9,32 @@ use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 #[cfg(windows)]
 pub const SENSOR_PIPE_PATH: &str = r"\\.\pipe\IGT_Sensor_Pipe";
+
+/// Hard upper bound per JSON telemetry line from Named Pipe or child stdout (real lines are < 512 bytes).
+/// Prevents unbounded RAM allocation if a rogue process squats on the pipe and streams without newlines.
+const MAX_SENSOR_LINE_BYTES: usize = 16 * 1024;
+
+/// Reads a single newline-delimited UTF-8 line capped at `max_bytes`.
+/// Returns `Ok(None)` on EOF and `Err(())` on IO error or oversized line (prompting disconnect).
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<String>, ()> {
+    buf.clear();
+    let mut limited = reader.by_ref().take((max_bytes as u64) + 1);
+    let n = limited.read_until(b'\n', buf).map_err(|_| ())?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(());
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    String::from_utf8(buf.clone()).map(Some).map_err(|_| ())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -218,8 +244,11 @@ impl PipeSensor {
         std::thread::Builder::new()
             .name("igt-sensor-pipe-reader".to_string())
             .spawn(move || {
-                let reader = BufReader::new(file);
-                for line in reader.lines().map_while(Result::ok) {
+                let mut reader = BufReader::new(file);
+                let mut line_buf = Vec::with_capacity(512);
+                while let Ok(Some(line)) =
+                    read_line_bounded(&mut reader, &mut line_buf, MAX_SENSOR_LINE_BYTES)
+                {
                     if let Ok(parsed) = serde_json::from_str::<SensorReading>(&line) {
                         if let Ok(mut guard) = latest_clone.lock() {
                             *guard = parsed;
@@ -284,8 +313,11 @@ impl SidecarSensor {
         std::thread::Builder::new()
             .name("igt-sensor-reader".to_string())
             .spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
+                let mut reader = BufReader::new(stdout);
+                let mut line_buf = Vec::with_capacity(512);
+                while let Ok(Some(line)) =
+                    read_line_bounded(&mut reader, &mut line_buf, MAX_SENSOR_LINE_BYTES)
+                {
                     if let Ok(parsed) = serde_json::from_str::<SensorReading>(&line) {
                         if let Ok(mut guard) = latest_clone.lock() {
                             *guard = parsed;
@@ -738,5 +770,26 @@ mod tests {
         assert!(r.cpu_usage.is_some());
         assert!(r.ram_used_mb.unwrap_or(0.0) > 0.0);
         assert!(!hub.is_local_sidecar_running());
+    }
+
+    #[test]
+    fn bounded_pipe_reader_rejects_oversized_lines() {
+        let valid = b"{\"cpuUsage\":12.5}\r\n{\"cpuUsage\":25.0}\n";
+        let mut reader = BufReader::new(&valid[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut buf, 64),
+            Ok(Some("{\"cpuUsage\":12.5}".to_string()))
+        );
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut buf, 64),
+            Ok(Some("{\"cpuUsage\":25.0}".to_string()))
+        );
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 64), Ok(None));
+
+        // Oversized stream without newline must fail cleanly instead of growing memory unboundedly
+        let attack = [b'A'; 128];
+        let mut bad_reader = BufReader::new(&attack[..]);
+        assert_eq!(read_line_bounded(&mut bad_reader, &mut buf, 64), Err(()));
     }
 }

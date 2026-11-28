@@ -6,10 +6,12 @@ import {
   isValidUuid,
   jsonResponse,
   normalizeSyncCode,
+  readJsonBodyCapped,
   sha256Hex,
 } from "../_shared/auth.ts";
 
 const MAX_DEVICES_PER_ACCOUNT = 5;
+const MAX_BODY_BYTES = 4 * 1024;
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS_HEADERS });
@@ -22,10 +24,12 @@ Deno.serve(async (req) => {
   const allowed = await checkRateLimit(supabase, "claim", ip, 5, 900);
   if (!allowed) return jsonResponse({ error: "Too many attempts. Try again in 15 minutes." }, 429);
 
-  const body = await req.json().catch(() => null);
-  const rawCode = typeof body?.syncCode === "string" ? body.syncCode : "";
-  const deviceId = typeof body?.deviceId === "string" ? body.deviceId.trim() : "";
-  const deviceName = typeof body?.deviceName === "string" ? body.deviceName.slice(0, 80) : "Windows PC";
+  const parsedBody = await readJsonBodyCapped(req, MAX_BODY_BYTES);
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.data;
+  const rawCode = typeof body.syncCode === "string" ? body.syncCode : "";
+  const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+  const deviceName = typeof body.deviceName === "string" ? body.deviceName.slice(0, 80) : "Windows PC";
 
   const normCode = normalizeSyncCode(rawCode);
   if (normCode.length !== 8 || !isValidUuid(deviceId)) {
@@ -69,7 +73,10 @@ Deno.serve(async (req) => {
       })
       .eq("id", deviceId)
       .eq("account_id", account.id);
-    if (updErr) return jsonResponse({ error: updErr.message }, 500);
+    if (updErr) {
+      console.error("[claim] update device failed:", updErr.code, updErr.message);
+      return jsonResponse({ error: "Failed to update device credentials" }, 500);
+    }
   } else {
     const { count } = await supabase
       .from("devices")
@@ -88,8 +95,14 @@ Deno.serve(async (req) => {
       last_seen: nowIso,
     });
     if (insErr) {
-      const status = insErr.code === "23505" ? 409 : 500;
-      return jsonResponse({ error: insErr.message }, status);
+      console.error("[claim] insert device failed:", insErr.code, insErr.message);
+      if (insErr.code === "23505") {
+        return jsonResponse({ error: "Device is already linked to another account" }, 409);
+      }
+      if (insErr.code === "P0001") {
+        return jsonResponse({ error: "Device limit reached for this sync account" }, 403);
+      }
+      return jsonResponse({ error: "Failed to link device" }, 500);
     }
   }
 

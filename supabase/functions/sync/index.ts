@@ -3,8 +3,10 @@ import {
   CORS_HEADERS,
   getClientIp,
   getServiceClient,
+  isValidIsoTimestamp,
   isValidUuid,
   jsonResponse,
+  readJsonBodyCapped,
   verifyDevice,
 } from "../_shared/auth.ts";
 
@@ -12,6 +14,17 @@ const MAX_BODY_BYTES = 256 * 1024; // 256 KB cap per sync request
 const MAX_ROWS_PER_BATCH = 200;
 const MAX_SESSIONS_PER_ACCOUNT = 50_000;
 const MAX_BENCHMARKS_PER_ACCOUNT = 10_000;
+
+function dbErrorResponse(context: string, err: { code?: string; message?: string }): Response {
+  console.error(`[sync] ${context}:`, err.code, err.message);
+  if (err.code === "42501") {
+    return jsonResponse({ error: "Ownership violation" }, 403);
+  }
+  if (err.code === "P0001") {
+    return jsonResponse({ error: "Account quota exceeded" }, 403);
+  }
+  return jsonResponse({ error: "Internal sync error" }, 500);
+}
 
 function clampOpt(val: unknown, min: number, max: number): number | null {
   if (typeof val !== "number" || !Number.isFinite(val)) return null;
@@ -48,21 +61,9 @@ Deno.serve(async (req) => {
   const auth = await verifyDevice(supabase, req);
   if (!auth) return jsonResponse({ error: "Unauthorized" }, 401);
 
-  const rawText = await req.text();
-  if (new TextEncoder().encode(rawText).byteLength > MAX_BODY_BYTES) {
-    return jsonResponse({ error: "Payload too large" }, 413);
-  }
-
-  let body: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(rawText);
-    if (!parsed || typeof parsed !== "object") {
-      return jsonResponse({ error: "Invalid JSON payload" }, 400);
-    }
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return jsonResponse({ error: "Invalid JSON payload" }, 400);
-  }
+  const parsedBody = await readJsonBodyCapped(req, MAX_BODY_BYTES);
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.data;
 
   const shouldDownload = body.download !== false;
   const profiles = Array.isArray(body.hardwareProfiles)
@@ -77,6 +78,12 @@ Deno.serve(async (req) => {
   const benchmarks = Array.isArray(body.benchmarks)
     ? (body.benchmarks.slice(0, MAX_ROWS_PER_BATCH) as Record<string, unknown>[])
     : [];
+  const gameIdentities = Array.isArray(body.gameIdentities)
+    ? (body.gameIdentities.slice(0, MAX_ROWS_PER_BATCH) as Record<string, unknown>[])
+    : [];
+  const profileIdentities = Array.isArray(body.profileIdentities)
+    ? (body.profileIdentities.slice(0, MAX_ROWS_PER_BATCH) as Record<string, unknown>[])
+    : [];
 
   // Load existing profiles for this account so identical hardware fingerprints across two PCs
   // reuse the existing profile ID instead of colliding on unique (account_id, fingerprint).
@@ -84,7 +91,7 @@ Deno.serve(async (req) => {
     .from("hardware_profiles")
     .select("id, fingerprint")
     .eq("account_id", auth.accountId);
-  if (loadProfErr) return jsonResponse({ error: loadProfErr.message }, 500);
+  if (loadProfErr) return dbErrorResponse("load hardware_profiles", loadProfErr);
 
   const fpToProfileId = new Map<string, string>();
   const ownedProfileIds = new Set<string>();
@@ -94,6 +101,16 @@ Deno.serve(async (req) => {
   }
 
   const profileIdRemap = new Map<string, string>();
+  for (const pi of profileIdentities) {
+    if (!isValidUuid(pi.id)) continue;
+    const fp = String(pi.fingerprint ?? "").trim().slice(0, 128);
+    if (!fp) continue;
+    const canonicalId = fpToProfileId.get(fp);
+    if (canonicalId && canonicalId !== pi.id) {
+      profileIdRemap.set(pi.id, canonicalId);
+    }
+  }
+
   if (profiles.length > 0) {
     const newProfileRows: Record<string, unknown>[] = [];
     for (const p of profiles) {
@@ -122,7 +139,7 @@ Deno.serve(async (req) => {
         ram_speed_mhz: clampOpt(p.ramSpeedMhz, 0, 20000),
         os_build: p.osBuild ? String(p.osBuild).slice(0, 120) : null,
         fingerprint: fp,
-        first_seen: p.firstSeen,
+        first_seen: isValidIsoTimestamp(p.firstSeen) ? p.firstSeen : new Date().toISOString(),
       });
     }
 
@@ -130,10 +147,7 @@ Deno.serve(async (req) => {
       const { error: profErr } = await supabase
         .from("hardware_profiles")
         .upsert(newProfileRows, { onConflict: "id", ignoreDuplicates: true });
-      if (profErr) {
-        const status = profErr.code === "42501" ? 403 : 500;
-        return jsonResponse({ error: profErr.message }, status);
-      }
+      if (profErr) return dbErrorResponse("upsert hardware_profiles", profErr);
     }
   }
 
@@ -143,7 +157,7 @@ Deno.serve(async (req) => {
     .from("games")
     .select("id, source, source_id, updated_at, cover_url")
     .eq("account_id", auth.accountId);
-  if (loadGamesErr) return jsonResponse({ error: loadGamesErr.message }, 500);
+  if (loadGamesErr) return dbErrorResponse("load games", loadGamesErr);
 
   const ownedGameIds = new Set<string>();
   const storeToGame = new Map<string, { id: string; updatedAt: string | null; coverUrl: string | null }>();
@@ -160,15 +174,30 @@ Deno.serve(async (req) => {
   }
 
   const gameIdRemap = new Map<string, string>();
+  // Pre-seed remap from stateless `gameIdentities` so multi-batch and incremental child uploads
+  // from secondary PCs resolve to the canonical server game ID even when `games` is empty.
+  for (const gi of gameIdentities) {
+    if (!isValidUuid(gi.id)) continue;
+    const source = String(gi.source ?? "").slice(0, 32);
+    const sourceId = gi.sourceId ? String(gi.sourceId).slice(0, 256) : null;
+    const sk = storeKey(source, sourceId);
+    if (!sk) continue;
+    const canonical = storeToGame.get(sk);
+    if (canonical && canonical.id !== gi.id) {
+      gameIdRemap.set(gi.id, canonical.id);
+    }
+  }
+
   if (games.length > 0) {
     const upsertRows: Record<string, unknown>[] = [];
     for (const g of games) {
       if (!isValidUuid(g.id)) continue;
       const source = String(g.source ?? "manual").slice(0, 32);
       const sourceId = g.sourceId ? String(g.sourceId).slice(0, 256) : null;
-      const updatedAt = typeof g.updatedAt === "string" && g.updatedAt.trim()
-        ? g.updatedAt.slice(0, 64)
+      const updatedAt = isValidIsoTimestamp(g.updatedAt)
+        ? g.updatedAt.trim()
         : new Date().toISOString();
+      const completedAt = isValidIsoTimestamp(g.completedAt) ? g.completedAt.trim() : null;
       const coverUrl = g.coverUrl ? String(g.coverUrl).slice(0, 512) : null;
 
       const sk = storeKey(source, sourceId);
@@ -188,7 +217,7 @@ Deno.serve(async (req) => {
             is_favorite: Boolean(g.isFavorite),
             is_hidden: Boolean(g.isHidden),
             is_completed: Boolean(g.isCompleted),
-            completed_at: g.completedAt ? String(g.completedAt).slice(0, 64) : null,
+            completed_at: completedAt,
             cover_url: coverUrl ?? existingByStore.coverUrl,
             updated_at: updatedAt,
           });
@@ -212,7 +241,7 @@ Deno.serve(async (req) => {
         is_favorite: Boolean(g.isFavorite),
         is_hidden: Boolean(g.isHidden),
         is_completed: Boolean(g.isCompleted),
-        completed_at: g.completedAt ? String(g.completedAt).slice(0, 64) : null,
+        completed_at: completedAt,
         cover_url: coverUrl,
         updated_at: updatedAt,
       });
@@ -229,10 +258,7 @@ Deno.serve(async (req) => {
       const { error: gamesErr } = await supabase
         .from("games")
         .upsert(finalGameRows, { onConflict: "id" });
-      if (gamesErr) {
-        const status = gamesErr.code === "42501" ? 403 : 500;
-        return jsonResponse({ error: gamesErr.message }, status);
-      }
+      if (gamesErr) return dbErrorResponse("upsert games", gamesErr);
     }
   }
 
@@ -247,7 +273,12 @@ Deno.serve(async (req) => {
     }
 
     const rows = sessions
-      .filter((s) => isValidUuid(s.id) && isValidUuid(s.gameId))
+      .filter((s) =>
+        isValidUuid(s.id) &&
+        isValidUuid(s.gameId) &&
+        isValidIsoTimestamp(s.startedAt) &&
+        isValidIsoTimestamp(s.endedAt)
+      )
       .map((s) => {
         const rawGameId = s.gameId as string;
         const mappedGameId = gameIdRemap.get(rawGameId) ?? rawGameId;
@@ -266,8 +297,8 @@ Deno.serve(async (req) => {
           game_id: mappedGameId,
           device_id: auth.deviceId,
           hardware_profile_id: profileId,
-          started_at: s.startedAt,
-          ended_at: s.endedAt,
+          started_at: (s.startedAt as string).trim(),
+          ended_at: (s.endedAt as string).trim(),
           duration_s: clampOpt(s.durationS, 60, 86400 * 14) ?? 60,
           active_s: clampOpt(s.activeS, 0, 86400 * 14) ?? 0,
           fps_avg: clampOpt(s.fpsAvg, 0, 2000),
@@ -296,10 +327,7 @@ Deno.serve(async (req) => {
       const { error: sessErr } = await supabase
         .from("sessions")
         .upsert(rows, { onConflict: "id", ignoreDuplicates: true });
-      if (sessErr) {
-        const status = sessErr.code === "42501" ? 403 : 500;
-        return jsonResponse({ error: sessErr.message }, status);
-      }
+      if (sessErr) return dbErrorResponse("upsert sessions", sessErr);
     }
   }
 
@@ -314,7 +342,11 @@ Deno.serve(async (req) => {
     }
 
     const rows = benchmarks
-      .filter((b) => isValidUuid(b.id) && isValidUuid(b.gameId))
+      .filter((b) =>
+        isValidUuid(b.id) &&
+        isValidUuid(b.gameId) &&
+        isValidIsoTimestamp(b.startedAt)
+      )
       .map((b) => {
         const rawGameId = b.gameId as string;
         const mappedGameId = gameIdRemap.get(rawGameId) ?? rawGameId;
@@ -326,7 +358,7 @@ Deno.serve(async (req) => {
           game_id: mappedGameId,
           device_id: auth.deviceId,
           game_name: String(b.gameName ?? "").slice(0, 200),
-          started_at: b.startedAt,
+          started_at: (b.startedAt as string).trim(),
           duration_s: clampOpt(b.durationS, 1, 86400) ?? 60,
           graphics_api: b.graphicsApi ? String(b.graphicsApi).slice(0, 32) : null,
           resolution: b.resolution ? String(b.resolution).slice(0, 32) : null,
@@ -354,10 +386,7 @@ Deno.serve(async (req) => {
       const { error: benchErr } = await supabase
         .from("benchmarks")
         .upsert(rows, { onConflict: "id", ignoreDuplicates: true });
-      if (benchErr) {
-        const status = benchErr.code === "42501" ? 403 : 500;
-        return jsonResponse({ error: benchErr.message }, status);
-      }
+      if (benchErr) return dbErrorResponse("upsert benchmarks", benchErr);
     }
   }
 

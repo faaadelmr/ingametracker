@@ -210,40 +210,118 @@ struct SteamSearchResponse {
     items: Option<Vec<SteamSearchItem>>,
 }
 
-/// Auto-fetch HD cover art from Steam's public Store Search API (no API key required)
-/// for non-Steam games (Epic, Ubisoft, Xbox, Manual). Best-effort; silently skips if offline.
-pub async fn fetch_cover_for_name(name: &str) -> Option<String> {
-    let query = normalize_search_name(name);
-    let client = reqwest::Client::builder()
+fn build_cover_http_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .ok()?;
+        .ok()
+}
 
+/// Internal helper that reuses a shared HTTP client and distinguishes transport errors (offline)
+/// from "game not found on Steam" so batch scans can abort quickly when offline.
+async fn fetch_cover_with_client(
+    client: &reqwest::Client,
+    name: &str,
+) -> Result<Option<String>, ()> {
+    let query = normalize_search_name(name);
     let resp = client
         .get("https://store.steampowered.com/api/storesearch/")
         .query(&[("term", query.as_str()), ("l", "english"), ("cc", "US")])
         .send()
         .await
-        .ok()?;
+        .map_err(|_| ())?;
 
     if !resp.status().is_success() {
-        return None;
+        return Ok(None);
     }
 
-    let parsed: SteamSearchResponse = resp.json().await.ok()?;
-    let app_id = parsed.items?.into_iter().next()?.id;
-    Some(format!(
+    let parsed: SteamSearchResponse = match resp.json().await {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    let Some(app_id) = parsed.items.and_then(|v| v.into_iter().next()).map(|i| i.id) else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
         "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
         app_id
-    ))
+    )))
 }
 
-pub async fn resolve_missing_covers(games: &mut [ScannedGame]) {
-    for g in games.iter_mut() {
+/// Auto-fetch HD cover art from Steam's public Store Search API (no API key required)
+/// for non-Steam games (Epic, Ubisoft, Xbox, Manual). Best-effort; silently skips if offline.
+pub async fn fetch_cover_for_name(name: &str) -> Option<String> {
+    let client = build_cover_http_client()?;
+    fetch_cover_with_client(&client, name).await.ok().flatten()
+}
+
+/// Resolves missing covers concurrently (bounded to 5 requests per wave) using a single shared HTTP client,
+/// skipping games that already have a cached `cover_url` in SQLite and aborting early if offline.
+pub async fn resolve_missing_covers(
+    games: &mut [ScannedGame],
+    existing_covers: &std::collections::HashMap<(String, String), String>,
+) {
+    let mut missing_indices: Vec<usize> = Vec::new();
+    for (idx, g) in games.iter_mut().enumerate() {
         if g.cover_url.is_none() {
-            if let Some(url) = fetch_cover_for_name(&g.name).await {
-                g.cover_url = Some(url);
+            if let Some(cached) = existing_covers.get(&(g.source.clone(), g.source_id.clone())) {
+                g.cover_url = Some(cached.clone());
+            } else {
+                missing_indices.push(idx);
             }
+        }
+    }
+
+    if missing_indices.is_empty() {
+        return;
+    }
+
+    let Some(client) = build_cover_http_client() else {
+        return;
+    };
+
+    const MAX_CONCURRENCY: usize = 5;
+    let mut consecutive_net_errors = 0usize;
+
+    for chunk in missing_indices.chunks(MAX_CONCURRENCY) {
+        if consecutive_net_errors >= 3 {
+            log::info!("Aborting remaining cover art fetches (network appears offline)");
+            break;
+        }
+
+        let mut handles = Vec::with_capacity(chunk.len());
+        for &idx in chunk {
+            let client_cloned = client.clone();
+            let name = games[idx].name.clone();
+            handles.push((
+                idx,
+                tauri::async_runtime::spawn(async move {
+                    fetch_cover_with_client(&client_cloned, &name).await
+                }),
+            ));
+        }
+
+        let mut wave_all_failed = true;
+        for (idx, handle) in handles {
+            match handle.await {
+                Ok(Ok(url_opt)) => {
+                    wave_all_failed = false;
+                    consecutive_net_errors = 0;
+                    if let Some(url) = url_opt {
+                        games[idx].cover_url = Some(url);
+                    }
+                }
+                Ok(Err(())) | Err(_) => {
+                    consecutive_net_errors += 1;
+                }
+            }
+        }
+
+        if wave_all_failed && consecutive_net_errors >= 3 {
+            log::info!("Aborting remaining cover art fetches (network appears offline)");
+            break;
         }
     }
 }
