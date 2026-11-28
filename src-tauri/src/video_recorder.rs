@@ -2406,6 +2406,13 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn is_headless_no_gpu_error(err: &str) -> bool {
+        err.contains("D3D11CreateDevice failed")
+            || err.contains("0x887A0004")
+            || err.contains("DXGI_ERROR_UNSUPPORTED")
+    }
+
+    #[cfg(windows)]
     #[test]
     fn hardware_gpu_encode_pipeline_test() {
         let _ = env_logger::builder()
@@ -2418,9 +2425,17 @@ mod tests {
                 codec.as_str(),
                 uuid::Uuid::new_v4()
             ));
-            let info =
-                win_impl::test_gpu_encode_synthetic(&tmp, codec, 24, 1280, 720, 30, 90)
-                    .unwrap_or_else(|e| panic!("GPU hardware encode {:?} failed: {}", codec, e));
+            let info = match win_impl::test_gpu_encode_synthetic(&tmp, codec, 24, 1280, 720, 30, 90) {
+                Ok(info) => info,
+                Err(e) if is_headless_no_gpu_error(&e) => {
+                    eprintln!(
+                        "Skipping hardware_gpu_encode_pipeline_test (no hardware D3D11 GPU on this runner): {}",
+                        e
+                    );
+                    return;
+                }
+                Err(e) => panic!("GPU hardware encode {:?} failed: {}", codec, e),
+            };
             let bytes = std::fs::read(&info.path).expect("encoded mp4 must exist");
             // Count actual non-zero composition time offsets in `ctts` (proves real B-frame reordering!)
             let nonzero_ctts = bytes
@@ -2505,7 +2520,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn verifies_bt709_nv12_conversion_and_mp4_color_tags() {
-        win_impl::test_verify_bt709_color_pipeline().expect("BT.709 color pipeline must match spec");
+        if let Err(e) = win_impl::test_verify_bt709_color_pipeline() {
+            if is_headless_no_gpu_error(&e) {
+                eprintln!(
+                    "Skipping verifies_bt709_nv12_conversion_and_mp4_color_tags (no hardware D3D11 GPU on this runner): {}",
+                    e
+                );
+                return;
+            }
+            panic!("BT.709 color pipeline must match spec: {}", e);
+        }
     }
 
     #[cfg(windows)]
