@@ -1,7 +1,46 @@
-# IGT (In Game Tracker)
+# In Game Tracker (IGT)
 
-Aplikasi desktop Windows (Tauri v2 + React + SQLite) untuk melacak library game, playtime otomatis, FPS/frametime berbasis ETW, dan benchmark performa dengan overlay Win32 ringan.  
-*Windows desktop app (Tauri v2 + React + SQLite) for game library tracking, automatic playtime, ETW-based FPS/frametime telemetry, and performance benchmarking with a lightweight Win32 overlay.*
+**English** | [Bahasa Indonesia](README-IDN.md)
+
+A lightweight Windows desktop app that automatically tracks your PC game library, playtime, FPS/frametime, and hardware telemetry — with a zero-DLL-injection Win32 overlay and 4K benchmark share cards.
+
+[![CI](https://github.com/faaadelmr/ingametracker/actions/workflows/ci.yml/badge.svg)](https://github.com/faaadelmr/ingametracker/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/faaadelmr/ingametracker)](https://github.com/faaadelmr/ingametracker/releases/latest)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+
+---
+
+## Why IGT? (Inspiration)
+
+**In Game Tracker** was inspired by combining the best ideas from three great PC gaming tools into a single lightweight, open-source Windows app:
+
+- **RivaTuner Statistics Server (RTSS)** — for a crisp, low-overhead real-time FPS, frametime graph, and hardware telemetry overlay.
+- **Playnite** — for a unified, auto-scanned PC game library and direct launcher across Steam, Epic Games, Ubisoft Connect, Xbox / Game Pass, and standalone games.
+- **Razer Cortex** — for effortless automatic playtime tracking, session history, and gaming statistics in the background.
+
+Instead of running three separate utilities (or heavy vendor suites with DLL injection), IGT brings all three workflows together using Windows ETW (PresentMon), a native click-through Win32 overlay, and a minimal system-tray footprint.
+
+---
+
+## Download & Quick Start
+
+> **[Download Latest Installer for Windows (x64)](https://github.com/faaadelmr/ingametracker/releases/latest)**  
+> Looking for older versions? Browse **[All GitHub Releases](https://github.com/faaadelmr/ingametracker/releases)**.
+
+1. **Download** `In Game Tracker_x.x.x_x64-setup.exe` from the [Latest Release](https://github.com/faaadelmr/ingametracker/releases/latest) page.
+2. **Run the installer.** On the welcome screen, **CPU Temperature Helper (PawnIO)** is optional — uncheck it if you play games with strict kernel anti-cheat (e.g., Riot Vanguard).
+3. **Sign out and sign back into Windows once** after installation so your account's new `Performance Log Users` permission takes effect for FPS tracking.
+4. **Launch any game.** IGT auto-scans Steam, Epic Games, Ubisoft Connect, Xbox / Game Pass, and manual `.exe` titles. Use `Ctrl + Shift + F` for the live HUD, `Ctrl + Shift + B` to benchmark, or `Ctrl + Shift + C` for the completion celebration.
+
+> [!NOTE]
+> **Windows SmartScreen:** Because the installer is not yet EV code-signed, Windows may show *"Windows protected your PC"*. Click **More info → Run anyway**, or verify the file hash against `SHA256SUMS.txt` attached to the release.
+
+> [!TIP]
+> **Temperatures Not Detected (`--°C`)?** Hardware sensor reading (CPU temperature / package power via LibreHardwareMonitor + PawnIO) requires elevated privileges if the background sensor task is not running. Close IGT from the system tray, then launch it as **Administrator** (right-click **In Game Tracker → Run as administrator**) or run from PowerShell:
+> ```powershell
+> Start-Process "$env:ProgramFiles\In Game Tracker\igt.exe" -Verb RunAs
+> ```
 
 ---
 
@@ -9,71 +48,81 @@ Aplikasi desktop Windows (Tauri v2 + React + SQLite) untuk melacak library game,
 
 | Dashboard & Live Telemetry | In-Game FPS Overlay HUD |
 | :---: | :---: |
-| ![Dashboard](docs/screenshots/Dashboard.png) | ![Overlay HUD](docs/screenshots/Overlay.png) |
+| ![IGT Dashboard showing live telemetry and playtime overview](docs/screenshots/Dashboard.png) | ![Native Win32 click-through FPS overlay HUD over gameplay](docs/screenshots/Overlay.png) |
 
-| Game Detail & FPS Graph | Game Library & Launcher |
+| Game Detail & FPS Graph | Game Library & Direct Launcher |
 | :---: | :---: |
-| ![Game Detail](docs/screenshots/game-detail.png) | ![Game Library](docs/screenshots/Library.png) |
+| ![Game detail view with per-session FPS and frametime graphs](docs/screenshots/game-detail.png) | ![Auto-scanned game library with cover art and Play button](docs/screenshots/Library.png) |
+
+| Statistics & Playtime Heatmap | Benchmark Log & 4K Share Cards |
+| :---: | :---: |
+| ![Statistics view showing playtime breakdown and 365-day activity heatmap](docs/screenshots/Statistics.png) | ![Benchmark log comparing recorded runs, FPS percentiles, and 4K share cards](docs/screenshots/Benchmark-log.png) |
+
+---
+
+## Key Features
+
+- **Auto-Scan Library & Direct Launcher** — Detects installed games from Steam, Epic Games, Ubisoft Connect, Xbox / Game Pass, and manual `.exe` paths, fetches cover art with automatic fallbacks, and launches directly.
+- **Automatic Playtime, Statistics & AFK Tracking** — Logs `Today` and `All Time` sessions in the background, pauses when AFK or minimized, recovers sessions after unexpected shutdowns, supports *Completed* status, and visualizes trends on a 365-day heatmap and **Statistics** view.
+- **Anti-Cheat-Safe FPS & Hardware Telemetry** — Captures `avg`, `min`, `max`, `1% low`, `0.1% low` FPS and Graphics API (`D3D12`, `D3D11`, `Vulkan`) via Windows ETW (Intel PresentMon v2.6.0) with no DLL injection, alongside CPU/GPU usage, clocks, temperatures, power (`W`), VRAM, and RAM via NVML, Windows PDH, and the optional LibreHardwareMonitor 0.9.6 + WHQL-signed PawnIO helper.
+- **Zero-WebView2 Win32 Overlay (`Ctrl + Shift + F`)** — 60 Hz transparent click-through HUD with **Gamer** and **Reviewer** presets, physical-core CPU grouping, a live oscilloscope frametime graph, font selection, and per-metric toggles.
+- **Benchmark Log, Video Capture & 4K Share Cards (`Ctrl + Shift + B`)** — Runs custom timed benchmarks (5–3600s, default 60s) saved to the **Benchmark Log** with per-second ECharts graphs, CSV export, optional GPU-encoded `.mp4` capture (`NVENC` / `AMF` / `QuickSync`, H.264/H.265 + AAC, manual `4–120 Mbps` bitrate, Rec. 709 color metadata), and studio-grade **Share PNG** cards (Desktop 4K 16:9, IG Feed 4:5, IG Story/Reels 9:16 — including transparent 16:9 video-slot templates).
+- **Completion Celebration Overlay (`Ctrl + Shift + C`)** — Displays an animated scroll and fireworks celebration over a running game with your total playtime and play dates.
+- **Local-First with Optional Login-Free Cloud Sync** — Stores per-second telemetry locally in `%APPDATA%\ingametracker\igt.db` (14-day local retention), supports `.igtbackup` export/import plus weekly auto-backups, and offers opt-in 8-character code (`XXXX-XXXX`) sync via Supabase (self-hostable) with no email or password.
+- **Minimal Tray Footprint** — Destroys the WebView2 window when minimized to the system tray, spawns PresentMon only while a game is active, and writes rotating diagnostic logs to `%APPDATA%\ingametracker\logs\igt.log`.
 
 ---
 
 ## Hotkeys
 
-| Shortcut | Fungsi / Action |
+| Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + Shift + F` | Toggle in-game FPS overlay HUD |
-| `Ctrl + Shift + B` | Mulai / hentikan benchmark (default 60 detik) / *Start / stop benchmark run* |
-| `Ctrl + Shift + C` | Tampilkan overlay selebrasi tamat + kembang api / *Show completion scroll + fireworks* |
+| `Ctrl + Shift + F` | Toggle native in-game FPS overlay HUD |
+| `Ctrl + Shift + B` | Start / stop timed benchmark run (default 60s) |
+| `Ctrl + Shift + C` | Show completion scroll & fireworks celebration overlay |
 
 ---
 
-## Fitur / Features
+## Anti-Cheat, Privacy & Clean Uninstall
 
-- **Auto-Scan Library & Launcher:** Deteksi game dari Steam, Epic Games, Ubisoft Connect, Xbox / Game Pass, dan `.exe` manual lengkap dengan cover art (plus fallback cover otomatis) dan tombol *Play*.  
-  *Scans installed games from Steam, Epic, Ubisoft Connect, Xbox / Game Pass, or manual `.exe` with cover fetching (and fallback art) plus direct launch.*
-
-- **Playtime & AFK Tracking:** Catat `Today` & `All Time` otomatis di background, jeda saat AFK/minimize, dukung status *Completed*, dan pulihkan sesi jika PC mati mendadak.  
-  *Background `Today` / `All Time` tracking with AFK/minimize pause, manual Completed status, and crash recovery.*
-
-- **FPS & Hardware Telemetry (ETW):** Pakai Intel PresentMon CLI v2.6.0 untuk FPS (`avg`, `min`, `max`, `1% low`, `0.1% low`) dan Graphics API (`D3D12` / `D3D11` / `Vulkan`), plus sensor CPU/GPU (usage, clock, temp, power `W`), VRAM, Game RAM, dan System RAM lewat NVML, LibreHardwareMonitor 0.9.6 (driver WHQL PawnIO), dan Windows PDH.  
-  *Tracks FPS (`avg`, `min`, `max`, `1% low`, `0.1% low`) and Graphics API via Intel PresentMon CLI v2.6.0, alongside CPU/GPU usage, clocks, temps, power (`W`), VRAM, and Game/System RAM.*
-
-- **Overlay Win32 Native (`Ctrl + Shift + F`):** HUD transparan click-through 60 Hz tanpa WebView2, dengan preset **Gamer Mode** dan **Reviewer / Benchmark Mode**, pengelompokan core fisik CPU, mini frametime graph, pilihan font, dan toggle per metrik.  
-  *60 Hz transparent click-through Win32 HUD (zero WebView2 overhead) with **Gamer** and **Reviewer / Benchmark** presets, physical-core CPU grouping, frametime graph, and per-metric toggles.*
-
-- **Reviewer Benchmark & Video Capture (`Ctrl + Shift + B`):** Rekam log benchmark lengkap dengan grafik per detik (FPS, Frametime, Usage, Temp, Power `W`, Memory), export CSV, dan **Share PNG** (Desktop 4K, IG Feed 4:5, IG Story 9:16 — dengan opsi slot video transparan 16:9). Mendukung rekam klip `.mp4` (H.264 / H.265 + AAC) via DXGI + Media Foundation GPU encoder (`NVENC` / `AMF` / `QuickSync`).  
-  *Captures timed benchmark runs with per-second graphs, CSV export, and **Share PNG** cards (Desktop 4K, IG 4:5, IG 9:16 with optional transparent 16:9 video slot). Optional `.mp4` gameplay recording (H.264/H.265 + AAC) via DXGI + Media Foundation hardware encoding.*
-
-- **Celebration Overlay (`Ctrl + Shift + C`):** Tampilkan animasi gulungan naskah + kembang api di atas game (misal saat *credit scene*) lengkap dengan total playtime dan tanggal main.  
-  *Displays an animated scroll + fireworks celebration over the running game with total playtime and play dates.*
-
-- **Grafik Sesi & Heatmap 365 Hari:** Grafik ECharts per sesi disimpan lokal 14 hari + export CSV dan heatmap aktivitas bermain 1 tahun.  
-  *Per-session ECharts telemetry (14-day local retention) with CSV export and a 365-day activity heatmap.*
-
-- **Ringan di System Tray:** WebView2 dihancurkan saat ditutup ke tray (0 MB saat idle), sidecar `.NET 8` tanpa jendela console, dan PresentMon hanya jalan saat game aktif.  
-  *Destroys the WebView2 window when minimized to tray, runs a windowless `.NET 8` sensor helper, and spawns PresentMon only while a game is running.*
-
-- **Cloud Sync & Backup Lokal:** Opsional sinkronisasi library, ringkasan sesi, benchmark, dan profil hardware pakai kode 8 karakter (`XXXX-XXXX`) via Supabase (bisa *self-host*), plus export/import backup `.igtbackup` dan auto-backup mingguan.  
-  *Optional login-free 8-character code sync via Supabase (self-hostable) for library, sessions, benchmarks, and hardware profiles, plus `.igtbackup` local export/import and weekly auto-backups.*
+- **No DLL Injection:** FPS metrics come from Windows ETW (PresentMon), and the overlay is a standard layered Win32 window.
+- **Optional WHQL-Signed PawnIO Driver:** CPU temperature and package power use `LibreHardwareMonitorLib 0.9.6` + **PawnIO** (WHQL-signed, no `WinRing0`) over a read-only Named Pipe. You can opt out during installation or toggle it off anytime in **Settings** (it will not auto-start).
+- **Clean Uninstall:** Uninstalling IGT automatically removes PawnIO only if IGT installed it — existing installations from other tools are left untouched.
+- **Local-First Data:** Raw per-second samples never leave your PC. Cloud Sync is strictly opt-in and syncs only your library, session summaries, benchmarks, and hardware profiles.
 
 ---
 
-## Anti-Cheat & Privasi / Anti-Cheat & Privacy
+## Requirements & Known Limitations
 
-- **Tanpa DLL Injection:** FPS diambil lewat Windows ETW (PresentMon), dan overlay menggunakan jendela Win32 transparan biasa (disarankan mode *Borderless Fullscreen*).  
-  *No DLL injection: FPS uses Windows ETW, and the HUD is a standard transparent Win32 window (Borderless Fullscreen recommended).*
-
-- **Driver PawnIO + Toggle Sensor CPU:** Pembacaan suhu & daya CPU memakai `LibreHardwareMonitorLib 0.9.6` + driver **PawnIO** (WHQL-signed, tanpa `WinRing0`) lewat Named Pipe *read-only*. Bisa dimatikan kapan saja dari Settings (tidak akan auto-start) jika bermain game dengan anti-cheat kernel ketat seperti Riot Vanguard — usage CPU & telemetri GPU tetap aktif.  
-  *CPU temps/power use `LibreHardwareMonitorLib` + WHQL-signed **PawnIO** (no `WinRing0`) over a read-only Named Pipe. You can disable the CPU helper in Settings for strict kernel anti-cheats (e.g. Riot Vanguard) while keeping CPU usage and GPU telemetry active.*
-
-- **Local-First:** Data mentah per detik tetap di `%APPDATA%\ingametracker\igt.db`. Cloud Sync bersifat opsional dan tanpa email/password.  
-  *Per-second samples stay local in `%APPDATA%\ingametracker\igt.db`. Cloud Sync is opt-in and requires no email or password.*
+- **OS:** Windows 10 (1809+) or Windows 11 64-bit (`x64`) only. macOS and Linux are not supported.
+- **Runtime & Storage:** Microsoft Edge WebView2 Runtime (built into Windows 11; downloaded automatically by the installer on Windows 10) and ~100 MB free disk space.
+- **Display Mode for Overlay:** Use **Borderless Fullscreen** or **Windowed** mode. Exclusive Fullscreen hides layered Win32 overlays.
+- **First-Time FPS Tracking:** Requires signing out and signing back into Windows once after `Performance Log Users` group setup.
+- **Temperature Sensors:** If CPU/hardware temperatures are not detected, ensure **CPU Temperature Helper** is enabled in **Settings** and launch IGT as **Administrator**.
+- **With CPU Helper Disabled:** CPU usage and NVIDIA (NVML) GPU telemetry remain active; non-NVIDIA GPU temperature/clock fallback without the sidecar is not yet available.
 
 ---
 
-## Minimum Requirements
+## Contributing & Reporting Bugs
 
-- **OS:** Windows 10 (1809+) / Windows 11 64-bit (x64)
-- **Runtime:** Microsoft Edge WebView2 Runtime (bawaan Windows 11 / otomatis diunduh installer)
-- **Storage:** ~100 MB ruang kosong (*free space*)
-- **Permissions:** Grup *Performance Log Users* untuk pelacakan FPS (otomatis diatur installer; sign out & login 1× setelah install). Hak Administrator bersifat opsional jika memakai helper suhu CPU di luar Program Files.
+Contributions, bug reports, and feature suggestions are welcome!
+
+### Reporting an Error or Bug
+
+If you run into a crash, missing FPS/temperature readings, or unexpected behavior while using IGT, please open a report on **[GitHub Issues](https://github.com/faaadelmr/ingametracker/issues/new)** and include:
+
+1. **IGT & system info:** App version, Windows version (e.g. Windows 11 24H2), and your CPU/GPU model.
+2. **Game context:** Game title, storefront (Steam, Epic, Ubisoft, Xbox, or manual `.exe`), and display mode (Borderless, Windowed, or Exclusive Fullscreen).
+3. **Steps to reproduce:** What you did, what happened, and screenshots if applicable.
+4. **Diagnostic log:** Attach `%APPDATA%\ingametracker\logs\igt.log` — press `Win + R`, paste `%APPDATA%\ingametracker\logs`, and press Enter to open the log folder quickly.
+
+### Contributing Code or Translations
+
+- **Feature ideas & feedback:** Open an issue on [GitHub Issues](https://github.com/faaadelmr/ingametracker/issues) to discuss before building large changes.
+- **Pull Requests:** Fork the repository, create a feature/fix branch, keep changes focused, and open a PR describing the problem and fix. Translation updates live in `src/locales/`.
+
+---
+
+## License
+
+Licensed under the [GNU General Public License v3.0 only](LICENSE) (`GPL-3.0-only`).
