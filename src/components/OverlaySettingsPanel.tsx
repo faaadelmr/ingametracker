@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Eye, Layers, Trophy } from "lucide-react";
+import { Eye, FolderOpen, Layers, RotateCcw, Trophy } from "lucide-react";
 import {
   DEFAULT_OVERLAY_CONFIG,
   getOverlayConfig,
   OverlayConfig,
+  pickVideoSaveDir,
   saveOverlayConfig,
   setCelebrationPreview,
   setOverlayPreview,
@@ -13,11 +14,17 @@ import {
 export default function OverlaySettingsPanel() {
   const { t } = useTranslation();
   const [config, setConfig] = useState<OverlayConfig>(DEFAULT_OVERLAY_CONFIG);
+  const [durationDraft, setDurationDraft] = useState<string>(
+    String(DEFAULT_OVERLAY_CONFIG.benchmarkDurationS),
+  );
   const [previewing, setPreviewing] = useState(false);
   const [celebrating, setCelebrating] = useState(false);
 
   useEffect(() => {
-    getOverlayConfig().then(setConfig);
+    getOverlayConfig().then((cfg) => {
+      setConfig(cfg);
+      setDurationDraft(String(cfg.benchmarkDurationS || 60));
+    });
     return () => {
       setOverlayPreview(false);
       setCelebrationPreview(false);
@@ -27,7 +34,21 @@ export default function OverlaySettingsPanel() {
   async function update(patch: Partial<OverlayConfig>) {
     const next = { ...config, ...patch };
     setConfig(next);
+    if (patch.benchmarkDurationS !== undefined) {
+      setDurationDraft(String(patch.benchmarkDurationS));
+    }
     await saveOverlayConfig(next);
+  }
+
+  function commitBenchmarkDuration(raw: string) {
+    const parsed = parseInt(raw, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(3600, Math.max(5, parsed))
+      : config.benchmarkDurationS || 60;
+    setDurationDraft(String(clamped));
+    if (clamped !== config.benchmarkDurationS) {
+      update({ benchmarkDurationS: clamped });
+    }
   }
 
   async function togglePreview() {
@@ -43,21 +64,21 @@ export default function OverlaySettingsPanel() {
   }
 
   return (
-    <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
+    <section className="igt-panel space-y-4 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-semibold text-zinc-800 dark:text-zinc-200">
-          <Layers className="h-4 w-4 text-emerald-500" />
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Layers className="h-4 w-4 text-[var(--accent-ink)]" />
           {t("overlay.title")}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={toggleCelebratePreview}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+            className={
               celebrating
-                ? "border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                : "border-zinc-300 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-            }`}
+                ? "inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-[var(--signal-gpu)]"
+                : "igt-btn-secondary"
+            }
           >
             <Trophy className="h-3.5 w-3.5" />
             {celebrating ? t("overlay.stopCelebrate") : t("overlay.previewCelebrate")}
@@ -65,11 +86,11 @@ export default function OverlaySettingsPanel() {
           <button
             type="button"
             onClick={togglePreview}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+            className={
               previewing
-                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : "border-zinc-300 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-            }`}
+                ? "inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)]"
+                : "igt-btn-secondary"
+            }
           >
             <Eye className="h-3.5 w-3.5" />
             {previewing ? t("overlay.stopPreview") : t("overlay.preview")}
@@ -77,13 +98,94 @@ export default function OverlaySettingsPanel() {
         </div>
       </div>
 
-      <p className="text-xs text-zinc-500 dark:text-zinc-400">{t("overlay.subtitle")}</p>
+      <p className="text-xs text-[var(--ink-secondary)]">{t("overlay.subtitle")}</p>
+
+      {/* Quick Presets */}
+      <div className="igt-well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+        <span className="text-xs font-medium text-[var(--ink-secondary)]">
+          {t("overlay.presetsLabel")}
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              update({
+                playtimeMode: "both",
+                showCpu: true,
+                showCpuUsage: true,
+                showCpuTemp: true,
+                showCpuClock: true,
+                showCpuPower: true,
+                showCpuCores: false,
+                showGpu: true,
+                showGpuUsage: true,
+                showGpuTemp: true,
+                showGpuVram: true,
+                showGpuClock: true,
+                showGpuPower: true,
+                showRam: true,
+                showRamGame: true,
+                showRamSystem: true,
+                showFps: true,
+                showFpsLow1: true,
+                showFpsLow01: false,
+                showFpsFrametime: true,
+                showFrametimeGraph: true,
+              })
+            }
+            className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+              config.playtimeMode !== "off"
+                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                : "border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+            }`}
+          >
+            {t("overlay.presetGamer")}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              update({
+                playtimeMode: "off",
+                showCpu: true,
+                showCpuUsage: true,
+                showCpuTemp: true,
+                showCpuClock: true,
+                showCpuPower: true,
+                showCpuCores: false,
+                showGpu: true,
+                showGpuUsage: true,
+                showGpuTemp: true,
+                showGpuVram: true,
+                showGpuClock: true,
+                showGpuPower: true,
+                showRam: true,
+                showRamGame: true,
+                showRamSystem: true,
+                showFps: true,
+                showFpsLow1: true,
+                showFpsLow01: true,
+                showFpsFrametime: true,
+                showFrametimeGraph: true,
+              })
+            }
+            className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+              config.playtimeMode === "off"
+                ? "border-sky-500/40 bg-sky-500/15 text-[var(--signal-cpu)]"
+                : "border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+            }`}
+          >
+            {t("overlay.presetReviewer")}
+          </button>
+        </div>
+      </div>
 
       {/* Enable toggle */}
       <div className="flex items-center justify-between gap-4">
         <div>
-          <div className="text-sm">{t("overlay.enable")}</div>
-          <div className="text-xs text-zinc-500 dark:text-zinc-400">{t("overlay.hotkeyHint")}</div>
+          <div className="text-sm font-medium">{t("overlay.enable")}</div>
+          <div className="font-mono text-[11px] text-[var(--ink-muted)]">
+            {t("overlay.hotkeyHint")}
+          </div>
         </div>
         <input
           type="checkbox"
@@ -93,14 +195,16 @@ export default function OverlaySettingsPanel() {
         />
       </div>
 
-      {/* Position + Font family + Font size */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <div className="flex items-center justify-between gap-2">
-          <label className="text-xs text-zinc-600 dark:text-zinc-400">{t("overlay.position")}</label>
+      {/* Position, typography, playtime & benchmark duration */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.position")}
+          </label>
           <select
             value={config.position}
             onChange={(e) => update({ position: e.target.value as OverlayConfig["position"] })}
-            className="rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+            className="igt-select w-full px-3 py-1.5 text-xs"
           >
             <option value="top-left">{t("overlay.posTopLeft")}</option>
             <option value="top-right">{t("overlay.posTopRight")}</option>
@@ -109,12 +213,14 @@ export default function OverlaySettingsPanel() {
           </select>
         </div>
 
-        <div className="flex items-center justify-between gap-2">
-          <label className="text-xs text-zinc-600 dark:text-zinc-400">{t("overlay.fontFamily")}</label>
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.fontFamily")}
+          </label>
           <select
             value={config.fontFamily || "Segoe UI"}
             onChange={(e) => update({ fontFamily: e.target.value })}
-            className="rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+            className="igt-select w-full px-3 py-1.5 text-xs"
           >
             <option value="Segoe UI">Segoe UI</option>
             <option value="Bahnschrift">Bahnschrift</option>
@@ -127,29 +233,32 @@ export default function OverlaySettingsPanel() {
           </select>
         </div>
 
-        <div className="flex items-center justify-between gap-2">
-          <label className="text-xs text-zinc-600 dark:text-zinc-400">{t("overlay.fontSize")}</label>
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.fontSize")}
+          </label>
           <input
             type="number"
             min={10}
             max={20}
             value={config.fontSize}
-            onChange={(e) => update({ fontSize: Math.min(20, Math.max(10, Number(e.target.value) || 13)) })}
-            className="w-20 rounded-lg border border-zinc-300 bg-white px-2 py-1 text-right text-xs dark:border-zinc-700 dark:bg-zinc-800"
+            onChange={(e) =>
+              update({ fontSize: Math.min(20, Math.max(10, Number(e.target.value) || 13)) })
+            }
+            className="igt-input w-full px-3 py-1.5 font-mono text-xs"
           />
         </div>
-      </div>
 
-      {/* Playtime mode & scope */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="flex items-center justify-between gap-2">
-          <label className="text-xs text-zinc-600 dark:text-zinc-400">{t("overlay.playtimeMode")}</label>
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.playtimeMode")}
+          </label>
           <select
             value={config.playtimeMode}
             onChange={(e) =>
               update({ playtimeMode: e.target.value as OverlayConfig["playtimeMode"] })
             }
-            className="rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+            className="igt-select w-full px-3 py-1.5 text-xs"
           >
             <option value="both">{t("overlay.ptBoth")}</option>
             <option value="today">{t("overlay.ptToday")}</option>
@@ -158,25 +267,197 @@ export default function OverlaySettingsPanel() {
           </select>
         </div>
 
-        <div className="flex items-center justify-between gap-2">
-          <label className="text-xs text-zinc-600 dark:text-zinc-400">{t("overlay.playtimeScope")}</label>
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.playtimeScope")}
+          </label>
           <select
             value={config.playtimeScope}
             onChange={(e) =>
               update({ playtimeScope: e.target.value as OverlayConfig["playtimeScope"] })
             }
-            className="rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+            className="igt-select w-full px-3 py-1.5 text-xs"
           >
             <option value="game">{t("overlay.scopeGame")}</option>
             <option value="all">{t("overlay.scopeAll")}</option>
           </select>
         </div>
+
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.benchmarkDuration")}
+          </label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="relative min-w-[96px] flex-1">
+              <input
+                type="number"
+                min={5}
+                max={3600}
+                step={5}
+                value={durationDraft}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setDurationDraft(raw);
+                  const n = parseInt(raw, 10);
+                  if (Number.isFinite(n) && n >= 5 && n <= 3600) {
+                    const next = { ...config, benchmarkDurationS: n };
+                    setConfig(next);
+                    saveOverlayConfig(next);
+                  }
+                }}
+                onBlur={() => commitBenchmarkDuration(durationDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    commitBenchmarkDuration(durationDraft);
+                  }
+                }}
+                className="igt-input w-full py-1.5 pl-3 pr-9 font-mono text-xs"
+              />
+              <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--ink-muted)]">
+                sec
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {[30, 60, 120, 300].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => update({ benchmarkDurationS: preset })}
+                  className={`rounded-md border px-2 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
+                    config.benchmarkDurationS === preset
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                      : "border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  {preset}s
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Benchmark hardware video recorder */}
+      <div className="igt-well space-y-3 p-4">
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold">{t("overlay.recordVideo")}</div>
+            <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+              {t("overlay.recordVideoHint")}
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(config.recordBenchmarkVideo)}
+            onChange={(e) => update({ recordBenchmarkVideo: e.target.checked })}
+            className="h-4 w-4 shrink-0 accent-emerald-500"
+          />
+        </div>
+
+        <div
+          className={`grid grid-cols-1 gap-4 sm:grid-cols-3 ${
+            !config.recordBenchmarkVideo ? "pointer-events-none opacity-45" : ""
+          }`}
+        >
+          <div className="min-w-0 space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+              {t("overlay.videoCodec")}
+            </label>
+            <select
+              value={config.benchmarkVideoCodec || "h264"}
+              onChange={(e) =>
+                update({ benchmarkVideoCodec: e.target.value as "h264" | "h265" })
+              }
+              className="igt-select w-full min-w-0 px-3 py-1.5 text-xs"
+            >
+              <option value="h264">{t("overlay.videoCodecH264")}</option>
+              <option value="h265">{t("overlay.videoCodecH265")}</option>
+            </select>
+          </div>
+          <div className="min-w-0 space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+              {t("overlay.videoQuality")}
+            </label>
+            <select
+              value={config.benchmarkVideoQuality || "high"}
+              onChange={(e) =>
+                update({
+                  benchmarkVideoQuality: e.target.value as "compact" | "high" | "ultra",
+                })
+              }
+              className="igt-select w-full min-w-0 px-3 py-1.5 text-xs"
+            >
+              <option value="compact">{t("overlay.videoQualityCompact")}</option>
+              <option value="high">{t("overlay.videoQualityHigh")}</option>
+              <option value="ultra">{t("overlay.videoQualityUltra")}</option>
+            </select>
+          </div>
+          <div className="min-w-0 space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+              {t("overlay.videoFps")}
+            </label>
+            <select
+              value={config.benchmarkVideoFps || 60}
+              onChange={(e) =>
+                update({ benchmarkVideoFps: (Number(e.target.value) === 30 ? 30 : 60) as 30 | 60 })
+              }
+              className="igt-select w-full min-w-0 px-3 py-1.5 text-xs"
+            >
+              <option value={60}>60 FPS</option>
+              <option value={30}>30 FPS</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Custom video output folder */}
+        <div
+          className={`space-y-1.5 ${
+            !config.recordBenchmarkVideo ? "pointer-events-none opacity-45" : ""
+          }`}
+        >
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+            {t("overlay.videoDir")}
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={config.benchmarkVideoDir || ""}
+              onChange={(e) => update({ benchmarkVideoDir: e.target.value })}
+              placeholder={t("overlay.videoDirDefault")}
+              className="igt-input min-w-0 flex-1 px-3 py-1.5 font-mono text-xs"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                const picked = await pickVideoSaveDir();
+                if (picked) {
+                  update({ benchmarkVideoDir: picked });
+                }
+              }}
+              className="igt-btn-secondary shrink-0"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              {t("library.browse")}
+            </button>
+            {config.benchmarkVideoDir && (
+              <button
+                type="button"
+                onClick={() => update({ benchmarkVideoDir: "" })}
+                className="igt-btn-secondary shrink-0"
+                title={t("overlay.videoDirReset")}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {t("overlay.videoDirReset")}
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Custom hardware labels */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div>
-          <label className="block text-xs text-zinc-600 dark:text-zinc-400">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
             {t("overlay.customGpuLabel")}
           </label>
           <input
@@ -184,11 +465,11 @@ export default function OverlaySettingsPanel() {
             value={config.customGpuLabel}
             onChange={(e) => update({ customGpuLabel: e.target.value })}
             placeholder={t("overlay.autoPlaceholder")}
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
+            className="igt-input w-full px-3 py-1.5 font-mono text-xs"
           />
         </div>
-        <div>
-          <label className="block text-xs text-zinc-600 dark:text-zinc-400">
+        <div className="space-y-1.5">
+          <label className="block text-xs font-medium text-[var(--ink-secondary)]">
             {t("overlay.customCpuLabel")}
           </label>
           <input
@@ -196,20 +477,18 @@ export default function OverlaySettingsPanel() {
             value={config.customCpuLabel}
             onChange={(e) => update({ customCpuLabel: e.target.value })}
             placeholder={t("overlay.autoPlaceholder")}
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
+            className="igt-input w-full px-3 py-1.5 font-mono text-xs"
           />
         </div>
       </div>
 
       {/* Granular per-row metric checkboxes */}
-      <div className="space-y-2.5 border-t border-zinc-200 pt-3 text-xs dark:border-zinc-800">
-        <div className="font-semibold text-zinc-700 dark:text-zinc-300">
-          {t("overlay.metricsTitle")}
-        </div>
+      <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3 text-xs">
+        <div className="igt-label">{t("overlay.metricsTitle")}</div>
 
         {/* CPU */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <label className="flex w-16 items-center gap-1.5 font-semibold text-sky-500">
+          <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--signal-cpu)]">
             <input
               type="checkbox"
               checked={config.showCpu}
@@ -218,7 +497,7 @@ export default function OverlaySettingsPanel() {
             />
             CPU
           </label>
-          <div className={`flex flex-wrap gap-3 ${!config.showCpu ? "opacity-40 pointer-events-none" : ""}`}>
+          <div className={`flex flex-wrap gap-3 ${!config.showCpu ? "pointer-events-none opacity-40" : ""}`}>
             <label className="flex items-center gap-1">
               <input
                 type="checkbox"
@@ -249,6 +528,15 @@ export default function OverlaySettingsPanel() {
             <label className="flex items-center gap-1">
               <input
                 type="checkbox"
+                checked={config.showCpuPower}
+                onChange={(e) => update({ showCpuPower: e.target.checked })}
+                className="accent-emerald-500"
+              />
+              Power W
+            </label>
+            <label className="flex items-center gap-1">
+              <input
+                type="checkbox"
                 checked={config.showCpuCores}
                 onChange={(e) => update({ showCpuCores: e.target.checked })}
                 className="accent-emerald-500"
@@ -260,7 +548,7 @@ export default function OverlaySettingsPanel() {
 
         {/* GPU */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <label className="flex w-16 items-center gap-1.5 font-semibold text-amber-500">
+          <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--signal-gpu)]">
             <input
               type="checkbox"
               checked={config.showGpu}
@@ -269,7 +557,7 @@ export default function OverlaySettingsPanel() {
             />
             GPU
           </label>
-          <div className={`flex flex-wrap gap-3 ${!config.showGpu ? "opacity-40 pointer-events-none" : ""}`}>
+          <div className={`flex flex-wrap gap-3 ${!config.showGpu ? "pointer-events-none opacity-40" : ""}`}>
             <label className="flex items-center gap-1">
               <input
                 type="checkbox"
@@ -306,12 +594,21 @@ export default function OverlaySettingsPanel() {
               />
               Clock MHz
             </label>
+            <label className="flex items-center gap-1">
+              <input
+                type="checkbox"
+                checked={config.showGpuPower}
+                onChange={(e) => update({ showGpuPower: e.target.checked })}
+                className="accent-emerald-500"
+              />
+              Power W
+            </label>
           </div>
         </div>
 
         {/* RAM */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <label className="flex w-16 items-center gap-1.5 font-semibold text-cyan-500">
+          <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--signal-ram)]">
             <input
               type="checkbox"
               checked={config.showRam}
@@ -320,7 +617,7 @@ export default function OverlaySettingsPanel() {
             />
             RAM
           </label>
-          <div className={`flex flex-wrap gap-3 ${!config.showRam ? "opacity-40 pointer-events-none" : ""}`}>
+          <div className={`flex flex-wrap gap-3 ${!config.showRam ? "pointer-events-none opacity-40" : ""}`}>
             <label className="flex items-center gap-1">
               <input
                 type="checkbox"
@@ -344,7 +641,7 @@ export default function OverlaySettingsPanel() {
 
         {/* FPS */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <label className="flex w-16 items-center gap-1.5 font-semibold text-emerald-500">
+          <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--accent-ink)]">
             <input
               type="checkbox"
               checked={config.showFps}
@@ -353,7 +650,7 @@ export default function OverlaySettingsPanel() {
             />
             FPS
           </label>
-          <div className={`flex flex-wrap gap-3 ${!config.showFps ? "opacity-40 pointer-events-none" : ""}`}>
+          <div className={`flex flex-wrap gap-3 ${!config.showFps ? "pointer-events-none opacity-40" : ""}`}>
             <label className="flex items-center gap-1">
               <input
                 type="checkbox"
@@ -362,6 +659,15 @@ export default function OverlaySettingsPanel() {
                 className="accent-emerald-500"
               />
               1% Low
+            </label>
+            <label className="flex items-center gap-1">
+              <input
+                type="checkbox"
+                checked={config.showFpsLow01}
+                onChange={(e) => update({ showFpsLow01: e.target.checked })}
+                className="accent-emerald-500"
+              />
+              0.1% Low
             </label>
             <label className="flex items-center gap-1">
               <input
@@ -376,7 +682,7 @@ export default function OverlaySettingsPanel() {
         </div>
 
         {/* Visual extras */}
-        <div className="flex flex-wrap gap-x-5 gap-y-2 border-t border-zinc-100 pt-2.5 dark:border-zinc-800/80">
+        <div className="flex flex-wrap gap-x-5 gap-y-2 border-t border-[var(--border-subtle)] pt-2.5">
           <label className="flex items-center gap-1.5">
             <input
               type="checkbox"

@@ -1,81 +1,79 @@
-# IGT: In Game Tracker
+# IGT (In Game Tracker)
 
-**IGT (In Game Tracker)** adalah aplikasi desktop Windows ringan (**Tauri v2 + React + SQLite**) yang menggabungkan statistik library game ala Playnite, grafik FPS & sensor hardware ala Razer Cortex, serta overlay HUD anti-cheat safe ala RTSS dengan deteksi game otomatis di background.  
-***IGT (In Game Tracker)** is a lightweight Windows desktop app (**Tauri v2 + React + SQLite**) combining Playnite-style game library statistics, Razer Cortex-style FPS & hardware telemetry charts, and an RTSS-style anti-cheat-safe overlay HUD with automatic background game detection.*
+Aplikasi desktop Windows (Tauri v2 + React + SQLite) untuk melacak library game, playtime otomatis, FPS/frametime berbasis ETW, dan benchmark performa dengan overlay Win32 ringan.  
+*Windows desktop app (Tauri v2 + React + SQLite) for game library tracking, automatic playtime, ETW-based FPS/frametime telemetry, and performance benchmarking with a lightweight Win32 overlay.*
 
 ---
 
-## Screenshots / Tangkapan Layar
-
-<!-- Ganti path di bawah dengan file di docs/screenshots/ atau URL drag-and-drop GitHub -->
+## Screenshots
 
 | Dashboard & Live Telemetry | In-Game FPS Overlay HUD |
 | :---: | :---: |
 | ![Dashboard](docs/screenshots/Dashboard.png) | ![Overlay HUD](docs/screenshots/Overlay.png) |
 
-| Game Detail & ECharts FPS Graph | Game Library & Play Launcher |
+| Game Detail & FPS Graph | Game Library & Launcher |
 | :---: | :---: |
 | ![Game Detail](docs/screenshots/game-detail.png) | ![Game Library](docs/screenshots/Library.png) |
 
 ---
 
-## Fitur Utama / Key Features
+## Hotkeys
 
-- **Scan Library Otomatis & Tombol Play:** Mendeteksi game terpasang dari Steam, Epic Games, Ubisoft Connect, Xbox / Game Pass, serta `.exe` manual lengkap dengan auto-fetch cover HD dan tombol *Play* langsung.  
-  ***Auto-Scan Library & Play Launcher:** Detects installed games from Steam, Epic Games, Ubisoft Connect, Xbox / Game Pass, plus manual `.exe` files with automatic HD cover fetching and a built-in Play button.*
-
-- **Pelacakan Playtime Otomatis + Deteksi AFK:** Mendeteksi game yang berjalan otomatis di background, memisahkan waktu aktif vs total (otomatis jeda saat AFK atau minimize), mencatat `Today` & `All Time`, serta memulihkan sesi jika PC mati mendadak.  
-  ***Automatic Playtime Tracking + AFK Detection:** Automatically detects running games in the background, separates active vs total playtime (pauses when AFK or minimized), tracks `Today` & `All Time` counters, and recovers sessions after unexpected shutdowns.*
-
-- **Telemetri FPS & Hardware Aman Anti-Cheat:** Merekam FPS (`avg`, `min`, `max`, `1% low`, `0.1% low`) & Graphics API (`D3D12` / `D3D11` / `Vulkan`) lewat Intel PresentMon CLI v2.6.0 (ETW, tanpa inject DLL, mendukung game dengan Easy Anti-Cheat / BattlEye), sensor GPU NVIDIA/AMD/Intel (NVML + LibreHardwareMonitor 0.9.6 + Windows PDH fallback), suhu CPU lewat driver WHQL **PawnIO** (tanpa `WinRing0`), dual RAM (Game RAM + System RAM), serta auto-detect spesifikasi hardware (DXGI GPU + SMBIOS DDR/MHz RAM).  
-  ***Anti-Cheat Safe FPS & Hardware Telemetry:** Records FPS (`avg`, `min`, `max`, `1% low`, `0.1% low`) & Graphics API (`D3D12` / `D3D11` / `Vulkan`) via Intel PresentMon CLI v2.6.0 (ETW, zero DLL injection, supports Easy Anti-Cheat / BattlEye games), NVIDIA/AMD/Intel GPU sensors (NVML + LibreHardwareMonitor 0.9.6 + Windows PDH fallback), CPU temperatures via the Microsoft WHQL-signed **PawnIO** driver (no `WinRing0`), dual RAM tracking (Game RAM + System RAM), and automatic hardware detection (DXGI GPU + SMBIOS DDR/MHz RAM).*
-
-- **Overlay FPS Native Win32 (`Ctrl + Shift + F`):** HUD transparan click-through 60 Hz berbasis Win32 murni (0 proses WebView2) yang menampilkan nama asli CPU/GPU/RAM, pengelompokan per-Core fisik (`C1: 50/53%` untuk HT/SMT, `C3: 53%` untuk E-Core), `1% Low` responsif gaya RTSS (jendela 2 detik), `Today` / `All Time` playtime, mini frametime graph, pilihan font, dan toggle detail per metrik.  
-  ***Native Win32 In-Game FPS Overlay (`Ctrl + Shift + F`):** Pure 60 Hz Win32 transparent click-through HUD (0 WebView2 processes) displaying real CPU/GPU/RAM names, physical-core CPU grouping (`C1: 50/53%` for HT/SMT, `C3: 53%` for E-Cores), responsive RTSS-style 2s rolling `1% Low`, `Today` / `All Time` playtime, a mini frametime graph, custom font selection, and granular per-metric toggles.*
-
-- **Ancient Scroll Celebration Overlay + Fireworks (`Ctrl + Shift + C`):** Tekan **`Ctrl + Shift + C`** saat menamatkan game (misalnya di atas *credit scene*) untuk menampilkan animasi gulungan naskah kuno dari atas ke tengah layar lengkap dengan kembang api 60 FPS, judul game, total waktu main, serta tanggal mulai & selesai (tersedia juga tombol **Preview Celebrate** di Settings).  
-  ***Ancient Scroll Celebration Overlay + Fireworks (`Ctrl + Shift + C`):** Press **`Ctrl + Shift + C`** when finishing a game (e.g. over the credit scene) to unfurl an animated ancient scroll from top to center with 60 FPS fireworks, game title, total playtime, and start/finish dates (includes a **Preview Celebrate** button in Settings).*
-
-- **Grafik Interaktif, Heatmap 365 Hari & Export CSV:** Grafik ECharts per sesi (FPS, CPU/GPU %, Suhu °C, Memori: VRAM + Game RAM + System RAM) disimpan lokal selama 14 hari dengan export CSV, ditambah ringkasan performa dan *365-day gaming activity heatmap*.  
-  ***Interactive Charts, 365-Day Heatmap & CSV Export:** Per-session ECharts graphs (FPS, CPU/GPU %, Temp °C, Memory: VRAM + Game RAM + System RAM) retained locally for 14 days with CSV export, plus performance summaries and a 365-day gaming activity heatmap.*
-
-- **Hemat RAM Ekstrem di System Tray:** Jendela WebView2 otomatis dihancurkan (*destroy & recreate*) saat ditutup ke System Tray (0 MB RAM WebView2 saat idle), sidecar `.NET 8` ter-trim tanpa `conhost.exe`, dan PresentMon berjalan *on-demand* hanya saat game aktif.  
-  ***Ultra-Low RAM Footprint in System Tray:** Automatically destroys & recreates the WebView2 window when closed to the System Tray (0 MB WebView2 RAM while idle), trimmed `.NET 8` helper with zero `conhost.exe`, and on-demand PresentMon only while a game is running.*
-
-- **Cloud Sync Tanpa Login & Self-Hostable:** Sinkronkan ringkasan sesi, metadata library, dan profil hardware antar PC memakai kode 8 karakter (`XXXX-XXXX`) berbasis Supabase Edge Functions + Postgres RLS + Windows Credential Manager.  
-  ***Login-Free & Self-Hostable Cloud Sync:** Sync session summaries, library metadata, and hardware profiles across PCs using an 8-character code (`XXXX-XXXX`), powered by Supabase Edge Functions, Postgres RLS, and Windows Credential Manager.*
-
-- **Backup Lokal (`.igtbackup`):** Export/import backup terkompresi (merge berdasarkan UUID) ditambah auto-backup mingguan otomatis.  
-  ***Local Backup (`.igtbackup`):** Compressed export/import (merged by UUID) plus automatic weekly backups.*
-
-- **Dua Bahasa & Tema Adaptif:** Mendukung Bahasa Indonesia dan English dengan tema Dark, Light, atau Ikuti Windows.  
-  ***Bilingual & Adaptive Theme:** Supports Bahasa Indonesia and English with Dark, Light, or Follow Windows themes.*
+| Shortcut | Fungsi / Action |
+| :--- | :--- |
+| `Ctrl + Shift + F` | Toggle in-game FPS overlay HUD |
+| `Ctrl + Shift + B` | Mulai / hentikan benchmark (default 60 detik) / *Start / stop benchmark run* |
+| `Ctrl + Shift + C` | Tampilkan overlay selebrasi tamat + kembang api / *Show completion scroll + fireworks* |
 
 ---
 
-## Keamanan Anti-Cheat & Privasi / Anti-Cheat Safety & Privacy
+## Fitur / Features
 
-- **Tanpa DLL Injection:** Pengambilan FPS memakai Windows ETW melalui Intel PresentMon CLI, dan overlay adalah window transparan click-through biasa (disarankan memakai mode *Borderless Fullscreen* di game).  
-  ***Zero DLL Injection:** FPS capture uses Windows ETW via Intel PresentMon CLI, and the HUD is a standard transparent click-through overlay window (Borderless Fullscreen mode is recommended in games).*
+- **Auto-Scan Library & Launcher:** Deteksi game dari Steam, Epic Games, Ubisoft Connect, Xbox / Game Pass, dan `.exe` manual lengkap dengan cover art (plus fallback cover otomatis) dan tombol *Play*.  
+  *Scans installed games from Steam, Epic, Ubisoft Connect, Xbox / Game Pass, or manual `.exe` with cover fetching (and fallback art) plus direct launch.*
 
-- **Sensor Suhu CPU dengan Driver WHQL PawnIO (Tanpa `WinRing0`):** Menggunakan `LibreHardwareMonitorLib 0.9.6` + driver open-source **PawnIO** (bersertifikat Microsoft WHQL) melalui background helper *read-only* Named Pipe yang otomatis dikonfigurasi saat instalasi, sehingga suhu CPU tampil tanpa *Run as Administrator* dan dapat dimatikan kapan saja di Settings.  
-  ***CPU Temperature Sensor via WHQL-Signed PawnIO (No `WinRing0`):** Uses `LibreHardwareMonitorLib 0.9.6` + the open-source, Microsoft WHQL-signed **PawnIO** driver through a read-only Named Pipe background helper configured automatically during setup, so CPU temperatures work without launching as Administrator and can be disabled anytime in Settings.*
+- **Playtime & AFK Tracking:** Catat `Today` & `All Time` otomatis di background, jeda saat AFK/minimize, dukung status *Completed*, dan pulihkan sesi jika PC mati mendadak.  
+  *Background `Today` / `All Time` tracking with AFK/minimize pause, manual Completed status, and crash recovery.*
 
-- **Local-First & Privasi Terjaga:** Seluruh sampel FPS per detik disimpan hanya di PC lokal (`%APPDATA%\ingametracker\igt.db`), sedangkan Cloud Sync bersifat opsional tanpa email/password dan dapat di-*self-host* di proyek Supabase sendiri (`supabase/`).  
-  ***Local-First & Privacy-Focused:** All per-second FPS samples stay strictly on your local PC (`%APPDATA%\ingametracker\igt.db`), while Cloud Sync is opt-in without email/password and can be self-hosted on your own Supabase project (`supabase/`).*
+- **FPS & Hardware Telemetry (ETW):** Pakai Intel PresentMon CLI v2.6.0 untuk FPS (`avg`, `min`, `max`, `1% low`, `0.1% low`) dan Graphics API (`D3D12` / `D3D11` / `Vulkan`), plus sensor CPU/GPU (usage, clock, temp, power `W`), VRAM, Game RAM, dan System RAM lewat NVML, LibreHardwareMonitor 0.9.6 (driver WHQL PawnIO), dan Windows PDH.  
+  *Tracks FPS (`avg`, `min`, `max`, `1% low`, `0.1% low`) and Graphics API via Intel PresentMon CLI v2.6.0, alongside CPU/GPU usage, clocks, temps, power (`W`), VRAM, and Game/System RAM.*
+
+- **Overlay Win32 Native (`Ctrl + Shift + F`):** HUD transparan click-through 60 Hz tanpa WebView2, dengan preset **Gamer Mode** dan **Reviewer / Benchmark Mode**, pengelompokan core fisik CPU, mini frametime graph, pilihan font, dan toggle per metrik.  
+  *60 Hz transparent click-through Win32 HUD (zero WebView2 overhead) with **Gamer** and **Reviewer / Benchmark** presets, physical-core CPU grouping, frametime graph, and per-metric toggles.*
+
+- **Reviewer Benchmark & Video Capture (`Ctrl + Shift + B`):** Rekam log benchmark lengkap dengan grafik per detik (FPS, Frametime, Usage, Temp, Power `W`, Memory), export CSV, dan **Share PNG** (Desktop 4K, IG Feed 4:5, IG Story 9:16 — dengan opsi slot video transparan 16:9). Mendukung rekam klip `.mp4` (H.264 / H.265 + AAC) via DXGI + Media Foundation GPU encoder (`NVENC` / `AMF` / `QuickSync`).  
+  *Captures timed benchmark runs with per-second graphs, CSV export, and **Share PNG** cards (Desktop 4K, IG 4:5, IG 9:16 with optional transparent 16:9 video slot). Optional `.mp4` gameplay recording (H.264/H.265 + AAC) via DXGI + Media Foundation hardware encoding.*
+
+- **Celebration Overlay (`Ctrl + Shift + C`):** Tampilkan animasi gulungan naskah + kembang api di atas game (misal saat *credit scene*) lengkap dengan total playtime dan tanggal main.  
+  *Displays an animated scroll + fireworks celebration over the running game with total playtime and play dates.*
+
+- **Grafik Sesi & Heatmap 365 Hari:** Grafik ECharts per sesi disimpan lokal 14 hari + export CSV dan heatmap aktivitas bermain 1 tahun.  
+  *Per-session ECharts telemetry (14-day local retention) with CSV export and a 365-day activity heatmap.*
+
+- **Ringan di System Tray:** WebView2 dihancurkan saat ditutup ke tray (0 MB saat idle), sidecar `.NET 8` tanpa jendela console, dan PresentMon hanya jalan saat game aktif.  
+  *Destroys the WebView2 window when minimized to tray, runs a windowless `.NET 8` sensor helper, and spawns PresentMon only while a game is running.*
+
+- **Cloud Sync & Backup Lokal:** Opsional sinkronisasi library, ringkasan sesi, benchmark, dan profil hardware pakai kode 8 karakter (`XXXX-XXXX`) via Supabase (bisa *self-host*), plus export/import backup `.igtbackup` dan auto-backup mingguan.  
+  *Optional login-free 8-character code sync via Supabase (self-hostable) for library, sessions, benchmarks, and hardware profiles, plus `.igtbackup` local export/import and weekly auto-backups.*
 
 ---
 
-## Spesifikasi Minimum / Minimum Requirements
+## Anti-Cheat & Privasi / Anti-Cheat & Privacy
 
-- **Sistem Operasi / OS:** Windows 10 (versi 1809 atau lebih baru) / Windows 11, 64-bit (x64).  
-  *Windows 10 (version 1809 or later) / Windows 11, 64-bit (x64).*
+- **Tanpa DLL Injection:** FPS diambil lewat Windows ETW (PresentMon), dan overlay menggunakan jendela Win32 transparan biasa (disarankan mode *Borderless Fullscreen*).  
+  *No DLL injection: FPS uses Windows ETW, and the HUD is a standard transparent Win32 window (Borderless Fullscreen recommended).*
 
-- **Runtime:** Microsoft Edge WebView2 Runtime (sudah bawaan Windows 11 atau otomatis diunduh oleh installer).  
-  *Microsoft Edge WebView2 Runtime (built into Windows 11 or downloaded automatically by the installer).*
+- **Driver PawnIO + Toggle Sensor CPU:** Pembacaan suhu & daya CPU memakai `LibreHardwareMonitorLib 0.9.6` + driver **PawnIO** (WHQL-signed, tanpa `WinRing0`) lewat Named Pipe *read-only*. Bisa dimatikan kapan saja dari Settings (tidak akan auto-start) jika bermain game dengan anti-cheat kernel ketat seperti Riot Vanguard — usage CPU & telemetri GPU tetap aktif.  
+  *CPU temps/power use `LibreHardwareMonitorLib` + WHQL-signed **PawnIO** (no `WinRing0`) over a read-only Named Pipe. You can disable the CPU helper in Settings for strict kernel anti-cheats (e.g. Riot Vanguard) while keeping CPU usage and GPU telemetry active.*
 
-- **Penyimpanan / Storage:** Minimal ~100 MB ruang kosong untuk aplikasi, sidecar, dan database lokal.  
-  *At least ~100 MB of free disk space for the app, sidecars, and local database.*
+- **Local-First:** Data mentah per detik tetap di `%APPDATA%\ingametracker\igt.db`. Cloud Sync bersifat opsional dan tanpa email/password.  
+  *Per-second samples stay local in `%APPDATA%\ingametracker\igt.db`. Cloud Sync is opt-in and requires no email or password.*
 
-- **Izin Sistem / Permissions:** Grup *Performance Log Users* untuk pelacakan FPS (otomatis diatur saat instalasi; cukup sign out & login Windows 1× setelah install), dan hak Administrator *(opsional)* khusus untuk pembacaan suhu CPU.  
-  *Performance Log Users group for FPS tracking (configured automatically during installation; sign out and sign back in to Windows once), and Administrator privileges (optional) for CPU package temperature readings.*
+---
+
+## Minimum Requirements
+
+- **OS:** Windows 10 (1809+) / Windows 11 64-bit (x64)
+- **Runtime:** Microsoft Edge WebView2 Runtime (bawaan Windows 11 / otomatis diunduh installer)
+- **Storage:** ~100 MB ruang kosong (*free space*)
+- **Permissions:** Grup *Performance Log Users* untuk pelacakan FPS (otomatis diatur installer; sign out & login 1× setelah install). Hak Administrator bersifat opsional jika memakai helper suhu CPU di luar Program Files.

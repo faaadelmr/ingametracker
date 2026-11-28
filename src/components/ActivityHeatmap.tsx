@@ -39,14 +39,14 @@ function toDateKey(d: Date): string {
 
 function getLevel(playtimeS: number): 0 | 1 | 2 | 3 | 4 {
   if (playtimeS <= 0) return 0;
-  if (playtimeS < 30 * 60) return 1; // < 30m
-  if (playtimeS < 90 * 60) return 2; // 30m - 1.5h
-  if (playtimeS < 180 * 60) return 3; // 1.5h - 3h
-  return 4; // >= 3h
+  if (playtimeS < 30 * 60) return 1;
+  if (playtimeS < 90 * 60) return 2;
+  if (playtimeS < 180 * 60) return 3;
+  return 4;
 }
 
-const DARK_COLORS = ["#161b22", "#0e4429", "#006d32", "#26a641", "#39d353"];
-const LIGHT_COLORS = ["#ebedf0", "#9be9a8", "#40c463", "#30a14e", "#216e39"];
+const DARK_COLORS = ["#1b2230", "#0e4429", "#006d32", "#26a641", "#34d399"];
+const LIGHT_COLORS = ["#e6ebf2", "#9be9a8", "#40c463", "#30a14e", "#15803d"];
 
 export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapProps) {
   const { t } = useTranslation();
@@ -61,10 +61,9 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // Start 52 weeks ago aligned to Sunday (exact GitHub contribution calendar layout)
     const start = new Date(today);
     start.setDate(today.getDate() - 364);
-    const startDow = start.getDay(); // 0 = Sun
+    const startDow = start.getDay();
     const gridStart = new Date(start);
     gridStart.setDate(start.getDate() - startDow);
 
@@ -92,7 +91,6 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
       weekCols.push(col);
     }
 
-    // Compute month header positions
     const labels: { colIdx: number; label: string }[] = [];
     let prevMonth = -1;
     weekCols.forEach((col, colIdx) => {
@@ -118,15 +116,13 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
   const palette = isDark ? DARK_COLORS : LIGHT_COLORS;
 
   return (
-    <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
+    <div className="igt-panel p-5">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-          {t("dashboard.activityTitle")}
-        </div>
-        <div className="min-h-[18px] font-mono text-xs text-zinc-600 dark:text-zinc-300">
+        <div className="igt-label">{t("dashboard.activityTitle")}</div>
+        <div className="min-h-[18px] font-mono text-xs text-[var(--ink-secondary)]">
           {hovered ? (
             <span>
-              <span className="font-semibold">
+              <span className="font-semibold text-[var(--ink-primary)]">
                 {hovered.dateObj.toLocaleDateString(undefined, {
                   day: "numeric",
                   month: "short",
@@ -139,7 +135,7 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
                 : t("dashboard.noActivityDay")}
             </span>
           ) : (
-            <span className="text-zinc-400 dark:text-zinc-500">
+            <span className="text-[var(--ink-muted)]">
               {t("dashboard.activitySummary", {
                 days: activeDays,
                 time: formatPlaytime(totalYearPlaytimeS),
@@ -151,8 +147,7 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
 
       <div className="overflow-x-auto pb-1">
         <div className="inline-flex flex-col gap-1.5">
-          {/* Month labels */}
-          <div className="relative ml-8 h-4 text-[11px] text-zinc-500 dark:text-zinc-400">
+          <div className="relative ml-8 h-4 text-[11px] text-[var(--ink-muted)]">
             {monthLabels.map((m) => (
               <span
                 key={`${m.colIdx}-${m.label}`}
@@ -164,9 +159,8 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
             ))}
           </div>
 
-          {/* Grid: Day labels + 53 week columns */}
           <div className="flex items-start gap-2">
-            <div className="grid w-6 grid-rows-7 gap-[3px] text-[10px] leading-[12px] text-zinc-500 dark:text-zinc-400 select-none">
+            <div className="grid w-6 grid-rows-7 gap-[3px] text-[10px] leading-[12px] text-[var(--ink-muted)] select-none">
               <span />
               <span>Mon</span>
               <span />
@@ -190,7 +184,7 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
                         onMouseEnter={() => setHovered(cell)}
                         onMouseLeave={() => setHovered(null)}
                         style={{ backgroundColor: palette[lvl] }}
-                        className="h-[12px] w-[12px] rounded-[2px] transition-transform hover:scale-125 hover:ring-1 hover:ring-white/60"
+                        className="h-[12px] w-[12px] rounded-[2px] transition-transform hover:scale-125 hover:ring-1 hover:ring-[var(--ink-primary)]/40"
                       />
                     );
                   })}
@@ -199,8 +193,7 @@ export default function ActivityHeatmap({ activity, isDark }: ActivityHeatmapPro
             </div>
           </div>
 
-          {/* Footer legend (GitHub style) */}
-          <div className="mt-1 flex items-center justify-between pl-8 text-[11px] text-zinc-500 dark:text-zinc-400">
+          <div className="mt-1 flex items-center justify-between pl-8 text-[11px] text-[var(--ink-muted)]">
             <span>{t("dashboard.activityLegendHint")}</span>
             <div className="flex items-center gap-1 select-none">
               <span className="mr-1">{t("dashboard.less")}</span>

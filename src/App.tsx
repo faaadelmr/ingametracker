@@ -1,40 +1,28 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  Ban,
   BarChart3,
   Clock,
   Cpu,
-  Eye,
-  EyeOff,
-  FolderOpen,
-  Gamepad2,
-  Gauge,
-  HardDrive,
   Layers,
   LayoutDashboard,
   Library,
-  Monitor,
   Play,
-  Plus,
   RefreshCw,
-  Search,
   Settings as SettingsIcon,
-  Star,
-  Timer,
-  Trash2,
-  Trophy,
-  X,
 } from "lucide-react";
 import { detectSystemLanguage } from "./i18n";
 import ActivityHeatmap from "./components/ActivityHeatmap";
+import BenchmarksPanel from "./components/BenchmarksPanel";
+import GameCoverArt from "./components/GameCoverArt";
 import GameDetail from "./components/GameDetail";
+import LibraryView from "./components/LibraryView";
 import OverlaySettingsPanel from "./components/OverlaySettingsPanel";
 import SyncBackupPanel from "./components/SyncBackupPanel";
 import SystemPermissionsPanel from "./components/SystemPermissionsPanel";
+import SystemView from "./components/SystemView";
 import {
   ActiveSessionSnapshot,
-  addManualGame,
   AppInfo,
   AppSettings,
   DashboardStats,
@@ -58,12 +46,12 @@ import {
   onSessionEnded,
   onSessionUpdate,
   openExternalUrl,
-  pickExecutableFile,
   saveSettings,
   scanLibraries,
   SensorReading,
   SessionRecord,
   setAutostartEnabled,
+  setGameCompleted,
   setOverlayPreview,
   toggleGameFlag,
 } from "./lib/tauri";
@@ -96,7 +84,6 @@ export default function App() {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [savedIndicator, setSavedIndicator] = useState(false);
 
-  // Phase 1 & 2 state
   const [includeHidden, setIncludeHidden] = useState(false);
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [games, setGames] = useState<GameRecord[]>([]);
@@ -110,13 +97,8 @@ export default function App() {
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [mainVisible, setMainVisible] = useState<boolean>(() => !document.hidden);
 
-  // Library filters & manual modal
   const [searchQuery, setSearchQuery] = useState("");
   const [storeFilter, setStoreFilter] = useState("all");
-  const [showManualModal, setShowManualModal] = useState(false);
-  const [manualName, setManualName] = useState("");
-  const [manualExe, setManualExe] = useState("");
-  const [manualError, setManualError] = useState<string | null>(null);
 
   const refreshData = useCallback(async (hidden: boolean) => {
     const [dashStats, gameList, sessions, globalPt] = await Promise.all([
@@ -258,34 +240,13 @@ export default function App() {
     }
   }
 
-  async function handleBrowseExe() {
-    const path = await pickExecutableFile();
-    if (path) {
-      setManualExe(path);
-      if (!manualName.trim()) {
-        const parts = path.split(/[\\/]/);
-        const fileName = parts[parts.length - 1] ?? "";
-        setManualName(fileName.replace(/\.exe$/i, ""));
-      }
-    }
-  }
-
-  async function handleAddManual(e: React.FormEvent) {
-    e.preventDefault();
-    setManualError(null);
-    try {
-      await addManualGame(manualName, manualExe);
-      setShowManualModal(false);
-      setManualName("");
-      setManualExe("");
-      await refreshData(includeHidden);
-    } catch (err) {
-      setManualError(String(err));
-    }
-  }
-
   async function handleToggleFlag(gameId: string, flag: "favorite" | "hidden" | "excluded") {
     await toggleGameFlag(gameId, flag);
+    await refreshData(includeHidden);
+  }
+
+  async function handleToggleCompleted(gameId: string, completed: boolean) {
+    await setGameCompleted(gameId, completed);
     await refreshData(includeHidden);
   }
 
@@ -311,10 +272,15 @@ export default function App() {
     { id: "settings", label: t("nav.settings"), icon: SettingsIcon },
   ];
 
+  // Fill up to 4 cards (played/favorites first, then installed games) so the dashboard shelf stays balanced
   const featuredGames = useMemo(() => {
-    const playedOrFav = games.filter((g) => !g.isExcluded && (g.activePlaytimeS > 0 || g.isFavorite));
-    const list = playedOrFav.length > 0 ? playedOrFav : games.filter((g) => !g.isExcluded);
-    return list.slice(0, 6);
+    const eligible = games.filter((g) => !g.isExcluded);
+    const prioritized = [...eligible].sort((a, b) => {
+      if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
+      if (a.activePlaytimeS !== b.activePlaytimeS) return b.activePlaytimeS - a.activePlaytimeS;
+      return b.installSize - a.installSize;
+    });
+    return prioritized.slice(0, 4);
   }, [games]);
 
   const lastFpsSession = useMemo(
@@ -331,61 +297,107 @@ export default function App() {
   const pct = (part: number, total: number) =>
     total > 0 ? `${Math.round((part / total) * 100)}%` : "0%";
 
+  const cpuPct = liveSensors?.cpuUsage != null ? Math.min(100, Math.round(liveSensors.cpuUsage)) : 0;
+  const gpuPct = liveSensors?.gpuUsage != null ? Math.min(100, Math.round(liveSensors.gpuUsage)) : 0;
+  const ramPct =
+    hardware && liveSensors?.ramUsedMb != null && hardware.live.ramTotalMb > 0
+      ? Math.min(100, Math.round((liveSensors.ramUsedMb / hardware.live.ramTotalMb) * 100))
+      : 0;
+
+  const topPlaytimeMax = Math.max(
+    1,
+    ...(stats?.topPlaytime.map((g) => g.playtimeS) ?? [1]),
+  );
+
   return (
-    <div className="flex h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-      {/* Sidebar */}
-      <aside className="flex w-56 flex-col border-r border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900/70">
-        <div className="flex items-center gap-2.5 border-b border-zinc-200 px-4 py-4 dark:border-zinc-800">
+    <div className="flex h-screen bg-[var(--surface-canvas)] text-[var(--ink-primary)]">
+      {/* Recessed Instrument Sidebar (compact rail on narrow windows, full rail on md+) */}
+      <aside className="flex w-16 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--surface-rail)] md:w-60">
+        <div className="flex items-center justify-center gap-3 border-b border-[var(--border-subtle)] px-3 py-4 md:justify-start md:px-4">
           <svg viewBox="0 0 36 36" className="h-8 w-8 shrink-0" aria-label="IGT Logo">
-            <rect x="2" y="2" width="32" height="32" rx="8.5" fill="#141418" />
-            {/* Color-blended inner divider lines (inset inside outer border, zero overshoot) */}
+            <rect x="2" y="2" width="32" height="32" rx="8.5" fill="#12161f" />
             <line x1="18" y1="3" x2="18" y2="18" stroke="#22c55e" strokeWidth="1.5" strokeLinecap="butt" />
             <line x1="18" y1="18" x2="33" y2="18" stroke="#f97316" strokeWidth="1.5" strokeLinecap="butt" />
             <line x1="18" y1="18" x2="18" y2="33" stroke="#eab308" strokeWidth="1.5" strokeLinecap="butt" />
             <line x1="3" y1="18" x2="18" y2="18" stroke="#06b6d4" strokeWidth="1.5" strokeLinecap="butt" />
             <circle cx="18" cy="18" r="1.5" fill="#ffffff" />
-            {/* Rounded outer borders drawn on top to cleanly cap divider ends */}
             <path d="M 2 18 L 2 10.5 A 8.5 8.5 0 0 1 10.5 2 L 18 2" fill="none" stroke="#38bdf8" strokeWidth="1.8" />
             <path d="M 18 2 L 25.5 2 A 8.5 8.5 0 0 1 34 10.5 L 34 18" fill="none" stroke="#facc15" strokeWidth="1.8" />
             <path d="M 34 18 L 34 25.5 A 8.5 8.5 0 0 1 25.5 34 L 18 34" fill="none" stroke="#f87171" strokeWidth="1.8" />
             <path d="M 18 34 L 10.5 34 A 8.5 8.5 0 0 1 2 25.5 L 2 18" fill="none" stroke="#22c55e" strokeWidth="1.8" />
-            {/* Letters */}
-            <text x="10" y="13.5" textAnchor="middle" fill="#38bdf8" fontSize="9.5" fontWeight="700" fontFamily="Segoe UI, sans-serif">Y</text>
-            <text x="26" y="13.5" textAnchor="middle" fill="#facc15" fontSize="9.5" fontWeight="700" fontFamily="Segoe UI, sans-serif">A</text>
-            <text x="10" y="29" textAnchor="middle" fill="#22c55e" fontSize="9.5" fontWeight="700" fontFamily="Segoe UI, sans-serif">X</text>
-            <text x="26" y="29" textAnchor="middle" fill="#f87171" fontSize="9.5" fontWeight="700" fontFamily="Segoe UI, sans-serif">B</text>
+            <text x="10" y="13.5" textAnchor="middle" fill="#38bdf8" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">Y</text>
+            <text x="26" y="13.5" textAnchor="middle" fill="#facc15" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">A</text>
+            <text x="10" y="29" textAnchor="middle" fill="#22c55e" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">X</text>
+            <text x="26" y="29" textAnchor="middle" fill="#f87171" fontSize="9.5" fontWeight="700" fontFamily="IBM Plex Sans, Segoe UI, sans-serif">B</text>
           </svg>
-          <div>
+          <div className="hidden min-w-0 md:block">
             <div className="text-sm font-bold tracking-tight">{t("app.name")}</div>
-            <div className="text-[11px] text-zinc-500 dark:text-zinc-400">In Game Tracker</div>
+            <div className="truncate text-xs text-[var(--ink-secondary)]">In Game Tracker</div>
           </div>
         </div>
 
-        <nav className="flex-1 space-y-1 p-2">
+        <nav className="flex-1 space-y-1 px-2 py-3 md:px-2.5">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active = activeTab === item.id;
+            const active = activeTab === item.id && !selectedGameId;
             return (
               <button
                 key={item.id}
+                type="button"
+                title={item.label}
+                aria-label={item.label}
                 onClick={() => {
                   setActiveTab(item.id);
                   setSelectedGameId(null);
                 }}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  active && !selectedGameId
-                    ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                    : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800/70"
+                className={`flex w-full items-center justify-center rounded-lg border px-2 py-2 text-[13px] font-medium transition-colors md:justify-between md:px-3 ${
+                  active
+                    ? "border-[var(--border-subtle)] bg-[var(--surface-panel)] font-semibold text-[var(--ink-primary)] shadow-xs"
+                    : "border-transparent text-[var(--ink-secondary)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)]"
                 }`}
               >
-                <Icon className="h-4 w-4" />
-                {item.label}
+                <span className="flex items-center gap-2.5">
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${active ? "text-[var(--accent-ink)]" : "text-[var(--ink-muted)]"}`}
+                  />
+                  <span className="hidden md:inline">{item.label}</span>
+                </span>
+                {item.id === "dashboard" && activeSession && (
+                  <span className="hidden h-2 w-2 rounded-full bg-[var(--accent)] md:inline-block" />
+                )}
               </button>
             );
           })}
         </nav>
 
-        <div className="group flex items-center justify-between gap-1 border-t border-zinc-200 px-3 py-3 text-[11px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+        {/* Quiet Live Telemetry Status Dock */}
+        {hardware && liveSensors && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("system");
+              setSelectedGameId(null);
+            }}
+            className="mx-2.5 mb-2.5 hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-well)] px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)] md:block"
+          >
+            <div className="flex items-center justify-between font-mono text-xs">
+              <span className="text-[var(--signal-cpu)]">CPU</span>
+              <span className="text-[var(--ink-primary)]">
+                {liveSensors.cpuUsage != null ? `${Math.round(liveSensors.cpuUsage)}%` : "--"}
+                {liveSensors.cpuTemp != null ? ` · ${Math.round(liveSensors.cpuTemp)}°C` : ""}
+              </span>
+            </div>
+            <div className="mt-1 flex items-center justify-between font-mono text-xs">
+              <span className="text-[var(--signal-gpu)]">GPU</span>
+              <span className="text-[var(--ink-primary)]">
+                {liveSensors.gpuUsage != null ? `${Math.round(liveSensors.gpuUsage)}%` : "--"}
+                {liveSensors.gpuTemp != null ? ` · ${Math.round(liveSensors.gpuTemp)}°C` : ""}
+              </span>
+            </div>
+          </button>
+        )}
+
+        <div className="group hidden items-center justify-between gap-1 border-t border-[var(--border-subtle)] px-3.5 py-3 font-mono text-xs text-[var(--ink-secondary)] md:flex">
           <span className="truncate">
             v{appInfo?.version ?? "0.1.0"} · {appInfo?.phase ?? "Windows x64"}
           </span>
@@ -397,7 +409,7 @@ export default function App() {
               e.preventDefault();
               openExternalUrl("https://faaadelmr.pages.dev");
             }}
-            className="shrink-0 opacity-0 transition-opacity duration-200 group-hover:opacity-100 hover:text-emerald-500 hover:underline"
+            className="shrink-0 opacity-0 transition-opacity duration-200 group-hover:opacity-100 hover:text-[var(--accent-ink)] hover:underline"
             title="https://faaadelmr.pages.dev"
           >
             by faaadelmr
@@ -405,12 +417,17 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-6">
+      {/* Main Workspace */}
+      <main className="flex-1 overflow-y-auto px-6 py-6 lg:px-8">
+        {/* Live Active Session Banner (clickable to inspect game) */}
         {activeSession && (
-          <div className="mx-auto mb-5 flex max-w-6xl flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
+          <button
+            type="button"
+            onClick={() => setSelectedGameId(activeSession.gameId)}
+            className="mx-auto mb-5 flex w-full max-w-[1400px] flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-3 text-left transition-colors hover:border-[var(--accent)]"
+          >
             <div className="flex items-center gap-3">
-              <span className="relative flex h-2.5 w-2.5">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
                 <span
                   className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${
                     activeSession.isAfk ? "bg-amber-400" : "animate-ping bg-emerald-400"
@@ -428,30 +445,31 @@ export default function App() {
                   <span
                     className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                       activeSession.isAfk
-                        ? "bg-amber-500/20 text-amber-600 dark:text-amber-300"
-                        : "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+                        ? "bg-amber-500/20 text-[var(--signal-gpu)]"
+                        : "bg-emerald-500/20 text-[var(--accent-ink)]"
                     }`}
                   >
                     {activeSession.isAfk ? t("dashboard.statusAfk") : t("dashboard.statusActive")}
                   </span>
                 </div>
-                <div className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                <div className="font-mono text-[11px] text-[var(--ink-secondary)]">
                   {t("dashboard.nowPlaying")} · PID {activeSession.pid}
                 </div>
               </div>
             </div>
+
             <div className="flex flex-wrap items-center gap-5 font-mono text-xs">
               {activeSession.liveFps != null && (
                 <div>
-                  <span className="text-zinc-500 dark:text-zinc-400">FPS: </span>
-                  <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                  <span className="text-[var(--ink-muted)]">FPS </span>
+                  <span className="font-bold text-[var(--accent-ink)]">
                     {Math.round(activeSession.liveFps)}
                   </span>
                 </div>
               )}
               {activeSession.liveSensors.gpuUsage != null && (
                 <div>
-                  <span className="text-zinc-500 dark:text-zinc-400">GPU: </span>
+                  <span className="text-[var(--ink-muted)]">GPU </span>
                   <span className="font-semibold">
                     {Math.round(activeSession.liveSensors.gpuUsage)}%
                     {activeSession.liveSensors.gpuTemp != null
@@ -461,20 +479,24 @@ export default function App() {
                 </div>
               )}
               <div>
-                <span className="text-zinc-500 dark:text-zinc-400">{t("dashboard.sessionTime")}: </span>
+                <span className="text-[var(--ink-muted)]">{t("dashboard.sessionTime")} </span>
                 <span className="font-semibold">{formatPlaytime(activeSession.activeS)}</span>
               </div>
               <div>
-                <span className="text-zinc-500 dark:text-zinc-400">{t("dashboard.today")}: </span>
+                <span className="text-[var(--ink-muted)]">{t("dashboard.today")} </span>
                 <span className="font-semibold">{formatPlaytime(activeSession.todayPlaytimeS)}</span>
               </div>
               <div>
-                <span className="text-zinc-500 dark:text-zinc-400">{t("dashboard.allTime")}: </span>
-                <span className="font-semibold">{formatPlaytime(activeSession.allTimePlaytimeS)}</span>
+                <span className="text-[var(--ink-muted)]">{t("dashboard.allTime")} </span>
+                <span className="font-semibold">
+                  {formatPlaytime(activeSession.allTimePlaytimeS)}
+                </span>
               </div>
             </div>
-          </div>
+          </button>
         )}
+
+        {/* Game Detail Drill-Down */}
         {selectedGameId && games.find((g) => g.id === selectedGameId) ? (
           <GameDetail
             game={games.find((g) => g.id === selectedGameId)!}
@@ -484,29 +506,32 @@ export default function App() {
           />
         ) : null}
 
+        {/* DASHBOARD WORKBENCH */}
         {!selectedGameId && activeTab === "dashboard" && (
-          <div className="mx-auto max-w-6xl space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="mx-auto max-w-[1400px] space-y-6">
+            <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <h1 className="text-2xl font-bold tracking-tight">{t("home.title")}</h1>
-                <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("home.subtitle")}</p>
+                <h1 className="text-xl font-bold tracking-tight sm:text-2xl">{t("home.title")}</h1>
+                <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">{t("home.subtitle")}</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
+                  type="button"
                   onClick={handleQuickOverlayToggle}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                  className={
                     overlayPreviewOn
-                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                      : "border-zinc-300 bg-white hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-                  }`}
+                      ? "inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)]"
+                      : "igt-btn-secondary"
+                  }
                 >
                   <Layers className="h-3.5 w-3.5" />
                   {t("home.toggleOverlay")}
                 </button>
                 <button
+                  type="button"
                   onClick={handleScan}
                   disabled={scanning}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                  className="igt-btn-primary"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
                   {scanning ? t("dashboard.scanning") : t("dashboard.scanNow")}
@@ -515,206 +540,313 @@ export default function App() {
             </div>
 
             {scanMessage && (
-              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              <div className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-xs font-medium text-[var(--accent-ink)]">
                 {scanMessage}
               </div>
             )}
 
-            {/* 4 Key KPI Cards */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <KpiCard
-                icon={Timer}
-                label={t("home.todayPlaytime")}
-                value={formatPlaytime(activeSession?.globalTodayPlaytimeS ?? globalPlaytime[0])}
-              />
-              <KpiCard
-                icon={Clock}
-                label={t("home.allTimePlaytime")}
-                value={formatPlaytime(activeSession?.globalAllTimePlaytimeS ?? globalPlaytime[1])}
-              />
-              <KpiCard
-                icon={Gamepad2}
-                label={t("home.installedGames")}
-                value={String(stats?.installedGames ?? 0)}
-                sub={formatBytes(stats?.totalInstallSize ?? 0)}
-              />
-              <KpiCard
-                icon={Gauge}
-                label={t("home.lastSessionFps")}
-                value={
-                  lastFpsSession?.fpsAvg != null ? `${Math.round(lastFpsSession.fpsAvg)} FPS` : "--"
-                }
-                sub={
-                  lastFpsSession
-                    ? `${lastFpsSession.gameName}${
-                        lastFpsSession.fpsLow1 != null
-                          ? ` · 1% ${Math.round(lastFpsSession.fpsLow1)}`
-                          : ""
-                      }`
-                    : undefined
-                }
-                accent
-              />
-            </div>
-
-            {/* Live Hardware Strip */}
-            {hardware && (
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
-                <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5 font-mono">
-                  <div>
-                    <span className="font-semibold text-sky-500">{hardware.live.cpuShortName}</span>{" "}
-                    <span>
-                      {liveSensors?.cpuUsage != null ? `${Math.round(liveSensors.cpuUsage)}%` : "--"}
-                      {liveSensors?.cpuTemp != null ? ` ${Math.round(liveSensors.cpuTemp)}°C` : ""}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="font-semibold text-amber-500">
-                      {hardware.live.primaryGpuShortName}
-                    </span>{" "}
-                    <span>
-                      {liveSensors?.gpuUsage != null ? `${Math.round(liveSensors.gpuUsage)}%` : "--"}
-                      {liveSensors?.gpuTemp != null ? ` ${Math.round(liveSensors.gpuTemp)}°C` : ""}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="font-semibold text-cyan-500">
-                      {hardware.live.ramShortLabel}
-                    </span>{" "}
-                    <span>
-                      {liveSensors?.ramUsedMb != null
-                        ? `${(liveSensors.ramUsedMb / 1024).toFixed(1)}/${Math.round(
-                            hardware.live.ramTotalMb / 1024,
-                          )}GB`
-                        : "--"}
-                    </span>
-                  </div>
+            {/* Unified 4-Segment Telemetry Readout Bar (replaces 4 generic KPI boxes) */}
+            <section className="igt-panel grid grid-cols-1 divide-y divide-[var(--border-subtle)] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
+              <div className="px-5 py-4">
+                <div className="igt-label">{t("home.todayPlaytime")}</div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tracking-tight">
+                  {formatPlaytime(activeSession?.globalTodayPlaytimeS ?? globalPlaytime[0])}
                 </div>
-                <button
-                  onClick={() => setActiveTab("system")}
-                  className="text-xs font-medium text-emerald-600 hover:underline dark:text-emerald-400"
-                >
-                  {t("nav.system")} →
-                </button>
               </div>
-            )}
 
-            {/* Recently Played / Favorites */}
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                  {t("home.recentlyPlayed")}
-                </h2>
-                <button
-                  onClick={() => setActiveTab("library")}
-                  className="text-xs font-medium text-emerald-600 hover:underline dark:text-emerald-400"
-                >
-                  {t("home.viewAll")} →
-                </button>
-              </div>
-              {featuredGames.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-zinc-300 p-8 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
-                  {t("dashboard.noGamesYet")}
+              <div className="px-5 py-4">
+                <div className="igt-label">{t("home.allTimePlaytime")}</div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tracking-tight">
+                  {formatPlaytime(activeSession?.globalAllTimePlaytimeS ?? globalPlaytime[1])}
                 </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {featuredGames.map((game) => (
-                    <button
-                      key={game.id}
-                      onClick={() => setSelectedGameId(game.id)}
-                      className="flex items-center gap-3 rounded-xl border border-zinc-200 bg-white p-3 text-left transition-colors hover:border-emerald-500/40 dark:border-zinc-800 dark:bg-zinc-900/60"
-                    >
-                      {game.coverUrl ? (
-                        <img
-                          src={game.coverUrl}
-                          alt={game.name}
-                          className="h-12 w-20 shrink-0 rounded-md object-cover bg-zinc-800"
-                          loading="lazy"
-                        />
-                      ) : (
-                        <div className="flex h-12 w-20 shrink-0 items-center justify-center rounded-md bg-zinc-200 text-zinc-500 dark:bg-zinc-800">
-                          <Gamepad2 className="h-5 w-5" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold">{game.name}</div>
-                        <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                          {game.activePlaytimeS > 0
-                            ? formatPlaytime(game.activePlaytimeS)
-                            : t("dashboard.notPlayed")}
-                          {" · "}
-                          {formatBytes(game.installSize)}
-                        </div>
+              </div>
+
+              <div className="px-5 py-4">
+                <div className="igt-label">{t("home.installedGames")}</div>
+                <div className="mt-1.5 flex items-baseline gap-2">
+                  <span className="font-mono text-2xl font-bold tracking-tight">
+                    {stats?.installedGames ?? 0}
+                  </span>
+                  <span className="font-mono text-xs text-[var(--ink-muted)]">
+                    {formatBytes(stats?.totalInstallSize ?? 0)}
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!lastFpsSession}
+                onClick={() => lastFpsSession && setSelectedGameId(lastFpsSession.gameId)}
+                className="px-5 py-4 text-left transition-colors hover:bg-[var(--surface-elevated)] disabled:cursor-default disabled:hover:bg-transparent"
+              >
+                <div className="igt-label">{t("home.lastSessionFps")}</div>
+                <div className="mt-1.5 flex items-baseline gap-2">
+                  <span className="font-mono text-2xl font-bold tracking-tight text-[var(--accent-ink)]">
+                    {lastFpsSession?.fpsAvg != null ? `${Math.round(lastFpsSession.fpsAvg)} FPS` : "--"}
+                  </span>
+                  {lastFpsSession?.fpsLow1 != null && (
+                    <span className="font-mono text-xs text-[var(--signal-gpu)]">
+                      1% {Math.round(lastFpsSession.fpsLow1)}
+                    </span>
+                  )}
+                </div>
+                {lastFpsSession && (
+                  <div className="mt-0.5 truncate text-[11px] text-[var(--ink-secondary)]">
+                    {lastFpsSession.gameName}
+                  </div>
+                )}
+              </button>
+            </section>
+
+            {/* Asymmetric 7/5 Workbench: Quick Launch Shelf + Live System Vitals Rack */}
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              {/* Quick Launch / Recently Played */}
+              <section className="space-y-3 lg:col-span-7">
+                <div className="flex items-center justify-between">
+                  <h2 className="igt-label">{t("home.recentlyPlayed")}</h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("library")}
+                    className="text-xs font-semibold text-[var(--accent-ink)] hover:underline"
+                  >
+                    {t("home.viewAll")} →
+                  </button>
+                </div>
+
+                {featuredGames.length === 0 ? (
+                  <div className="igt-panel border-dashed p-10 text-center text-xs text-[var(--ink-muted)]">
+                    {t("dashboard.noGamesYet")}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {featuredGames.map((game) => (
+                      <div
+                        key={game.id}
+                        className="igt-panel group relative overflow-hidden transition-colors hover:border-[var(--border-strong)]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSelectedGameId(game.id)}
+                          className="relative block aspect-[16/8.5] w-full overflow-hidden text-left"
+                        >
+                          <GameCoverArt
+                            name={game.name}
+                            coverUrl={game.coverUrl}
+                            source={game.source}
+                            className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
+                          />
+                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
+                          <div className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-2 px-3.5 pb-3 pt-8">
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-bold text-white">
+                                {game.name}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] text-zinc-300">
+                                {game.activePlaytimeS > 0
+                                  ? formatPlaytime(game.activePlaytimeS)
+                                  : t("dashboard.notPlayed")}
+                                {" · "}
+                                {formatBytes(game.installSize)}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+
+                        {game.isInstalled && (
+                          <button
+                            type="button"
+                            onClick={() => launchGame(game.id)}
+                            title={t("library.play")}
+                            aria-label={`${t("library.play")} ${game.name}`}
+                            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md bg-black/70 px-2.5 py-1 text-[11px] font-semibold text-white opacity-0 backdrop-blur-xs transition-all hover:bg-[var(--accent)] group-hover:opacity-100 focus:opacity-100"
+                          >
+                            <Play className="h-3 w-3" fill="currentColor" />
+                            {t("library.play")}
+                          </button>
+                        )}
                       </div>
-                    </button>
-                  ))}
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Live System Vitals Rack */}
+              <section className="flex flex-col space-y-3 lg:col-span-5">
+                <div className="flex items-center justify-between">
+                  <h2 className="igt-label">{t("system.liveSensors")}</h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("system")}
+                    className="text-xs font-semibold text-[var(--accent-ink)] hover:underline"
+                  >
+                    {t("nav.system")} →
+                  </button>
                 </div>
-              )}
+
+                <div className="igt-panel flex flex-1 flex-col justify-between gap-4 p-5">
+                  {hardware ? (
+                    <>
+                      <VitalMeter
+                        channel="CPU"
+                        name={hardware.live.cpuShortName}
+                        color="var(--signal-cpu)"
+                        pct={cpuPct}
+                        primary={
+                          liveSensors?.cpuUsage != null ? `${Math.round(liveSensors.cpuUsage)}%` : "--"
+                        }
+                        secondary={[
+                          liveSensors?.cpuTemp != null ? `${Math.round(liveSensors.cpuTemp)}°C` : null,
+                          liveSensors?.cpuPowerW != null && liveSensors.cpuPowerW >= 0.5
+                            ? `${Math.round(liveSensors.cpuPowerW)}W`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      />
+
+                      <VitalMeter
+                        channel="GPU"
+                        name={hardware.live.primaryGpuShortName}
+                        color="var(--signal-gpu)"
+                        pct={gpuPct}
+                        primary={
+                          liveSensors?.gpuUsage != null ? `${Math.round(liveSensors.gpuUsage)}%` : "--"
+                        }
+                        secondary={[
+                          liveSensors?.gpuTemp != null ? `${Math.round(liveSensors.gpuTemp)}°C` : null,
+                          liveSensors?.vramUsedMb != null
+                            ? `${Math.round(liveSensors.vramUsedMb)} MB VRAM`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      />
+
+                      <VitalMeter
+                        channel="RAM"
+                        name={hardware.live.ramShortLabel}
+                        color="var(--signal-ram)"
+                        pct={ramPct}
+                        primary={
+                          liveSensors?.ramUsedMb != null
+                            ? `${(liveSensors.ramUsedMb / 1024).toFixed(1)} GB`
+                            : "--"
+                        }
+                        secondary={`of ${Math.round(hardware.live.ramTotalMb / 1024)} GB (${ramPct}%)`}
+                      />
+
+                      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 font-mono text-[11px] text-[var(--ink-muted)]">
+                        <span>
+                          {hardware.live.resolution} @ {hardware.live.refreshHz} Hz
+                        </span>
+                        <span className="truncate">{hardware.live.osBuild}</span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex flex-1 items-center justify-center text-xs text-[var(--ink-muted)]">
+                      {t("system.previewEmpty")}
+                    </div>
+                  )}
+                </div>
+              </section>
             </div>
 
-            {/* Recent Sessions */}
-            <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-              <div className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                <Clock className="h-4 w-4 text-emerald-500" />
-                {t("dashboard.recentSessions")}
+            {/* Structured Recent Sessions Ledger Table */}
+            <section className="igt-panel overflow-hidden">
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+                <div className="flex items-center gap-2 igt-label">
+                  <Clock className="h-3.5 w-3.5 text-[var(--accent-ink)]" />
+                  {t("dashboard.recentSessions")}
+                </div>
+                <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                  {recentSessions.length} {t("detail.sessionsLabel")}
+                </span>
               </div>
+
               {recentSessions.length === 0 ? (
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                <p className="px-5 py-8 text-center text-xs text-[var(--ink-muted)]">
                   {t("dashboard.noSessionsYet")}
                 </p>
               ) : (
-                <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
-                  {recentSessions.map((s) => (
-                    <button
-                      key={s.id}
-                      onClick={() => setSelectedGameId(s.gameId)}
-                      className="flex w-full flex-wrap items-center justify-between gap-2 py-2.5 text-left text-xs hover:bg-zinc-50 dark:hover:bg-zinc-800/40"
-                    >
-                      <div>
-                        <span className="font-semibold">{s.gameName}</span>
-                        <span className="ml-2 text-zinc-500 dark:text-zinc-400">
-                          {new Date(s.startedAt).toLocaleString()}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-4 font-mono">
-                        {s.fpsAvg != null && (
-                          <span className="text-emerald-600 dark:text-emerald-400">
-                            {Math.round(s.fpsAvg)} FPS
-                            {s.fpsLow1 != null ? ` (1% ${Math.round(s.fpsLow1)})` : ""}
-                          </span>
-                        )}
-                        <span>
-                          {t("dashboard.activeDuration")}:{" "}
-                          <strong className="text-emerald-600 dark:text-emerald-400">
-                            {formatPlaytime(s.activeS)}
-                          </strong>
-                        </span>
-                        {s.durationS !== s.activeS && (
-                          <span className="text-zinc-400">({formatPlaytime(s.durationS)})</span>
-                        )}
-                        {s.resolution && (
-                          <span className="text-zinc-500 dark:text-zinc-400">{s.resolution}</span>
-                        )}
-                      </div>
-                    </button>
-                  ))}
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] bg-[var(--surface-well)] text-[11px] font-semibold text-[var(--ink-muted)]">
+                        <th className="py-2.5 pl-5 pr-3">{t("benchmarks.colGame")}</th>
+                        <th className="px-3 py-2.5">FPS / 1% Low</th>
+                        <th className="px-3 py-2.5">{t("dashboard.activeDuration")}</th>
+                        <th className="py-2.5 pl-3 pr-5 text-right">{t("system.display")}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {recentSessions.map((s) => (
+                        <tr
+                          key={s.id}
+                          onClick={() => setSelectedGameId(s.gameId)}
+                          className="cursor-pointer transition-colors hover:bg-[var(--surface-elevated)]"
+                        >
+                          <td className="py-2.5 pl-5 pr-3">
+                            <span className="font-semibold text-[var(--ink-primary)]">
+                              {s.gameName}
+                            </span>
+                            <span className="ml-2.5 font-mono text-[11px] text-[var(--ink-muted)]">
+                              {new Date(s.startedAt).toLocaleString()}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5 font-mono">
+                            {s.fpsAvg != null ? (
+                              <>
+                                <span className="font-semibold text-[var(--accent-ink)]">
+                                  {Math.round(s.fpsAvg)} FPS
+                                </span>
+                                {s.fpsLow1 != null && (
+                                  <span className="text-[var(--signal-gpu)]">
+                                    {" "}
+                                    · 1% {Math.round(s.fpsLow1)}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="text-[var(--ink-muted)]">--</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono">
+                            <span className="font-semibold text-[var(--ink-primary)]">
+                              {formatPlaytime(s.activeS)}
+                            </span>
+                            {s.durationS !== s.activeS && (
+                              <span className="ml-1.5 text-[var(--ink-muted)]">
+                                ({formatPlaytime(s.durationS)})
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pl-3 pr-5 text-right font-mono text-[var(--ink-secondary)]">
+                            {s.resolution ?? "--"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
-            </div>
+            </section>
           </div>
         )}
 
+        {/* STATISTICS & BENCHMARKS */}
         {!selectedGameId && activeTab === "statistics" && (
-          <div className="mx-auto max-w-6xl space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="mx-auto max-w-[1400px] space-y-6">
+            <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <h1 className="text-2xl font-bold tracking-tight">{t("dashboard.title")}</h1>
-                <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                <h1 className="text-xl font-bold tracking-tight sm:text-2xl">
+                  {t("dashboard.title")}
+                </h1>
+                <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
                   {t("dashboard.subtitle")}
                 </p>
               </div>
               <div className="flex items-center gap-4">
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
                   <input
                     type="checkbox"
                     checked={includeHidden}
@@ -724,9 +856,10 @@ export default function App() {
                   {t("dashboard.includeHidden")}
                 </label>
                 <button
+                  type="button"
                   onClick={handleScan}
                   disabled={scanning}
-                  className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+                  className="igt-btn-primary"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
                   {scanning ? t("dashboard.scanning") : t("dashboard.scanNow")}
@@ -735,14 +868,13 @@ export default function App() {
             </div>
 
             {scanMessage && (
-              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              <div className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-xs font-medium text-[var(--accent-ink)]">
                 {scanMessage}
               </div>
             )}
 
-            {/* Playnite-style 4-column statistics grid */}
+            {/* 4-Column Structured Statistics Deck */}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-              {/* Overview */}
               <Panel title={t("dashboard.overview")}>
                 <MetricRow label={t("dashboard.all")} value={String(stats?.totalGames ?? 0)} />
                 <MetricRow
@@ -765,7 +897,7 @@ export default function App() {
                   value={String(stats?.favoriteGames ?? 0)}
                   sub={pct(stats?.favoriteGames ?? 0, stats?.totalGames ?? 0)}
                 />
-                <div className="my-2 border-t border-zinc-200 dark:border-zinc-800" />
+                <div className="my-2 border-t border-[var(--border-subtle)]" />
                 <MetricRow
                   label={t("dashboard.totalPlaytime")}
                   value={formatPlaytime(stats?.totalPlaytimeS ?? 0)}
@@ -774,7 +906,7 @@ export default function App() {
                   label={t("dashboard.avgPlaytime")}
                   value={formatPlaytime(stats?.avgPlaytimeS ?? 0)}
                 />
-                <div className="my-2 border-t border-zinc-200 dark:border-zinc-800" />
+                <div className="my-2 border-t border-[var(--border-subtle)]" />
                 <MetricRow
                   label={t("dashboard.totalInstallSize")}
                   value={formatBytes(stats?.totalInstallSize ?? 0)}
@@ -782,7 +914,6 @@ export default function App() {
                 />
               </Panel>
 
-              {/* Performance & Session Summary */}
               <Panel title={t("dashboard.perfSummary")}>
                 <MetricRow
                   label={t("dashboard.totalSessions")}
@@ -799,11 +930,11 @@ export default function App() {
                   }
                 />
                 {stats?.longestSessionGame && (
-                  <div className="truncate text-right text-[11px] text-zinc-400 dark:text-zinc-500">
+                  <div className="truncate text-right text-[11px] text-[var(--ink-muted)]">
                     {stats.longestSessionGame}
                   </div>
                 )}
-                <div className="my-2 border-t border-zinc-200 dark:border-zinc-800" />
+                <div className="my-2 border-t border-[var(--border-subtle)]" />
                 <MetricRow
                   label={t("dashboard.avgFps")}
                   value={stats?.avgFps != null ? `${Math.round(stats.avgFps)} FPS` : "--"}
@@ -823,575 +954,247 @@ export default function App() {
                 />
               </Panel>
 
-              {/* Top Play Time */}
               <Panel title={t("dashboard.topPlaytime")}>
                 {!stats || stats.topPlaytime.length === 0 ? (
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {t("dashboard.noGamesYet")}
-                  </p>
+                  <p className="text-xs text-[var(--ink-muted)]">{t("dashboard.noGamesYet")}</p>
                 ) : (
-                  <div className="space-y-1.5">
-                    {stats.topPlaytime.map((g) => (
-                      <button
-                        key={g.id}
-                        onClick={() => setSelectedGameId(g.id)}
-                        className="flex w-full items-center justify-between gap-2 text-left text-xs hover:underline"
-                      >
-                        <span className="truncate font-medium text-emerald-600 dark:text-emerald-400">
-                          {g.name}
-                        </span>
-                        <span className="shrink-0 font-mono text-zinc-500 dark:text-zinc-400">
-                          {g.playtimeS > 0 ? formatPlaytime(g.playtimeS) : t("dashboard.notPlayed")}
-                        </span>
-                      </button>
-                    ))}
+                  <div className="space-y-2.5">
+                    {stats.topPlaytime.map((g) => {
+                      const barW =
+                        g.playtimeS > 0
+                          ? Math.max(4, Math.round((g.playtimeS / topPlaytimeMax) * 100))
+                          : 0;
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => setSelectedGameId(g.id)}
+                          className="group block w-full text-left"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="truncate font-medium text-[var(--ink-primary)] group-hover:text-[var(--accent-ink)]">
+                              {g.name}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-[var(--ink-secondary)]">
+                              {g.playtimeS > 0 ? formatPlaytime(g.playtimeS) : t("dashboard.notPlayed")}
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--surface-well)]">
+                            <div
+                              style={{ width: `${barW}%` }}
+                              className="h-full rounded-full bg-[var(--accent)] opacity-75 transition-opacity group-hover:opacity-100"
+                            />
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </Panel>
 
-              {/* Library by Store */}
               <Panel title={t("dashboard.libraryByStore")}>
                 {!stats || stats.byStore.length === 0 ? (
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">—</p>
+                  <p className="text-xs text-[var(--ink-muted)]">—</p>
                 ) : (
-                  stats.byStore.map((s) => (
-                    <MetricRow
-                      key={s.source}
-                      label={STORE_LABELS[s.source] ?? s.source}
-                      value={String(s.count)}
-                      sub={pct(s.count, stats.totalGames)}
-                    />
-                  ))
+                  <div className="space-y-2.5">
+                    {stats.byStore.map((s) => {
+                      const share =
+                        stats.totalGames > 0 ? Math.round((s.count / stats.totalGames) * 100) : 0;
+                      return (
+                        <div key={s.source}>
+                          <MetricRow
+                            label={STORE_LABELS[s.source] ?? s.source}
+                            value={String(s.count)}
+                            sub={`${share}%`}
+                          />
+                          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--surface-well)]">
+                            <div
+                              style={{ width: `${Math.max(3, share)}%` }}
+                              className="h-full rounded-full bg-[var(--signal-cpu)] opacity-70"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </Panel>
             </div>
 
-            {/* GitHub-style 365-day Gaming Activity Heatmap */}
             <ActivityHeatmap activity={stats?.dailyActivity ?? []} isDark={isDark} />
+
+            <BenchmarksPanel
+              isDark={isDark}
+              games={games}
+              hardware={hardware?.live ?? null}
+            />
           </div>
         )}
 
+        {/* GAME LIBRARY */}
         {!selectedGameId && activeTab === "library" && (
-          <div className="mx-auto max-w-6xl space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+          <LibraryView
+            games={games}
+            filteredGames={filteredGames}
+            searchQuery={searchQuery}
+            storeFilter={storeFilter}
+            includeHidden={includeHidden}
+            scanning={scanning}
+            onSearchChange={setSearchQuery}
+            onStoreFilterChange={setStoreFilter}
+            onIncludeHiddenChange={setIncludeHidden}
+            onScan={handleScan}
+            onSelectGame={setSelectedGameId}
+            onToggleFlag={handleToggleFlag}
+            onToggleCompleted={handleToggleCompleted}
+            onDeleteGame={handleDeleteGame}
+            onManualAdded={() => refreshData(includeHidden)}
+          />
+        )}
+
+        {/* SYSTEM & HARDWARE */}
+        {!selectedGameId && activeTab === "system" && (
+          <SystemView
+            hardware={hardware}
+            liveSensors={liveSensors}
+            onRefresh={refreshHardware}
+          />
+        )}
+
+        {/* SETTINGS */}
+        {!selectedGameId && activeTab === "settings" && (
+          <div className="mx-auto max-w-[1400px] space-y-5">
+            <div className="flex items-end justify-between">
               <div>
-                <h1 className="text-2xl font-bold tracking-tight">{t("library.title")}</h1>
-                <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("library.subtitle")}</p>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  onClick={() => setShowManualModal(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-xs font-semibold transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  {t("library.addManual")}
-                </button>
-                <button
-                  onClick={handleScan}
-                  disabled={scanning}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
-                  {scanning ? t("library.scanning") : t("library.scanNow")}
-                </button>
-              </div>
-            </div>
-
-            {/* Filters */}
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="relative flex-1 min-w-[220px]">
-                <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-400" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={t("library.searchPlaceholder")}
-                  className="w-full rounded-lg border border-zinc-300 bg-white py-2 pl-9 pr-3 text-sm focus:border-emerald-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
-                />
-              </div>
-              <select
-                value={storeFilter}
-                onChange={(e) => setStoreFilter(e.target.value)}
-                className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
-              >
-                <option value="all">{t("library.allStores")}</option>
-                <option value="steam">Steam</option>
-                <option value="epic">Epic Games</option>
-                <option value="ubisoft">Ubisoft Connect</option>
-                <option value="xbox">Xbox / Game Pass</option>
-                <option value="manual">Manual</option>
-              </select>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
-                <input
-                  type="checkbox"
-                  checked={includeHidden}
-                  onChange={(e) => setIncludeHidden(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-emerald-500"
-                />
-                {t("library.showHidden")}
-              </label>
-            </div>
-
-            {filteredGames.length === 0 ? (
-              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-300 py-16 text-center dark:border-zinc-800">
-                <Gamepad2 className="h-10 w-10 text-zinc-400" />
-                <h2 className="mt-3 text-base font-semibold">{t("library.emptyTitle")}</h2>
-                <p className="mt-1 max-w-md text-sm text-zinc-500 dark:text-zinc-400">
-                  {t("library.emptyBody")}
+                <h1 className="text-xl font-bold tracking-tight sm:text-2xl">
+                  {t("settings.title")}
+                </h1>
+                <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
+                  {t("settings.subtitle")}
                 </p>
               </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                {filteredGames.map((game) => (
-                  <div
-                    key={game.id}
-                    className={`flex flex-col justify-between rounded-xl border bg-white p-4 transition-colors dark:bg-zinc-900/60 ${
-                      game.isHidden
-                        ? "border-zinc-300/60 opacity-60 dark:border-zinc-800/60"
-                        : "border-zinc-200 dark:border-zinc-800"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setSelectedGameId(game.id)}
-                      className="flex items-start gap-3 text-left"
-                    >
-                      {game.coverUrl ? (
-                        <img
-                          src={game.coverUrl}
-                          alt={game.name}
-                          className="h-14 w-24 shrink-0 rounded-md object-cover bg-zinc-800"
-                          loading="lazy"
-                        />
-                      ) : (
-                        <div className="flex h-14 w-24 shrink-0 items-center justify-center rounded-md bg-zinc-200 text-zinc-500 dark:bg-zinc-800">
-                          <Gamepad2 className="h-6 w-6" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold">{game.name}</div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                            {STORE_LABELS[game.source] ?? game.source}
-                          </span>
-                          {game.isCompleted && (
-                            <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-600 dark:text-amber-400">
-                              <Trophy className="h-3 w-3" />
-                              {t("detail.completed")}
-                            </span>
-                          )}
-                          {!game.isInstalled && (
-                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-600 dark:text-amber-400">
-                              {t("library.uninstalled")}
-                            </span>
-                          )}
-                          {game.isExcluded && (
-                            <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 dark:text-red-400">
-                              {t("library.excludedBadge")}
-                            </span>
-                          )}
-                          <span className="text-zinc-500 dark:text-zinc-400">
-                            {formatBytes(game.installSize)}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                          {t("library.exesCount", { count: game.executables.length })}
-                          {game.activePlaytimeS > 0 && ` · ${formatPlaytime(game.activePlaytimeS)}`}
-                        </div>
-                      </div>
-                    </button>
-
-                    <div className="mt-3 flex items-center justify-between border-t border-zinc-100 pt-2.5 dark:border-zinc-800">
-                      <span
-                        className="truncate text-[11px] font-mono text-zinc-400"
-                        title={game.executables[0] ?? game.installDir ?? ""}
-                      >
-                        {game.executables[0]?.split("\\").pop() ?? "—"}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        {game.isInstalled && (
-                          <button
-                            onClick={() => launchGame(game.id)}
-                            title={t("library.play")}
-                            className="mr-1 inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                          >
-                            <Play className="h-3 w-3" fill="currentColor" />
-                            {t("library.play")}
-                          </button>
-                        )}
-                        <button
-                          onClick={() => handleToggleFlag(game.id, "favorite")}
-                          title={t("library.favorite")}
-                          className={`rounded p-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
-                            game.isFavorite ? "text-amber-500" : "text-zinc-400"
-                          }`}
-                        >
-                          <Star className="h-3.5 w-3.5" fill={game.isFavorite ? "currentColor" : "none"} />
-                        </button>
-                        <button
-                          onClick={() => handleToggleFlag(game.id, "excluded")}
-                          title={t("library.exclude")}
-                          className={`rounded p-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
-                            game.isExcluded ? "text-red-500" : "text-zinc-400"
-                          }`}
-                        >
-                          <Ban className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          onClick={() => handleToggleFlag(game.id, "hidden")}
-                          title={t("library.hide")}
-                          className="rounded p-1.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                        >
-                          {game.isHidden ? (
-                            <Eye className="h-3.5 w-3.5" />
-                          ) : (
-                            <EyeOff className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                        {(game.source === "manual" || !game.isInstalled) && (
-                          <button
-                            onClick={() => handleDeleteGame(game.id)}
-                            title={t("library.delete")}
-                            className="rounded p-1.5 text-zinc-400 hover:bg-red-500/10 hover:text-red-500"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {!selectedGameId && activeTab === "system" && (
-          <div className="mx-auto max-w-5xl space-y-6">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <h1 className="text-2xl font-bold tracking-tight">{t("system.title")}</h1>
-                <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("system.subtitle")}</p>
-              </div>
-              <button
-                onClick={refreshHardware}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-xs font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {t("system.refresh")}
-              </button>
-            </div>
-
-            {!hardware ? (
-              <div className="rounded-xl border border-dashed border-zinc-300 p-10 text-center text-sm text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
-                {t("system.previewEmpty")}
-              </div>
-            ) : (
-              <>
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                  {/* CPU */}
-                  <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-                    <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                      <Cpu className="h-4 w-4 text-emerald-500" />
-                      {t("system.cpu")}
-                    </div>
-                    <div className="mt-2 text-base font-bold">{hardware.live.cpuName}</div>
-                    <div className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                      {t("system.coresThreads", {
-                        cores: hardware.live.cpuCores,
-                        threads: hardware.live.cpuThreads,
-                      })}
-                    </div>
-                    <div className="mt-3 inline-flex items-center gap-1.5 rounded bg-zinc-100 px-2 py-1 text-xs dark:bg-zinc-800">
-                      <span className="text-zinc-500">{t("system.overlayLabel")}:</span>
-                      <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                        {hardware.live.cpuShortName}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* RAM + Display + OS */}
-                  <div className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-                    <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                      <Monitor className="h-4 w-4 text-emerald-500" />
-                      {t("system.display")} · {t("system.ram")} · {t("system.os")}
-                    </div>
-                    <div className="space-y-1.5 text-sm">
-                      <div className="flex justify-between">
-                        <span className="text-zinc-500 dark:text-zinc-400">{t("system.ram")}</span>
-                        <span className="font-semibold">
-                          {(hardware.live.ramTotalMb / 1024).toFixed(1)} GB
-                          {hardware.live.ramType ? ` ${hardware.live.ramType}` : ""}
-                          {hardware.live.ramSpeedMhz ? ` @ ${hardware.live.ramSpeedMhz} MHz` : ""}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-zinc-500 dark:text-zinc-400">{t("system.display")}</span>
-                        <span className="font-semibold">
-                          {hardware.live.resolution} @ {hardware.live.refreshHz} Hz
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-zinc-500 dark:text-zinc-400">{t("system.os")}</span>
-                        <span className="font-semibold">{hardware.live.osBuild}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* GPUs */}
-                <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                    <HardDrive className="h-4 w-4 text-emerald-500" />
-                    {t("system.gpu")} ({hardware.live.gpus.length})
-                  </div>
-                  <div className="mt-3 space-y-3">
-                    {hardware.live.gpus.map((gpu, idx) => (
-                      <div
-                        key={`${gpu.name}-${idx}`}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-200 p-3.5 dark:border-zinc-800"
-                      >
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-sm font-bold">{gpu.name}</span>
-                            {gpu.isPrimary && (
-                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                                {t("system.primary")}
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 flex flex-wrap gap-3 text-xs text-zinc-500 dark:text-zinc-400">
-                            <span>{gpu.vendor}</span>
-                            <span>
-                              {t("system.vram")}: {gpu.vramMb} MB
-                            </span>
-                            {gpu.driverVersion && (
-                              <span>
-                                {t("system.driver")}: {gpu.driverVersion}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="rounded bg-zinc-100 px-2 py-1 text-xs dark:bg-zinc-800">
-                          <span className="text-zinc-500">{t("system.overlayLabel")}: </span>
-                          <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                            {gpu.shortName}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Live Telemetry */}
-                <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-sm font-semibold">{t("system.liveSensors")}</div>
-                  </div>
-                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <SensorTile
-                      label={t("system.cpuUsage")}
-                      value={liveSensors?.cpuUsage != null ? `${Math.round(liveSensors.cpuUsage)}%` : "--"}
-                    />
-                    <SensorTile
-                      label={t("system.cpuTemp")}
-                      value={liveSensors?.cpuTemp != null ? `${Math.round(liveSensors.cpuTemp)}°C` : "--"}
-                    />
-                    <SensorTile
-                      label={t("system.cpuClock")}
-                      value={
-                        liveSensors?.cpuClockMhz != null
-                          ? `${Math.round(liveSensors.cpuClockMhz)} MHz`
-                          : "--"
-                      }
-                    />
-                    <SensorTile
-                      label={t("system.ramUsed")}
-                      value={
-                        liveSensors?.ramUsedMb != null
-                          ? `${(liveSensors.ramUsedMb / 1024).toFixed(1)} GB`
-                          : "--"
-                      }
-                    />
-                    <SensorTile
-                      label={t("system.gpuUsage")}
-                      value={liveSensors?.gpuUsage != null ? `${Math.round(liveSensors.gpuUsage)}%` : "--"}
-                    />
-                    <SensorTile
-                      label={t("system.gpuTemp")}
-                      value={liveSensors?.gpuTemp != null ? `${Math.round(liveSensors.gpuTemp)}°C` : "--"}
-                    />
-                    <SensorTile
-                      label={t("system.gpuClock")}
-                      value={
-                        liveSensors?.gpuClockMhz != null
-                          ? `${Math.round(liveSensors.gpuClockMhz)} MHz`
-                          : "--"
-                      }
-                    />
-                    <SensorTile
-                      label={t("system.vramUsed")}
-                      value={
-                        liveSensors?.vramUsedMb != null
-                          ? `${Math.round(liveSensors.vramUsedMb)} MB`
-                          : "--"
-                      }
-                    />
-                  </div>
-                </div>
-
-                {/* Hardware Profile History */}
-                <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-                  <div className="text-sm font-semibold">{t("system.profileHistory")}</div>
-                  <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                    {t("system.profileHistoryHint")}
-                  </p>
-                  <div className="mt-3 space-y-2">
-                    {hardware.profiles.map((p) => (
-                      <div
-                        key={p.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-50 px-3 py-2 text-xs dark:bg-zinc-800/60"
-                      >
-                        <div className="font-medium">
-                          {p.gpuName} · {p.cpuName}
-                        </div>
-                        <div className="font-mono text-zinc-500 dark:text-zinc-400">
-                          {t("system.firstSeen")}: {new Date(p.firstSeen).toLocaleDateString()}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        {!selectedGameId && activeTab === "settings" && (
-          <div className="mx-auto max-w-2xl space-y-6">
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-2xl font-bold tracking-tight">{t("settings.title")}</h1>
-                <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("settings.subtitle")}</p>
-              </div>
               {savedIndicator && (
-                <span className="rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                <span className="rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent-ink)]">
                   {t("settings.saved")}
                 </span>
               )}
             </div>
 
-            <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-              <h2 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
-                {t("settings.appearance")}
-              </h2>
+            <section className="igt-panel space-y-4 p-5">
+              <h2 className="text-sm font-semibold">{t("settings.appearance")}</h2>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+                    {t("settings.language")}
+                  </label>
+                  <select
+                    value={settings.language}
+                    onChange={(e) =>
+                      updateSettings({ language: e.target.value as AppSettings["language"] })
+                    }
+                    className="igt-select w-full px-3 py-2 text-xs"
+                  >
+                    <option value="auto">{t("settings.languageAuto")}</option>
+                    <option value="id">{t("settings.languageId")}</option>
+                    <option value="en">{t("settings.languageEn")}</option>
+                  </select>
+                </div>
 
-              <div className="flex items-center justify-between gap-4">
-                <label className="text-sm">{t("settings.language")}</label>
-                <select
-                  value={settings.language}
-                  onChange={(e) =>
-                    updateSettings({ language: e.target.value as AppSettings["language"] })
-                  }
-                  className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-800"
-                >
-                  <option value="auto">{t("settings.languageAuto")}</option>
-                  <option value="id">{t("settings.languageId")}</option>
-                  <option value="en">{t("settings.languageEn")}</option>
-                </select>
-              </div>
-
-              <div className="flex items-center justify-between gap-4">
-                <label className="text-sm">{t("settings.theme")}</label>
-                <select
-                  value={settings.theme}
-                  onChange={(e) =>
-                    updateSettings({ theme: e.target.value as AppSettings["theme"] })
-                  }
-                  className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-800"
-                >
-                  <option value="system">{t("settings.themeSystem")}</option>
-                  <option value="dark">{t("settings.themeDark")}</option>
-                  <option value="light">{t("settings.themeLight")}</option>
-                </select>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+                    {t("settings.theme")}
+                  </label>
+                  <select
+                    value={settings.theme}
+                    onChange={(e) =>
+                      updateSettings({ theme: e.target.value as AppSettings["theme"] })
+                    }
+                    className="igt-select w-full px-3 py-2 text-xs"
+                  >
+                    <option value="system">{t("settings.themeSystem")}</option>
+                    <option value="dark">{t("settings.themeDark")}</option>
+                    <option value="light">{t("settings.themeLight")}</option>
+                  </select>
+                </div>
               </div>
             </section>
 
-            <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-              <h2 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
-                {t("settings.behavior")}
-              </h2>
-
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm">{t("settings.autostart")}</div>
-                  <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {t("settings.autostartHint")}
+            <section className="igt-panel space-y-4 p-5">
+              <h2 className="text-sm font-semibold">{t("settings.behavior")}</h2>
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">{t("settings.autostart")}</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                      {t("settings.autostartHint")}
+                    </div>
                   </div>
+                  <input
+                    type="checkbox"
+                    checked={autostart}
+                    onChange={(e) => toggleAutostart(e.target.checked)}
+                    className="h-4 w-4 shrink-0 accent-emerald-500"
+                  />
                 </div>
-                <input
-                  type="checkbox"
-                  checked={autostart}
-                  onChange={(e) => toggleAutostart(e.target.checked)}
-                  className="h-4 w-4 accent-emerald-500"
-                />
-              </div>
 
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm">{t("settings.afkThreshold")}</div>
-                  <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {t("settings.afkHint")}
+                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">
+                      {t("settings.activePlaytimePrimary")}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                      {t("settings.activePlaytimeHint")}
+                    </div>
                   </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.activePlaytimePrimary}
+                    onChange={(e) => updateSettings({ activePlaytimePrimary: e.target.checked })}
+                    className="h-4 w-4 shrink-0 accent-emerald-500"
+                  />
                 </div>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={settings.afkThresholdMinutes}
-                  onChange={(e) =>
-                    updateSettings({
-                      afkThresholdMinutes: Math.max(1, Number(e.target.value) || 5),
-                    })
-                  }
-                  className="w-20 rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-right text-sm dark:border-zinc-700 dark:bg-zinc-800"
-                />
-              </div>
 
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm">{t("settings.activePlaytimePrimary")}</div>
-                  <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {t("settings.activePlaytimeHint")}
+                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">{t("settings.afkThreshold")}</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                      {t("settings.afkHint")}
+                    </div>
                   </div>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={settings.afkThresholdMinutes}
+                    onChange={(e) =>
+                      updateSettings({
+                        afkThresholdMinutes: Math.max(1, Number(e.target.value) || 5),
+                      })
+                    }
+                    className="igt-input w-20 shrink-0 px-2.5 py-1.5 text-right font-mono text-xs"
+                  />
                 </div>
-                <input
-                  type="checkbox"
-                  checked={settings.activePlaytimePrimary}
-                  onChange={(e) => updateSettings({ activePlaytimePrimary: e.target.checked })}
-                  className="h-4 w-4 accent-emerald-500"
-                />
-              </div>
 
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-sm">{t("settings.sampleRetention")}</div>
-                  <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {t("settings.sampleRetentionHint")}
+                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">{t("settings.sampleRetention")}</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                      {t("settings.sampleRetentionHint")}
+                    </div>
                   </div>
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={settings.sampleRetentionDays}
+                    onChange={(e) =>
+                      updateSettings({
+                        sampleRetentionDays: Math.max(1, Number(e.target.value) || 14),
+                      })
+                    }
+                    className="igt-input w-20 shrink-0 px-2.5 py-1.5 text-right font-mono text-xs"
+                  />
                 </div>
-                <input
-                  type="number"
-                  min={1}
-                  max={90}
-                  value={settings.sampleRetentionDays}
-                  onChange={(e) =>
-                    updateSettings({
-                      sampleRetentionDays: Math.max(1, Number(e.target.value) || 14),
-                    })
-                  }
-                  className="w-20 rounded-lg border border-zinc-300 bg-white px-2.5 py-1 text-right text-sm dark:border-zinc-700 dark:bg-zinc-800"
-                />
               </div>
             </section>
 
@@ -1401,126 +1204,56 @@ export default function App() {
           </div>
         )}
       </main>
-
-      {/* Manual Add Game Modal */}
-      {showManualModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-md rounded-xl border border-zinc-200 bg-white p-5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold">{t("library.manualModalTitle")}</h2>
-              <button
-                onClick={() => setShowManualModal(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleAddManual} className="mt-4 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                  {t("library.gameName")}
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={manualName}
-                  onChange={(e) => setManualName(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-800"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                  {t("library.exePath")}
-                </label>
-                <div className="mt-1 flex gap-2">
-                  <input
-                    type="text"
-                    required
-                    value={manualExe}
-                    onChange={(e) => setManualExe(e.target.value)}
-                    placeholder="C:\Games\MyGame\game.exe"
-                    className="flex-1 rounded-lg border border-zinc-300 bg-white px-3 py-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleBrowseExe}
-                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 px-3 py-2 text-xs font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    {t("library.browse")}
-                  </button>
-                </div>
-              </div>
-              {manualError && <p className="text-xs text-red-500">{manualError}</p>}
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowManualModal(false)}
-                  className="rounded-lg border border-zinc-300 px-3.5 py-2 text-xs font-semibold hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                >
-                  {t("library.cancel")}
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
-                >
-                  {t("library.add")}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
 
-function KpiCard({
-  icon: Icon,
-  label,
-  value,
-  sub,
-  accent,
+function VitalMeter({
+  channel,
+  name,
+  color,
+  pct,
+  primary,
+  secondary,
 }: {
-  icon: typeof Timer;
-  label: string;
-  value: string;
-  sub?: string;
-  accent?: boolean;
+  channel: string;
+  name: string;
+  color: string;
+  pct: number;
+  primary: string;
+  secondary?: string;
 }) {
   return (
-    <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/60">
-      <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
-        <span>{label}</span>
-        <Icon className="h-4 w-4 text-emerald-500" />
+    <div className="space-y-1.5">
+      <div className="flex items-baseline justify-between gap-2 text-xs">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            style={{ color }}
+            className="shrink-0 font-mono text-[11px] font-bold tracking-wider"
+          >
+            {channel}
+          </span>
+          <span className="truncate font-medium text-[var(--ink-secondary)]">{name}</span>
+        </div>
+        <div className="flex shrink-0 items-baseline gap-2 font-mono">
+          <span className="font-bold text-[var(--ink-primary)]">{primary}</span>
+          {secondary && <span className="text-[11px] text-[var(--ink-muted)]">{secondary}</span>}
+        </div>
       </div>
-      <div
-        className={`mt-2 font-mono text-2xl font-bold tracking-tight ${
-          accent ? "text-emerald-500" : ""
-        }`}
-      >
-        {value}
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-well)]">
+        <div
+          style={{ width: `${Math.max(2, pct)}%`, backgroundColor: color }}
+          className="h-full rounded-full transition-[width] duration-300"
+        />
       </div>
-      {sub && <div className="mt-1 truncate text-xs text-zinc-500 dark:text-zinc-400">{sub}</div>}
-    </div>
-  );
-}
-
-function SensorTile({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-lg bg-zinc-50 px-3 py-2.5 dark:bg-zinc-800/60">
-      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">{label}</div>
-      <div className="mt-1 font-mono text-sm font-bold">{value}</div>
     </div>
   );
 }
 
 function Panel({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/60">
-      <div className="mb-3 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-        {title}
-      </div>
+    <div className="igt-panel p-4">
+      <div className="mb-3 igt-label">{title}</div>
       <div className="space-y-1.5">{children}</div>
     </div>
   );
@@ -1539,13 +1272,13 @@ function MetricRow({
 }) {
   return (
     <div className="flex items-center justify-between gap-2 text-xs">
-      <span className="text-zinc-600 dark:text-zinc-400">{label}</span>
+      <span className="text-[var(--ink-secondary)]">{label}</span>
       <div className="flex items-center gap-2 font-mono">
-        <span className={highlight ? "font-bold text-emerald-600 dark:text-emerald-400" : "font-semibold"}>
+        <span className={highlight ? "font-bold text-[var(--accent-ink)]" : "font-semibold"}>
           {value}
         </span>
         {sub !== undefined && (
-          <span className="w-9 text-right text-zinc-400 dark:text-zinc-500">{sub}</span>
+          <span className="w-9 text-right text-[var(--ink-muted)]">{sub}</span>
         )}
       </div>
     </div>

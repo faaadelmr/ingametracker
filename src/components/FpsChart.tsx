@@ -3,7 +3,7 @@ import * as echarts from "echarts";
 import { useTranslation } from "react-i18next";
 import { SampleRecord } from "../lib/tauri";
 
-type ChartMode = "fps" | "usage" | "temp" | "memory";
+type ChartMode = "fps" | "usage" | "temp" | "power" | "memory";
 
 interface FpsChartProps {
   samples: SampleRecord[];
@@ -41,10 +41,10 @@ export default function FpsChart({ samples, isDark }: FpsChartProps) {
     }
     const chart = chartRef.current;
 
-    const textColor = isDark ? "#a1a1aa" : "#52525b";
-    const splitColor = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.07)";
-    const tooltipBg = isDark ? "#18181b" : "#ffffff";
-    const tooltipBorder = isDark ? "#27272a" : "#e4e4e7";
+    const textColor = isDark ? "#9aa7bd" : "#475569";
+    const splitColor = isDark ? "rgba(226, 232, 240, 0.07)" : "rgba(15, 23, 42, 0.08)";
+    const tooltipBg = isDark ? "#141922" : "#ffffff";
+    const tooltipBorder = isDark ? "rgba(226, 232, 240, 0.14)" : "rgba(15, 23, 42, 0.14)";
 
     let series: echarts.SeriesOption[] = [];
     let yAxisName = "";
@@ -62,14 +62,23 @@ export default function FpsChart({ samples, isDark }: FpsChartProps) {
           itemStyle: { color: "#10b981" },
           areaStyle: {
             color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: "rgba(16, 185, 129, 0.42)" },
+              { offset: 0, color: "rgba(16, 185, 129, 0.36)" },
               { offset: 1, color: "rgba(16, 185, 129, 0.02)" },
             ]),
           },
           markLine: {
             silent: true,
             symbol: "none",
-            lineStyle: { color: "#34d399", type: "dashed", opacity: 0.7 },
+            lineStyle: { color: "#34d399", type: "dashed", opacity: 0.75 },
+            label: {
+              position: "insideEndTop",
+              formatter: "Avg {c}",
+              color: isDark ? "#34d399" : "#047857",
+              fontFamily: "IBM Plex Mono, monospace",
+              fontSize: 11,
+              fontWeight: 600,
+              distance: 4,
+            },
             data: [{ type: "average", name: "Avg" }],
           },
         },
@@ -118,6 +127,28 @@ export default function FpsChart({ samples, isDark }: FpsChartProps) {
           itemStyle: { color: "#ef4444" },
         },
       ];
+    } else if (mode === "power") {
+      yAxisName = "W";
+      series = [
+        {
+          name: "GPU W",
+          type: "line",
+          showSymbol: false,
+          smooth: 0.2,
+          data: samples.map((s) => (s.gpuPowerW != null ? Math.round(s.gpuPowerW) : null)),
+          lineStyle: { color: "#f59e0b", width: 2 },
+          itemStyle: { color: "#f59e0b" },
+        },
+        {
+          name: "CPU W",
+          type: "line",
+          showSymbol: false,
+          smooth: 0.2,
+          data: samples.map((s) => (s.cpuPowerW != null ? Math.round(s.cpuPowerW) : null)),
+          lineStyle: { color: "#38bdf8", width: 2 },
+          itemStyle: { color: "#38bdf8" },
+        },
+      ];
     } else {
       yAxisName = "MB";
       series = [
@@ -158,33 +189,37 @@ export default function FpsChart({ samples, isDark }: FpsChartProps) {
           trigger: "axis",
           backgroundColor: tooltipBg,
           borderColor: tooltipBorder,
-          textStyle: { color: isDark ? "#f4f4f5" : "#18181b", fontSize: 12 },
+          textStyle: {
+            color: isDark ? "#edf2f7" : "#0f172a",
+            fontFamily: "IBM Plex Mono, monospace",
+            fontSize: 12,
+          },
         },
         legend: {
           show: series.length > 1,
           top: 0,
           right: 8,
-          textStyle: { color: textColor, fontSize: 11 },
+          textStyle: { color: textColor, fontFamily: "IBM Plex Sans, sans-serif", fontSize: 11 },
         },
         grid: {
           left: 48,
-          right: 18,
-          top: 28,
-          bottom: 42,
+          right: 20,
+          top: 30,
+          bottom: 44,
         },
         xAxis: {
           type: "category",
           data: labels,
           boundaryGap: false,
           axisLine: { lineStyle: { color: splitColor } },
-          axisLabel: { color: textColor, fontSize: 11 },
+          axisLabel: { color: textColor, fontFamily: "IBM Plex Mono, monospace", fontSize: 11 },
         },
         yAxis: {
           type: "value",
           name: yAxisName,
-          nameTextStyle: { color: textColor, fontSize: 11 },
+          nameTextStyle: { color: textColor, fontFamily: "IBM Plex Mono, monospace", fontSize: 11 },
           splitLine: { lineStyle: { color: splitColor } },
-          axisLabel: { color: textColor, fontSize: 11 },
+          axisLabel: { color: textColor, fontFamily: "IBM Plex Mono, monospace", fontSize: 11 },
           max: mode === "usage" ? 100 : undefined,
         },
         dataZoom: [
@@ -219,24 +254,24 @@ export default function FpsChart({ samples, isDark }: FpsChartProps) {
     { id: "fps", label: t("detail.chartFps") },
     { id: "usage", label: t("detail.chartUsage") },
     { id: "temp", label: t("detail.chartTemp") },
+    { id: "power", label: t("detail.chartPower") },
     { id: "memory", label: t("detail.chartMemory") },
   ];
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-          {t("detail.telemetryChart")}
-        </div>
-        <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="igt-label">{t("detail.telemetryChart")}</div>
+        <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-well)] p-0.5 text-xs">
           {modes.map((m) => (
             <button
               key={m.id}
+              type="button"
               onClick={() => setMode(m.id)}
               className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
                 mode === m.id
-                  ? "bg-emerald-600 text-white"
-                  : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                  ? "bg-[var(--accent)] text-white"
+                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
               }`}
             >
               {m.label}

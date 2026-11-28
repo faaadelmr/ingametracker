@@ -165,13 +165,59 @@ export interface SensorReading {
   cpuUsage: number | null;
   cpuTemp: number | null;
   cpuClockMhz: number | null;
+  cpuPowerW: number | null;
   cpuPerCoreUsage?: number[];
   gpuUsage: number | null;
   gpuTemp: number | null;
   gpuClockMhz: number | null;
+  gpuPowerW: number | null;
   vramUsedMb: number | null;
   ramUsedMb: number | null;
   gameRamUsedMb: number | null;
+}
+
+export interface BenchmarkSamplePoint {
+  t: number;
+  fps?: number | null;
+  frametimeMs?: number | null;
+  cpuUsage?: number | null;
+  gpuUsage?: number | null;
+  cpuTemp?: number | null;
+  gpuTemp?: number | null;
+  cpuPowerW?: number | null;
+  gpuPowerW?: number | null;
+  vramMb?: number | null;
+  gameRamMb?: number | null;
+  sysRamMb?: number | null;
+}
+
+export interface BenchmarkRecord {
+  id: string;
+  gameId: string;
+  gameName: string;
+  startedAt: string;
+  durationS: number;
+  graphicsApi: string | null;
+  resolution: string | null;
+  cpuName: string | null;
+  gpuName: string | null;
+  fpsAvg: number | null;
+  fpsMin: number | null;
+  fpsMax: number | null;
+  fpsLow1: number | null;
+  fpsLow01: number | null;
+  frametimeAvgMs: number | null;
+  cpuTempAvg: number | null;
+  cpuTempMax: number | null;
+  gpuTempAvg: number | null;
+  gpuTempMax: number | null;
+  cpuPowerAvg: number | null;
+  gpuPowerAvg: number | null;
+  vramMaxMb: number | null;
+  gameRamMaxMb: number | null;
+  sysRamMaxMb?: number | null;
+  samplesJson?: string | null;
+  videoPath?: string | null;
 }
 
 export interface RecorderCapabilities {
@@ -199,7 +245,10 @@ export interface ActiveSessionSnapshot {
   presentmonActive: boolean;
   liveFps: number | null;
   liveFpsLow1: number | null;
+  liveFpsLow01?: number | null;
   liveFrametimeMs: number | null;
+  liveGraphicsApi?: string | null;
+  benchmarkRemainingS?: number | null;
   liveSensors: SensorReading;
 }
 
@@ -222,6 +271,8 @@ export interface SessionRecord {
   gpuMax: number | null;
   cpuTempMax: number | null;
   gpuTempMax: number | null;
+  cpuPowerAvg: number | null;
+  gpuPowerAvg: number | null;
   ramMax: number | null;
   gameRamMax: number | null;
   vramMax: number | null;
@@ -236,10 +287,12 @@ export interface SampleRecord {
   cpuUsage: number | null;
   cpuTemp: number | null;
   cpuClockMhz: number | null;
+  cpuPowerW: number | null;
   cpuPerCoreUsage?: number[];
   gpuUsage: number | null;
   gpuTemp: number | null;
   gpuClockMhz: number | null;
+  gpuPowerW: number | null;
   vramUsedMb: number | null;
   ramUsedMb: number | null;
   gameRamUsedMb: number | null;
@@ -277,6 +330,8 @@ export interface PermissionStatus {
   sensorTaskInstalled: boolean;
   canInstallSensorService: boolean;
   sensorPipeActive: boolean;
+  sensorSidecarActive: boolean;
+  cpuSensorEnabled: boolean;
 }
 
 export interface OverlayConfig {
@@ -297,17 +352,26 @@ export interface OverlayConfig {
   showGpuTemp: boolean;
   showGpuVram: boolean;
   showGpuClock: boolean;
+  showGpuPower: boolean;
   showCpu: boolean;
   showCpuUsage: boolean;
   showCpuTemp: boolean;
   showCpuClock: boolean;
+  showCpuPower: boolean;
   showCpuCores: boolean;
   showRam: boolean;
   showRamGame: boolean;
   showRamSystem: boolean;
   showFps: boolean;
   showFpsLow1: boolean;
+  showFpsLow01: boolean;
   showFpsFrametime: boolean;
+  benchmarkDurationS: number;
+  recordBenchmarkVideo: boolean;
+  benchmarkVideoCodec: "h264" | "h265";
+  benchmarkVideoQuality: "compact" | "high" | "ultra";
+  benchmarkVideoFps: 30 | 60;
+  benchmarkVideoDir: string;
 }
 
 export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
@@ -328,17 +392,26 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   showGpuTemp: true,
   showGpuVram: true,
   showGpuClock: true,
+  showGpuPower: true,
   showCpu: true,
   showCpuUsage: true,
   showCpuTemp: true,
   showCpuClock: true,
+  showCpuPower: true,
   showCpuCores: false,
   showRam: true,
   showRamGame: true,
   showRamSystem: true,
   showFps: true,
   showFpsLow1: true,
+  showFpsLow01: true,
   showFpsFrametime: true,
+  benchmarkDurationS: 60,
+  recordBenchmarkVideo: false,
+  benchmarkVideoCodec: "h264",
+  benchmarkVideoQuality: "high",
+  benchmarkVideoFps: 60,
+  benchmarkVideoDir: "",
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -657,6 +730,98 @@ export async function showGameCelebration(gameId: string): Promise<void> {
 export async function setCelebrationPreview(enabled: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("set_celebration_preview", { enabled });
+}
+
+export async function listBenchmarks(limit = 100): Promise<BenchmarkRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<BenchmarkRecord[]>("list_benchmarks", { limit });
+}
+
+export async function deleteBenchmark(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("delete_benchmark", { id });
+}
+
+export async function exportCsvFile(
+  defaultFilename: string,
+  content: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    const blob = new Blob([content], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = defaultFilename;
+    a.click();
+    URL.revokeObjectURL(url);
+    return defaultFilename;
+  }
+  const destPath = await save({
+    defaultPath: defaultFilename,
+    filters: [{ name: "CSV File", extensions: ["csv"] }],
+  });
+  if (!destPath) return null;
+  const finalPath = destPath.toLowerCase().endsWith(".csv") ? destPath : `${destPath}.csv`;
+  await invoke<number>("save_csv_file", { destPath: finalPath, content });
+  return finalPath;
+}
+
+export async function exportPngFile(
+  defaultFilename: string,
+  base64Png: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    const a = document.createElement("a");
+    a.href = base64Png;
+    a.download = defaultFilename;
+    a.click();
+    return defaultFilename;
+  }
+  const destPath = await save({
+    defaultPath: defaultFilename,
+    filters: [{ name: "PNG Image", extensions: ["png"] }],
+  });
+  if (!destPath) return null;
+  const finalPath = destPath.toLowerCase().endsWith(".png") ? destPath : `${destPath}.png`;
+  await invoke<number>("save_png_file", { destPath: finalPath, base64Png });
+  return finalPath;
+}
+
+export async function fetchImageDataUrl(url: string): Promise<string | null> {
+  if (!url) return null;
+  if (url.startsWith("data:")) return url;
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string>("fetch_image_data_url", { url });
+  } catch {
+    return null;
+  }
+}
+
+export async function openBenchmarkVideo(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("open_benchmark_video", { path });
+}
+
+export async function revealBenchmarkVideo(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("reveal_benchmark_video", { path });
+}
+
+export async function pickVideoSaveDir(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    directory: true,
+    multiple: false,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function onBenchmarkCompleted(
+  cb: (rec: BenchmarkRecord) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<BenchmarkRecord>("benchmark-completed", (e) => cb(e.payload));
 }
 
 export async function getGlobalPlaytime(): Promise<[number, number]> {

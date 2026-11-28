@@ -3,14 +3,16 @@ import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
   Ban,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Download,
-  Gamepad2,
   HardDrive,
   Play,
   Star,
 } from "lucide-react";
 import {
+  exportCsvFile,
   formatBytes,
   formatPlaytime,
   GameRecord,
@@ -20,8 +22,10 @@ import {
   SampleRecord,
   SessionRecord,
 } from "../lib/tauri";
+import GameCoverArt from "./GameCoverArt";
 
 const FpsChart = lazy(() => import("./FpsChart"));
+const SESSIONS_PAGE_SIZE = 10;
 
 interface GameDetailProps {
   game: GameRecord;
@@ -46,16 +50,32 @@ function fmtNum(val: number | null | undefined, suffix = "", digits = 0): string
 export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameDetailProps) {
   const { t } = useTranslation();
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [historyPage, setHistoryPage] = useState(1);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [samples, setSamples] = useState<SampleRecord[]>([]);
   const [loadingSamples, setLoadingSamples] = useState(false);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    listGameSessions(game.id, 50).then((list) => {
+    setHistoryPage(1);
+    listGameSessions(game.id, 500).then((list) => {
       setSessions(list);
       setSelectedSessionId(list[0]?.id ?? null);
     });
   }, [game.id]);
+
+  const totalHistoryPages = Math.max(1, Math.ceil(sessions.length / SESSIONS_PAGE_SIZE));
+  const safeHistoryPage = Math.min(historyPage, totalHistoryPages);
+  const historyStartIdx = (safeHistoryPage - 1) * SESSIONS_PAGE_SIZE;
+  const pagedSessions = sessions.slice(historyStartIdx, historyStartIdx + SESSIONS_PAGE_SIZE);
+
+  function handleSelectSession(id: string) {
+    setSelectedSessionId(id);
+    const idx = sessions.findIndex((s) => s.id === id);
+    if (idx >= 0) {
+      setHistoryPage(Math.floor(idx / SESSIONS_PAGE_SIZE) + 1);
+    }
+  }
 
   useEffect(() => {
     if (!selectedSessionId) {
@@ -70,10 +90,10 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
 
   const selectedSession = sessions.find((s) => s.id === selectedSessionId) ?? null;
 
-  function handleExportCsv() {
+  async function handleExportCsv() {
     if (!selectedSession || samples.length === 0) return;
     const header =
-      "timestamp,fps,frametime_ms,cpu_usage,cpu_temp,cpu_clock_mhz,gpu_usage,gpu_temp,gpu_clock_mhz,vram_used_mb,game_ram_used_mb,system_ram_used_mb,is_afk";
+      "timestamp,fps,frametime_ms,cpu_usage,cpu_temp,cpu_clock_mhz,cpu_power_w,gpu_usage,gpu_temp,gpu_clock_mhz,gpu_power_w,vram_used_mb,game_ram_used_mb,system_ram_used_mb,is_afk";
     const rows = samples.map((s) =>
       [
         s.ts,
@@ -82,9 +102,11 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
         s.cpuUsage ?? "",
         s.cpuTemp ?? "",
         s.cpuClockMhz ?? "",
+        s.cpuPowerW ?? "",
         s.gpuUsage ?? "",
         s.gpuTemp ?? "",
         s.gpuClockMhz ?? "",
+        s.gpuPowerW ?? "",
         s.vramUsedMb ?? "",
         s.gameRamUsedMb ?? "",
         s.ramUsedMb ?? "",
@@ -92,90 +114,88 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
       ].join(","),
     );
     const csv = [header, ...rows].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
     const safeName = game.name.replace(/[^a-zA-Z0-9_-]/g, "_");
-    a.href = url;
-    a.download = `IGT_${safeName}_${selectedSession.startedAt.slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const saved = await exportCsvFile(
+      `IGT_${safeName}_${selectedSession.startedAt.slice(0, 10)}.csv`,
+      csv,
+    );
+    if (saved) {
+      setExportMsg(saved.split(/[\\/]/).pop() ?? saved);
+      setTimeout(() => setExportMsg(null), 3500);
+    }
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex items-start gap-4">
+    <div className="mx-auto max-w-[1400px] space-y-5">
+      {/* Game Header Deck */}
+      <div className="igt-panel flex flex-wrap items-center justify-between gap-4 p-4">
+        <div className="flex items-center gap-4">
           <button
+            type="button"
             onClick={onBack}
-            className="mt-1 rounded-lg border border-zinc-300 bg-white p-2 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
+            className="igt-btn-secondary !px-2.5"
             title={t("detail.back")}
+            aria-label={t("detail.back")}
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
 
-          {game.coverUrl ? (
-            <img
-              src={game.coverUrl}
-              alt={game.name}
-              className="h-16 w-28 shrink-0 rounded-lg object-cover bg-zinc-800"
-            />
-          ) : (
-            <div className="flex h-16 w-28 shrink-0 items-center justify-center rounded-lg bg-zinc-200 text-zinc-500 dark:bg-zinc-800">
-              <Gamepad2 className="h-7 w-7" />
-            </div>
-          )}
+          <GameCoverArt
+            name={game.name}
+            coverUrl={game.coverUrl}
+            source={game.source}
+            compact
+            className="h-16 w-28 shrink-0 rounded-lg border border-[var(--border-subtle)]"
+          />
 
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight">{game.name}</h1>
-            <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
-              <span className="rounded bg-zinc-200/80 px-2 py-0.5 font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+          <div className="min-w-0">
+            <h1 className="truncate text-xl font-semibold tracking-tight">{game.name}</h1>
+            <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">
+              <span className="igt-well px-2 py-0.5 font-medium text-[var(--ink-primary)]">
                 {STORE_LABELS[game.source] ?? game.source}
               </span>
-              <span className="inline-flex items-center gap-1">
-                <Clock className="h-3.5 w-3.5" />
+              <span className="inline-flex items-center gap-1 font-mono">
+                <Clock className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
                 {formatPlaytime(game.activePlaytimeS)}
               </span>
-              <span className="inline-flex items-center gap-1">
-                <HardDrive className="h-3.5 w-3.5" />
+              <span className="inline-flex items-center gap-1 font-mono">
+                <HardDrive className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
                 {formatBytes(game.installSize)}
               </span>
-              <span>
+              <span className="font-mono">
                 {sessions.length} {t("detail.sessionsLabel")}
               </span>
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {game.isInstalled && (
             <button
+              type="button"
               onClick={() => launchGame(game.id)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              className="igt-btn-primary"
             >
               <Play className="h-3.5 w-3.5" fill="currentColor" />
               {t("library.play")}
             </button>
           )}
           <button
+            type="button"
             onClick={() => onToggleFlag(game.id, "favorite")}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+            className={
               game.isFavorite
-                ? "border-amber-500/40 bg-amber-500/10 text-amber-500"
-                : "border-zinc-300 bg-white text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
-            }`}
+                ? "inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-500"
+                : "igt-btn-secondary"
+            }
           >
             <Star className="h-3.5 w-3.5" fill={game.isFavorite ? "currentColor" : "none"} />
             {t("dashboard.favorite")}
           </button>
           <button
+            type="button"
             onClick={() => onToggleFlag(game.id, "excluded")}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
-              game.isExcluded
-                ? "border-red-500/40 bg-red-500/10 text-red-500"
-                : "border-zinc-300 bg-white text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
-            }`}
+            className={game.isExcluded ? "igt-btn-danger" : "igt-btn-secondary"}
           >
             <Ban className="h-3.5 w-3.5" />
             {game.isExcluded ? t("library.excludedBadge") : t("library.exclude")}
@@ -183,22 +203,20 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
         </div>
       </div>
 
-      {/* Session Selector + Export CSV */}
+      {/* Session Selector + Chart + Asymmetric Telemetry Summary */}
       {sessions.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-300 py-14 text-center text-sm text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+        <div className="igt-panel border-dashed py-14 text-center text-sm text-[var(--ink-secondary)]">
           {t("detail.noSessions")}
         </div>
       ) : (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/60">
+          <div className="igt-panel flex flex-wrap items-center justify-between gap-3 px-4 py-3">
             <div className="flex flex-wrap items-center gap-3">
-              <label className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-                {t("detail.selectSession")}
-              </label>
+              <label className="igt-label">{t("detail.selectSession")}</label>
               <select
                 value={selectedSessionId ?? ""}
-                onChange={(e) => setSelectedSessionId(e.target.value)}
-                className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-800"
+                onChange={(e) => handleSelectSession(e.target.value)}
+                className="igt-select px-3 py-1.5 font-mono text-xs font-medium"
               >
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -209,31 +227,39 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
               </select>
             </div>
 
-            <button
-              onClick={handleExportCsv}
-              disabled={samples.length === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-            >
-              <Download className="h-3.5 w-3.5" />
-              {t("detail.exportCsv")}
-            </button>
+            <div className="flex items-center gap-2">
+              {exportMsg && (
+                <span className="text-[11px] font-medium text-[var(--accent-ink)]">
+                  {t("settings.saved")}: {exportMsg}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={samples.length === 0}
+                className="igt-btn-secondary"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {t("detail.exportCsv")}
+              </button>
+            </div>
           </div>
 
-          {/* Chart Card */}
-          <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
+          {/* Chart Deck */}
+          <div className="igt-panel p-5">
             {loadingSamples ? (
-              <div className="flex h-64 items-center justify-center text-xs text-zinc-500">
-                ...
+              <div className="flex h-64 items-center justify-center font-mono text-xs text-[var(--ink-muted)]">
+                Loading telemetry…
               </div>
             ) : samples.length === 0 ? (
-              <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-zinc-500 dark:text-zinc-400">
+              <div className="flex h-48 flex-col items-center justify-center text-center text-xs text-[var(--ink-secondary)]">
                 <p>{t("detail.noSamplesNotice")}</p>
               </div>
             ) : (
               <Suspense
                 fallback={
-                  <div className="flex h-64 items-center justify-center text-xs text-zinc-500">
-                    ...
+                  <div className="flex h-64 items-center justify-center font-mono text-xs text-[var(--ink-muted)]">
+                    Loading chart…
                   </div>
                 }
               >
@@ -242,104 +268,198 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
             )}
           </div>
 
-          {/* Razer Cortex-style 6 Telemetry Summary Cards */}
+          {/* Asymmetric Telemetry Summary Deck (Zero empty half-filled cards) */}
           {selectedSession && (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-              <TelemetryCard
-                title="FPS"
-                primary={fmtNum(selectedSession.fpsAvg)}
-                primarySub="AVG"
-                rows={[
-                  { label: "MAX", value: fmtNum(selectedSession.fpsMax) },
-                  { label: "MIN", value: fmtNum(selectedSession.fpsMin) },
-                  { label: "1% LOW", value: fmtNum(selectedSession.fpsLow1) },
-                  { label: "0.1% LOW", value: fmtNum(selectedSession.fpsLow01) },
-                ]}
-                accent
-              />
-              <TelemetryCard
-                title="CPU USAGE"
-                primary={fmtNum(selectedSession.cpuAvg, "%")}
-                primarySub="AVG"
-                rows={[{ label: "MAX", value: fmtNum(selectedSession.cpuMax, "%") }]}
-              />
-              <TelemetryCard
-                title="CPU TEMP"
-                primary={fmtNum(selectedSession.cpuTempMax, "°C")}
-                primarySub="MAX"
-                rows={[]}
-              />
-              <TelemetryCard
-                title="GPU USAGE"
-                primary={fmtNum(selectedSession.gpuAvg, "%")}
-                primarySub="AVG"
-                rows={[{ label: "MAX", value: fmtNum(selectedSession.gpuMax, "%") }]}
-              />
-              <TelemetryCard
-                title="GPU TEMP"
-                primary={fmtNum(selectedSession.gpuTempMax, "°C")}
-                primarySub="MAX"
-                rows={[]}
-              />
-              <TelemetryCard
-                title="MEMORY"
-                primary={
-                  selectedSession.vramMax != null
-                    ? `${Math.round(selectedSession.vramMax)} MB`
-                    : "--"
-                }
-                primarySub="VRAM MAX"
-                rows={[
-                  {
-                    label: "GAME RAM",
-                    value:
-                      selectedSession.gameRamMax != null
-                        ? `${Math.round(selectedSession.gameRamMax)} MB`
-                        : "--",
-                  },
-                  {
-                    label: "SYS RAM",
-                    value:
-                      selectedSession.ramMax != null
-                        ? `${(selectedSession.ramMax / 1024).toFixed(1)} GB`
-                        : "--",
-                  },
-                ]}
-              />
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              {/* Primary FPS Performance Module */}
+              <div className="igt-panel flex flex-col justify-between p-5 lg:col-span-4">
+                <div className="flex items-center justify-between">
+                  <span className="igt-label">FPS Performance</span>
+                  <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                    {selectedSession.resolution ?? "--"}
+                    {selectedSession.refreshHz ? ` · ${selectedSession.refreshHz}Hz` : ""}
+                  </span>
+                </div>
+
+                <div className="my-3 flex items-baseline gap-2">
+                  <span className="font-mono text-4xl font-semibold tracking-tight text-[var(--accent-ink)]">
+                    {fmtNum(selectedSession.fpsAvg)}
+                  </span>
+                  <span className="igt-label">AVG FPS</span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 border-t border-[var(--border-subtle)] pt-3">
+                  <MiniStat label="MAX" value={fmtNum(selectedSession.fpsMax)} />
+                  <MiniStat label="MIN" value={fmtNum(selectedSession.fpsMin)} />
+                  <MiniStat
+                    label="1% LOW"
+                    value={fmtNum(selectedSession.fpsLow1)}
+                    color="var(--signal-gpu)"
+                  />
+                  <MiniStat
+                    label="0.1% LOW"
+                    value={fmtNum(selectedSession.fpsLow01)}
+                    color="var(--signal-hot)"
+                  />
+                </div>
+              </div>
+
+              {/* Secondary Grouped Hardware Modules: CPU · GPU · Memory */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:col-span-8">
+                <ChannelCard
+                  title="CPU"
+                  color="var(--signal-cpu)"
+                  primary={fmtNum(selectedSession.cpuAvg, "%")}
+                  primarySub="AVG USAGE"
+                  rows={[
+                    { label: "MAX USAGE", value: fmtNum(selectedSession.cpuMax, "%") },
+                    { label: "TEMP MAX", value: fmtNum(selectedSession.cpuTempMax, "°C") },
+                    { label: "AVG POWER", value: fmtNum(selectedSession.cpuPowerAvg, "W") },
+                  ]}
+                />
+                <ChannelCard
+                  title="GPU"
+                  color="var(--signal-gpu)"
+                  primary={fmtNum(selectedSession.gpuAvg, "%")}
+                  primarySub="AVG USAGE"
+                  rows={[
+                    { label: "MAX USAGE", value: fmtNum(selectedSession.gpuMax, "%") },
+                    { label: "TEMP MAX", value: fmtNum(selectedSession.gpuTempMax, "°C") },
+                    { label: "AVG POWER", value: fmtNum(selectedSession.gpuPowerAvg, "W") },
+                  ]}
+                />
+                <ChannelCard
+                  title="MEMORY"
+                  color="var(--signal-vram)"
+                  primary={
+                    selectedSession.vramMax != null
+                      ? `${Math.round(selectedSession.vramMax)} MB`
+                      : "--"
+                  }
+                  primarySub="VRAM PEAK"
+                  rows={[
+                    {
+                      label: "GAME RAM",
+                      value:
+                        selectedSession.gameRamMax != null
+                          ? `${Math.round(selectedSession.gameRamMax)} MB`
+                          : "--",
+                    },
+                    {
+                      label: "SYS RAM",
+                      value:
+                        selectedSession.ramMax != null
+                          ? `${(selectedSession.ramMax / 1024).toFixed(1)} GB`
+                          : "--",
+                    },
+                    {
+                      label: "ACTIVE",
+                      value: formatPlaytime(selectedSession.activeS),
+                    },
+                  ]}
+                />
+              </div>
             </div>
           )}
 
-          {/* Session History Table */}
-          <div className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
-            <div className="mb-3 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-              {t("detail.sessionHistory")}
+          {/* Structured Session History Table with Pagination */}
+          <div className="igt-panel overflow-hidden">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3.5">
+              <span className="text-sm font-semibold">{t("detail.sessionHistory")}</span>
+              <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                {sessions.length} {t("detail.sessionsLabel")}
+              </span>
             </div>
-            <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
-              {sessions.map((s) => {
-                const isSelected = s.id === selectedSessionId;
-                return (
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-subtle)] bg-[var(--surface-well)] text-[11px] font-semibold text-[var(--ink-muted)]">
+                    <th className="py-2.5 pl-5 pr-3">Date</th>
+                    <th className="px-3 py-2.5 text-right">{t("dashboard.activeDuration")}</th>
+                    <th className="px-3 py-2.5 text-right">Performance</th>
+                    <th className="py-2.5 pl-3 pr-5 text-right">{t("system.display")}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {pagedSessions.map((s) => {
+                    const isSelected = s.id === selectedSessionId;
+                    return (
+                      <tr
+                        key={s.id}
+                        onClick={() => setSelectedSessionId(s.id)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? "bg-[var(--accent-soft)] text-[var(--ink-primary)]"
+                            : "hover:bg-[var(--surface-elevated)]"
+                        }`}
+                      >
+                        <td className="py-2.5 pl-5 pr-3 font-mono font-medium">
+                          {new Date(s.startedAt).toLocaleString()}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-semibold">
+                          {formatPlaytime(s.activeS)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono">
+                          <span
+                            className={
+                              s.fpsAvg != null
+                                ? "font-semibold text-[var(--accent-ink)]"
+                                : "text-[var(--ink-muted)]"
+                            }
+                          >
+                            {s.fpsAvg != null ? `${Math.round(s.fpsAvg)} FPS` : "-- FPS"}
+                          </span>
+                          {s.fpsLow1 != null && (
+                            <span className="ml-2 text-[var(--signal-gpu)]">
+                              1% {Math.round(s.fpsLow1)}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 pl-3 pr-5 text-right font-mono text-[var(--ink-secondary)]">
+                          {s.resolution ?? "--"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {totalHistoryPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-5 py-3 text-xs text-[var(--ink-secondary)]">
+                <span className="font-mono">
+                  {t("common.showingRange", {
+                    from: historyStartIdx + 1,
+                    to: Math.min(historyStartIdx + SESSIONS_PAGE_SIZE, sessions.length),
+                    total: sessions.length,
+                  })}
+                </span>
+                <div className="flex items-center gap-1.5">
                   <button
-                    key={s.id}
-                    onClick={() => setSelectedSessionId(s.id)}
-                    className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left text-xs transition-colors ${
-                      isSelected
-                        ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                        : "hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
-                    }`}
+                    type="button"
+                    disabled={safeHistoryPage <= 1}
+                    onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                    className="igt-btn-secondary !px-2.5 !py-1"
                   >
-                    <div className="font-medium">{new Date(s.startedAt).toLocaleString()}</div>
-                    <div className="flex items-center gap-4 font-mono">
-                      <span>{formatPlaytime(s.activeS)}</span>
-                      <span>
-                        {s.fpsAvg != null ? `${Math.round(s.fpsAvg)} FPS` : "-- FPS"}
-                        {s.fpsLow1 != null ? ` · 1% ${Math.round(s.fpsLow1)}` : ""}
-                      </span>
-                      <span className="text-zinc-400">{s.resolution ?? "--"}</span>
-                    </div>
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    {t("common.prev")}
                   </button>
-                );
-              })}
-            </div>
+                  <span className="px-2 font-mono text-[11px] font-semibold">
+                    {t("common.pageOf", { page: safeHistoryPage, total: totalHistoryPages })}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeHistoryPage >= totalHistoryPages}
+                    onClick={() => setHistoryPage((p) => Math.min(totalHistoryPages, p + 1))}
+                    className="igt-btn-secondary !px-2.5 !py-1"
+                  >
+                    {t("common.next")}
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </>
       )}
@@ -347,44 +467,54 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
   );
 }
 
-function TelemetryCard({
+function MiniStat({ label, value, color }: { label: string; value: string; color?: string }) {
+  return (
+    <div className="igt-well flex items-center justify-between px-2.5 py-1.5 font-mono text-xs">
+      <span className="text-[10px] font-medium text-[var(--ink-muted)]">{label}</span>
+      <span className="font-semibold" style={color ? { color } : undefined}>
+        {value}
+      </span>
+    </div>
+  );
+}
+
+function ChannelCard({
   title,
+  color,
   primary,
   primarySub,
   rows,
-  accent,
 }: {
   title: string;
+  color: string;
   primary: string;
   primarySub: string;
   rows: { label: string; value: string }[];
-  accent?: boolean;
 }) {
   return (
-    <div className="flex flex-col rounded-xl border border-zinc-200 bg-white p-4 text-center dark:border-zinc-800 dark:bg-zinc-900/60">
-      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-        {title}
+    <div className="igt-panel flex flex-col justify-between p-4">
+      <div className="flex items-center gap-2">
+        <span className="h-2 w-2 rounded-full" style={{ backgroundColor: color }} />
+        <span className="igt-label">{title}</span>
       </div>
-      <div className="flex flex-1 flex-col justify-center py-3">
-        <div
-          className={`font-mono text-2xl font-bold ${
-            accent ? "text-emerald-500" : "text-zinc-900 dark:text-zinc-100"
-          }`}
-        >
+
+      <div className="my-3">
+        <div className="font-mono text-2xl font-semibold tracking-tight text-[var(--ink-primary)]">
           {primary}
         </div>
-        <div className="text-[10px] text-zinc-400">{primarySub}</div>
-      </div>
-      {rows.length > 0 && (
-        <div className="space-y-1 border-t border-zinc-100 pt-2 text-[11px] dark:border-zinc-800">
-          {rows.map((r) => (
-            <div key={r.label} className="flex justify-between font-mono">
-              <span className="text-zinc-400">{r.label}</span>
-              <span className="font-semibold">{r.value}</span>
-            </div>
-          ))}
+        <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--ink-muted)]">
+          {primarySub}
         </div>
-      )}
+      </div>
+
+      <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+        {rows.map((r) => (
+          <div key={r.label} className="flex items-center justify-between font-mono text-[11px]">
+            <span className="text-[var(--ink-muted)]">{r.label}</span>
+            <span className="font-semibold text-[var(--ink-primary)]">{r.value}</span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
