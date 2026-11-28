@@ -14,8 +14,10 @@ pub struct OverlayFrame {
     pub game_name: String,
     pub fps: Option<f64>,
     pub fps_low1: Option<f64>,
+    pub fps_low01: Option<f64>,
     pub frametime_ms: Option<f64>,
     pub graphics_api: Option<String>,
+    pub benchmark_remaining_s: Option<i64>,
     pub frametime_history: Vec<f64>,
     pub sensors: SensorReading,
     pub today_s: i64,
@@ -25,6 +27,10 @@ pub struct OverlayFrame {
     pub target_rect: Option<(i32, i32, i32, i32)>,
     /// Raw HWND of the active game window for smooth 60 Hz position tracking without repainting.
     pub target_hwnd: Option<isize>,
+    /// True when rendered via Settings -> Preview Overlay.
+    pub is_preview: bool,
+    /// Monotonic preview tick counter used for subtle live status dot pulse.
+    pub preview_phase: u32,
 }
 
 #[cfg(windows)]
@@ -319,10 +325,12 @@ mod win32_impl {
                 x: rc.right,
                 y: rc.bottom,
             };
-            if ClientToScreen(hwnd, &mut tl).as_bool() && ClientToScreen(hwnd, &mut br).as_bool() {
-                if br.x - tl.x >= 200 && br.y - tl.y >= 150 {
-                    return Some((tl.x, tl.y, br.x, br.y));
-                }
+            if ClientToScreen(hwnd, &mut tl).as_bool()
+                && ClientToScreen(hwnd, &mut br).as_bool()
+                && br.x - tl.x >= 200
+                && br.y - tl.y >= 150
+            {
+                return Some((tl.x, tl.y, br.x, br.y));
             }
         }
         None
@@ -349,15 +357,27 @@ mod win32_impl {
     }
 
     #[derive(Clone)]
-    struct TextSpan {
-        text: String,
-        rgb: (u8, u8, u8),
+    pub(super) struct TextSpan {
+        pub(super) text: String,
+        pub(super) rgb: (u8, u8, u8),
+        pub(super) bold: bool,
     }
 
-    struct HudRow {
-        label: String,
-        label_rgb: (u8, u8, u8),
-        spans: Vec<TextSpan>,
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum RowKind {
+        BenchmarkRec,
+        Hardware,
+        FpsHero,
+        Playtime,
+    }
+
+    pub(super) struct HudRow {
+        pub(super) label: String,
+        pub(super) label_rgb: (u8, u8, u8),
+        pub(super) spans: Vec<TextSpan>,
+        pub(super) kind: RowKind,
+        pub(super) separator_before: bool,
+        pub(super) dot_rgb: Option<(u8, u8, u8)>,
     }
 
     fn fmt_playtime(secs: i64) -> String {
@@ -372,21 +392,56 @@ mod win32_impl {
         }
     }
 
-    fn build_rows(frame: &OverlayFrame) -> Vec<HudRow> {
+    fn span(text: String, rgb: (u8, u8, u8)) -> TextSpan {
+        TextSpan {
+            text,
+            rgb,
+            bold: false,
+        }
+    }
+
+    fn span_bold(text: String, rgb: (u8, u8, u8)) -> TextSpan {
+        TextSpan {
+            text,
+            rgb,
+            bold: true,
+        }
+    }
+
+    pub(super) fn build_rows(frame: &OverlayFrame) -> Vec<HudRow> {
         let cfg = &frame.config;
         let hw = &frame.hw;
         let s = &frame.sensors;
-        let mut rows = Vec::new();
+        let mut rows: Vec<HudRow> = Vec::new();
 
-        // Colors matching OverlayView.tsx Tailwind palette
-        const CYAN: (u8, u8, u8) = (56, 189, 248);
-        const EMERALD: (u8, u8, u8) = (52, 211, 153);
-        const PURPLE: (u8, u8, u8) = (192, 132, 252);
-        const AMBER: (u8, u8, u8) = (251, 191, 36);
-        const WHITE: (u8, u8, u8) = (244, 244, 245);
-        const ZINC: (u8, u8, u8) = (161, 161, 170);
-        const ORANGE: (u8, u8, u8) = (251, 146, 60);
-        const RED: (u8, u8, u8) = (248, 113, 113);
+        // Precision Telemetry Instrument palette aligned with IGT Carbon Graphite tokens
+        const SKY: (u8, u8, u8) = (56, 189, 248);       // CPU channel & Graphics API
+        const AMBER: (u8, u8, u8) = (245, 158, 11);     // GPU channel & 1% Low
+        const AMBER_SOFT: (u8, u8, u8) = (251, 191, 36);// Power Watts
+        const VIOLET: (u8, u8, u8) = (167, 139, 250);   // RAM channel
+        const EMERALD: (u8, u8, u8) = (52, 211, 153);   // Primary FPS hero signal
+        const INK_PRIMARY: (u8, u8, u8) = (241, 245, 249);
+        const INK_MUTED: (u8, u8, u8) = (148, 163, 184);
+        const ORANGE: (u8, u8, u8) = (251, 146, 60);    // 0.1% Low & warm temp
+        const RED: (u8, u8, u8) = (248, 113, 113);      // Critical temp & REC
+
+        // 0. Active Benchmark Recorder banner (if Ctrl+Shift+B is recording)
+        if let Some(rem) = frame.benchmark_remaining_s {
+            rows.push(HudRow {
+                label: "BENCH".to_string(),
+                label_rgb: RED,
+                spans: vec![
+                    span_bold(format!("REC {}s", rem), AMBER_SOFT),
+                    span("(Ctrl+Shift+B)".to_string(), INK_MUTED),
+                ],
+                kind: RowKind::BenchmarkRec,
+                separator_before: false,
+                dot_rgb: Some(RED),
+            });
+        }
+
+        let mut has_hw_rows = false;
+        let had_bench = !rows.is_empty();
 
         // 1. CPU row
         if cfg.show_cpu {
@@ -401,7 +456,7 @@ mod win32_impl {
                     .cpu_usage
                     .map(|v| format!("{}%", v.round() as i64))
                     .unwrap_or_else(|| "--%".to_string());
-                spans.push(TextSpan { text: txt, rgb: WHITE });
+                spans.push(span(txt, INK_PRIMARY));
             }
             if cfg.show_cpu_temp {
                 if let Some(t) = s.cpu_temp {
@@ -410,33 +465,37 @@ mod win32_impl {
                     } else if t >= 75.0 {
                         ORANGE
                     } else {
-                        WHITE
+                        INK_PRIMARY
                     };
-                    spans.push(TextSpan {
-                        text: format!("{}°C", t.round() as i64),
-                        rgb,
-                    });
+                    spans.push(span(format!("{}°C", t.round() as i64), rgb));
                 }
             }
             if cfg.show_cpu_clock {
                 if let Some(clk) = s.cpu_clock_mhz {
-                    spans.push(TextSpan {
-                        text: format!("{}MHz", clk.round() as i64),
-                        rgb: ZINC,
-                    });
+                    spans.push(span(format!("{}MHz", clk.round() as i64), INK_MUTED));
+                }
+            }
+            if cfg.show_cpu_power {
+                if let Some(w) = s.cpu_power_w {
+                    if w >= 0.5 {
+                        spans.push(span(format!("{}W", w.round() as i64), AMBER_SOFT));
+                    }
                 }
             }
             if !spans.is_empty() {
                 rows.push(HudRow {
                     label,
-                    label_rgb: CYAN,
+                    label_rgb: SKY,
                     spans,
+                    kind: RowKind::Hardware,
+                    separator_before: had_bench && !has_hw_rows,
+                    dot_rgb: None,
                 });
+                has_hw_rows = true;
             }
         }
 
         // 1b. Optional CPU Per-Core rows grouped by physical core topology
-        //     e.g. 2C/4T -> "C1: 50/53%  C2: 56/59%", hybrid 4C/6T -> "C1: 50/53%  C2: 56/59%  C3: 53%  C4: 59%"
         if cfg.show_cpu && cfg.show_cpu_cores && !s.cpu_per_core_usage.is_empty() {
             let cores_label = format!("Cores ({}C/{}T)", hw.cpu_cores, hw.cpu_threads);
             let entries = format_physical_core_entries(
@@ -452,14 +511,11 @@ mod win32_impl {
                     let rgb = if *max_pct >= 90 {
                         RED
                     } else if *max_pct >= 70 {
-                        AMBER
+                        AMBER_SOFT
                     } else {
-                        WHITE
+                        INK_PRIMARY
                     };
-                    spans.push(TextSpan {
-                        text: text.clone(),
-                        rgb,
-                    });
+                    spans.push(span(text.clone(), rgb));
                 }
                 rows.push(HudRow {
                     label: if chunk_idx == 0 {
@@ -467,9 +523,13 @@ mod win32_impl {
                     } else {
                         String::new()
                     },
-                    label_rgb: CYAN,
+                    label_rgb: SKY,
                     spans,
+                    kind: RowKind::Hardware,
+                    separator_before: had_bench && !has_hw_rows && chunk_idx == 0,
+                    dot_rgb: None,
                 });
+                has_hw_rows = true;
             }
         }
 
@@ -486,7 +546,7 @@ mod win32_impl {
                     .gpu_usage
                     .map(|v| format!("{}%", v.round() as i64))
                     .unwrap_or_else(|| "--%".to_string());
-                spans.push(TextSpan { text: txt, rgb: WHITE });
+                spans.push(span(txt, INK_PRIMARY));
             }
             if cfg.show_gpu_temp {
                 if let Some(t) = s.gpu_temp {
@@ -495,116 +555,130 @@ mod win32_impl {
                     } else if t >= 74.0 {
                         ORANGE
                     } else {
-                        WHITE
+                        INK_PRIMARY
                     };
-                    spans.push(TextSpan {
-                        text: format!("{}°C", t.round() as i64),
-                        rgb,
-                    });
+                    spans.push(span(format!("{}°C", t.round() as i64), rgb));
                 }
             }
             if cfg.show_gpu_vram {
                 if let Some(vram) = s.vram_used_mb {
-                    spans.push(TextSpan {
-                        text: format!("{}MB", vram.round() as i64),
-                        rgb: WHITE,
-                    });
+                    let used = vram.round() as i64;
+                    let vram_txt = if hw.primary_gpu_vram_mb >= 512
+                        && (used as f64) <= (hw.primary_gpu_vram_mb as f64) * 1.15
+                    {
+                        format!("{}/{}MB", used, hw.primary_gpu_vram_mb)
+                    } else {
+                        format!("{}MB", used)
+                    };
+                    spans.push(span(vram_txt, INK_PRIMARY));
                 }
             }
             if cfg.show_gpu_clock {
                 if let Some(clk) = s.gpu_clock_mhz {
-                    spans.push(TextSpan {
-                        text: format!("{}MHz", clk.round() as i64),
-                        rgb: ZINC,
-                    });
+                    spans.push(span(format!("{}MHz", clk.round() as i64), INK_MUTED));
+                }
+            }
+            if cfg.show_gpu_power {
+                if let Some(w) = s.gpu_power_w {
+                    if w >= 0.5 {
+                        spans.push(span(format!("{}W", w.round() as i64), AMBER_SOFT));
+                    }
                 }
             }
             if !spans.is_empty() {
                 rows.push(HudRow {
                     label,
-                    label_rgb: EMERALD,
+                    label_rgb: AMBER,
                     spans,
+                    kind: RowKind::Hardware,
+                    separator_before: had_bench && !has_hw_rows,
+                    dot_rgb: None,
                 });
+                has_hw_rows = true;
             }
         }
 
-        // 3. RAM row (Option A: `1255MB (12.4/32GB)`)
+        // 3. RAM row (`1255MB (12.4/32GB)`)
         if cfg.show_ram && (cfg.show_ram_game || cfg.show_ram_system) {
             let total_gb = (hw.ram_total_mb as f64 / 1024.0).round() as i64;
             let mut spans = Vec::new();
             if cfg.show_ram_game {
                 if let Some(g_mb) = s.game_ram_used_mb {
-                    spans.push(TextSpan {
-                        text: format!("{}MB", g_mb.round() as i64),
-                        rgb: WHITE,
-                    });
+                    spans.push(span(format!("{}MB", g_mb.round() as i64), INK_PRIMARY));
                 }
             }
             if cfg.show_ram_system {
                 if let Some(sys_mb) = s.ram_used_mb {
                     let sys_gb = sys_mb / 1024.0;
-                    let txt = if cfg.show_ram_game && s.game_ram_used_mb.is_some() {
+                    let has_game = cfg.show_ram_game && s.game_ram_used_mb.is_some();
+                    let txt = if has_game {
                         format!("({:.1}/{}GB)", sys_gb, total_gb)
                     } else {
                         format!("{:.1}/{}GB", sys_gb, total_gb)
                     };
-                    spans.push(TextSpan {
-                        text: txt,
-                        rgb: if cfg.show_ram_game && s.game_ram_used_mb.is_some() {
-                            ZINC
-                        } else {
-                            WHITE
-                        },
-                    });
+                    spans.push(span(txt, if has_game { INK_MUTED } else { INK_PRIMARY }));
                 }
             }
             if !spans.is_empty() {
                 rows.push(HudRow {
                     label: hw.ram_short_label.clone(),
-                    label_rgb: PURPLE,
+                    label_rgb: VIOLET,
                     spans,
+                    kind: RowKind::Hardware,
+                    separator_before: had_bench && !has_hw_rows,
+                    dot_rgb: None,
                 });
+                has_hw_rows = true;
             }
         }
 
-        // 4. FPS row (`D3D12  90 FPS  43(1%)  11.1ms`)
+        let mut inserted_perf_divider = false;
+
+        // 4. FPS hero row (`D3D12  90 FPS  74(1%)  61(0.1%)  11.1ms`)
         if cfg.show_fps {
             let mut spans = Vec::new();
             if let Some(ref api) = frame.graphics_api {
-                spans.push(TextSpan {
-                    text: api.clone(),
-                    rgb: CYAN,
-                });
+                spans.push(span_bold(api.clone(), SKY));
             }
             let fps_txt = frame
                 .fps
                 .map(|v| format!("{} FPS", v.round() as i64))
                 .unwrap_or_else(|| "-- FPS".to_string());
-            spans.push(TextSpan {
-                text: fps_txt,
-                rgb: EMERALD,
-            });
+            spans.push(span_bold(fps_txt, EMERALD));
             if cfg.show_fps_low1 {
                 if let Some(low1) = frame.fps_low1 {
-                    spans.push(TextSpan {
-                        text: format!("{}(1%)", low1.round() as i64),
-                        rgb: AMBER,
-                    });
+                    spans.push(span(format!("{}(1%)", low1.round() as i64), AMBER_SOFT));
+                }
+            }
+            if cfg.show_fps_low01 {
+                if let Some(low01) = frame.fps_low01 {
+                    spans.push(span(format!("{}(0.1%)", low01.round() as i64), ORANGE));
                 }
             }
             if cfg.show_fps_frametime {
                 if let Some(ft) = frame.frametime_ms {
-                    spans.push(TextSpan {
-                        text: format!("{:.1}ms", ft),
-                        rgb: ZINC,
-                    });
+                    spans.push(span(format!("{:.1}ms", ft), INK_MUTED));
                 }
             }
+            let live_dot = if frame.is_preview {
+                // Subtle alternating emerald brightness on each 1s preview tick
+                Some(if frame.preview_phase.is_multiple_of(2) {
+                    EMERALD
+                } else {
+                    (110, 231, 183)
+                })
+            } else {
+                None
+            };
             rows.push(HudRow {
                 label: frame.game_name.clone(),
-                label_rgb: AMBER,
+                label_rgb: INK_PRIMARY,
                 spans,
+                kind: RowKind::FpsHero,
+                separator_before: has_hw_rows || had_bench,
+                dot_rgb: live_dot,
             });
+            inserted_perf_divider = true;
         }
 
         // 5. Playtime rows
@@ -613,21 +687,22 @@ mod win32_impl {
         if show_today {
             rows.push(HudRow {
                 label: "Today".to_string(),
-                label_rgb: ZINC,
-                spans: vec![TextSpan {
-                    text: fmt_playtime(frame.today_s),
-                    rgb: WHITE,
-                }],
+                label_rgb: INK_MUTED,
+                spans: vec![span(fmt_playtime(frame.today_s), INK_PRIMARY)],
+                kind: RowKind::Playtime,
+                separator_before: !inserted_perf_divider && (has_hw_rows || had_bench),
+                dot_rgb: None,
             });
+            inserted_perf_divider = true;
         }
         if show_all {
             rows.push(HudRow {
                 label: "All Time".to_string(),
-                label_rgb: ZINC,
-                spans: vec![TextSpan {
-                    text: fmt_playtime(frame.all_time_s),
-                    rgb: WHITE,
-                }],
+                label_rgb: INK_MUTED,
+                spans: vec![span(fmt_playtime(frame.all_time_s), INK_PRIMARY)],
+                kind: RowKind::Playtime,
+                separator_before: !inserted_perf_divider && (has_hw_rows || had_bench),
+                dot_rgb: None,
             });
         }
 
@@ -635,6 +710,7 @@ mod win32_impl {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn blend_pixel(buf: &mut [u32], w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
         if x < 0 || y < 0 || x >= w || y >= h || a == 0 {
             return;
@@ -660,65 +736,350 @@ mod win32_impl {
         buf[idx] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
     }
 
-    fn fill_rounded_rect(buf: &mut [u32], w: i32, h: i32, radius: i32) {
-        let rad = radius.max(1) as f32;
-        for y in 0..h {
-            for x in 0..w {
-                let dx = if x < radius {
-                    rad - (x as f32 + 0.5)
-                } else if x >= w - radius {
-                    (x as f32 + 0.5) - (w - radius) as f32
-                } else {
-                    0.0
-                };
-                let dy = if y < radius {
-                    rad - (y as f32 + 0.5)
-                } else if y >= h - radius {
-                    (y as f32 + 0.5) - (h - radius) as f32
-                } else {
-                    0.0
-                };
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist <= rad {
-                    // Subtle 1px light border at the outer edge
-                    let is_border = x == 0
-                        || y == 0
-                        || x == w - 1
-                        || y == h - 1
-                        || (dx > 0.0 && dy > 0.0 && dist >= rad - 1.2);
-                    if is_border {
-                        blend_pixel(buf, w, h, x, y, 255, 255, 255, 34);
-                    } else {
-                        blend_pixel(buf, w, h, x, y, 10, 10, 14, 206);
-                    }
+    #[inline]
+    fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, rw: f32, rh: f32, rad: f32) -> f32 {
+        let half_w = rw * 0.5;
+        let half_h = rh * 0.5;
+        let r = rad.min(half_w).min(half_h);
+        let cx = x0 + half_w;
+        let cy = y0 + half_h;
+        let qx = (px - cx).abs() - (half_w - r);
+        let qy = (py - cy).abs() - (half_h - r);
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    }
+
+    /// Renders a smooth SDF anti-aliased Carbon Graphite telemetry card with soft outer drop-shadow,
+    /// subtle vertical graphite gradient, crisp hairline perimeter border, and top inner highlight sheen.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_telemetry_card(
+        buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        x0: i32,
+        y0: i32,
+        card_w: i32,
+        card_h: i32,
+        radius: f32,
+    ) {
+        let fx0 = x0 as f32;
+        let fy0 = y0 as f32;
+        let fw = card_w as f32;
+        let fh = card_h as f32;
+
+        // 1. Soft ambient drop-shadow cast beneath the card
+        let sh_spread = 5.5_f32;
+        let sy_start = (y0 - 2).max(0);
+        let sy_end = (y0 + card_h + 7).min(buf_h);
+        let sx_start = (x0 - 5).max(0);
+        let sx_end = (x0 + card_w + 5).min(buf_w);
+        for y in sy_start..sy_end {
+            let py = y as f32 + 0.5;
+            for x in sx_start..sx_end {
+                let px = x as f32 + 0.5;
+                let sd_card = rounded_rect_sdf(px, py, fx0, fy0, fw, fh, radius);
+                if sd_card <= -0.5 {
+                    continue;
+                }
+                let sd_sh = rounded_rect_sdf(px, py - 2.0, fx0, fy0, fw, fh, radius + 1.0);
+                if sd_sh < sh_spread {
+                    let t = (1.0 - (sd_sh.max(0.0) / sh_spread)).clamp(0.0, 1.0);
+                    let a = (t * t * 92.0) as u8;
+                    blend_pixel(buf, buf_w, buf_h, x, y, 2, 4, 8, a);
+                }
+            }
+        }
+
+        // 2. Main Carbon Graphite gradient body + top sheen + hairline border
+        let y_start = y0.max(0);
+        let y_end = (y0 + card_h).min(buf_h);
+        let x_start = x0.max(0);
+        let x_end = (x0 + card_w).min(buf_w);
+        for y in y_start..y_end {
+            let py = y as f32 + 0.5;
+            let ty = ((py - fy0) / fh).clamp(0.0, 1.0);
+            // Carbon Graphite gradient: #121721 -> #0B0F16
+            let bg_r = (18.0 * (1.0 - ty) + 11.0 * ty).round() as u8;
+            let bg_g = (23.0 * (1.0 - ty) + 15.0 * ty).round() as u8;
+            let bg_b = (33.0 * (1.0 - ty) + 22.0 * ty).round() as u8;
+
+            for x in x_start..x_end {
+                let px = x as f32 + 0.5;
+                let d = rounded_rect_sdf(px, py, fx0, fy0, fw, fh, radius);
+                if d > 0.75 {
+                    continue;
+                }
+                let cov = (0.75 - d).clamp(0.0, 1.0);
+                let fill_a = (228.0 * cov).round() as u8;
+                blend_pixel(buf, buf_w, buf_h, x, y, bg_r, bg_g, bg_b, fill_a);
+
+                // Subtle 1px top inner specular highlight sheen
+                if d <= -0.9 && (py - fy0) >= 1.0 && (py - fy0) < 2.2 {
+                    let edge_fade = ((px - fx0).min(fx0 + fw - px) / 14.0).clamp(0.0, 1.0);
+                    let sheen_a = (22.0 * edge_fade * cov).round() as u8;
+                    blend_pixel(buf, buf_w, buf_h, x, y, 241, 245, 249, sheen_a);
+                }
+
+                // Crisp 1px anti-aliased perimeter hairline border
+                if d > -1.25 {
+                    let inner_cov = (d + 1.25).clamp(0.0, 1.0);
+                    let border_a = (38.0 * cov * inner_cov).round() as u8;
+                    blend_pixel(buf, buf_w, buf_h, x, y, 226, 232, 240, border_a);
                 }
             }
         }
     }
 
-    fn draw_line(buf: &mut [u32], w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32, rgb: (u8, u8, u8), a: u8) {
-        let mut x0 = x0;
-        let mut y0 = y0;
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
-            blend_pixel(buf, w, h, x0, y0, rgb.0, rgb.1, rgb.2, a);
-            blend_pixel(buf, w, h, x0, y0 + 1, rgb.0, rgb.1, rgb.2, a / 2);
-            if x0 == x1 && y0 == y1 {
-                break;
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rounded_box(
+        buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        x0: i32,
+        y0: i32,
+        rw: i32,
+        rh: i32,
+        radius: f32,
+        fill_rgba: (u8, u8, u8, u8),
+        border_rgba: (u8, u8, u8, u8),
+    ) {
+        let fx0 = x0 as f32;
+        let fy0 = y0 as f32;
+        let fw = rw as f32;
+        let fh = rh as f32;
+        for y in y0.max(0)..(y0 + rh).min(buf_h) {
+            let py = y as f32 + 0.5;
+            for x in x0.max(0)..(x0 + rw).min(buf_w) {
+                let px = x as f32 + 0.5;
+                let d = rounded_rect_sdf(px, py, fx0, fy0, fw, fh, radius);
+                if d > 0.75 {
+                    continue;
+                }
+                let cov = (0.75 - d).clamp(0.0, 1.0);
+                if fill_rgba.3 > 0 {
+                    blend_pixel(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        x,
+                        y,
+                        fill_rgba.0,
+                        fill_rgba.1,
+                        fill_rgba.2,
+                        (fill_rgba.3 as f32 * cov).round() as u8,
+                    );
+                }
+                if border_rgba.3 > 0 && d > -1.15 {
+                    let inner_cov = (d + 1.15).clamp(0.0, 1.0);
+                    blend_pixel(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        x,
+                        y,
+                        border_rgba.0,
+                        border_rgba.1,
+                        border_rgba.2,
+                        (border_rgba.3 as f32 * cov * inner_cov).round() as u8,
+                    );
+                }
             }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x0 += sx;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_circle_aa(
+        buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        rgb: (u8, u8, u8),
+        alpha: u8,
+    ) {
+        let ir = (radius + 1.5).ceil() as i32;
+        let ix = cx.round() as i32;
+        let iy = cy.round() as i32;
+        for dy in -ir..=ir {
+            for dx in -ir..=ir {
+                let px = (ix + dx) as f32 + 0.5;
+                let py = (iy + dy) as f32 + 0.5;
+                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                let cov = (radius + 0.65 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_pixel(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        ix + dx,
+                        iy + dy,
+                        rgb.0,
+                        rgb.1,
+                        rgb.2,
+                        (alpha as f32 * cov).round() as u8,
+                    );
+                }
             }
-            if e2 <= dx {
-                err += dx;
-                y0 += sy;
+        }
+    }
+
+    /// Smooth distance-to-segment anti-aliased line drawer for razor-sharp frametime waveforms.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_aa_segment(
+        buf: &mut [u32],
+        w: i32,
+        h: i32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        rgb: (u8, u8, u8),
+        alpha: u8,
+    ) {
+        let min_x = (x0.min(x1) - thickness - 1.5).floor() as i32;
+        let max_x = (x0.max(x1) + thickness + 1.5).ceil() as i32;
+        let min_y = (y0.min(y1) - thickness - 1.5).floor() as i32;
+        let max_y = (y0.max(y1) + thickness + 1.5).ceil() as i32;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = vx * vx + vy * vy;
+        let half_t = thickness * 0.5;
+
+        for py in min_y.max(0)..=max_y.min(h - 1) {
+            let fy = py as f32 + 0.5;
+            for px in min_x.max(0)..=max_x.min(w - 1) {
+                let fx = px as f32 + 0.5;
+                let t = if len_sq > 0.0001 {
+                    (((fx - x0) * vx + (fy - y0) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = x0 + vx * t;
+                let cy = y0 + vy * t;
+                let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+                let cov = (half_t + 0.85 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_pixel(
+                        buf,
+                        w,
+                        h,
+                        px,
+                        py,
+                        rgb.0,
+                        rgb.1,
+                        rgb.2,
+                        (alpha as f32 * cov).round() as u8,
+                    );
+                }
             }
+        }
+    }
+
+    #[inline]
+    fn frametime_color(ft_ms: f64) -> (u8, u8, u8) {
+        if ft_ms >= 30.0 {
+            (248, 113, 113) // Red stutter
+        } else if ft_ms >= 18.0 {
+            (245, 158, 11) // Amber spike
+        } else {
+            (52, 211, 153) // Emerald smooth
+        }
+    }
+
+    /// Renders a recessed precision oscilloscope frametime mini-graph with 16.7ms (60 FPS)
+    /// dashed reference guide, continuous smooth vertical gradient fill, AA waveform, & live tip dot.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_frametime_graph(
+        buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        gx: i32,
+        gy: i32,
+        gw: i32,
+        gh: i32,
+        pts: &[f64],
+        has_card_bg: bool,
+    ) {
+        if pts.len() < 2 || gw < 16 || gh < 12 {
+            return;
+        }
+
+        // 1. Recessed rounded graph well
+        let well_fill = if has_card_bg {
+            (7, 10, 16, 198)
+        } else {
+            (7, 10, 16, 158)
+        };
+        let well_border = if has_card_bg {
+            (226, 232, 240, 26)
+        } else {
+            (255, 255, 255, 42)
+        };
+        fill_rounded_box(buf, buf_w, buf_h, gx, gy, gw, gh, 6.0, well_fill, well_border);
+
+        let ix0 = gx + 4;
+        let ix1 = gx + gw - 4;
+        let iy0 = gy + 4;
+        let iy1 = gy + gh - 3;
+        let iw = (ix1 - ix0).max(1) as f32;
+        let ih = (iy1 - iy0).max(1) as f32;
+
+        let max_ft = pts.iter().copied().fold(28.0_f64, f64::max).min(80.0);
+        let map_y = |ft: f64| -> f32 {
+            let norm = (ft.clamp(0.0, max_ft) / max_ft) as f32;
+            iy1 as f32 - norm * ih
+        };
+
+        // 2. Subtle dashed 16.7ms (60 FPS) horizontal reference guide line
+        let y_60 = map_y(16.67).round() as i32;
+        if y_60 > iy0 + 1 && y_60 < iy1 - 1 {
+            for x in ix0..=ix1 {
+                if ((x - ix0) / 4) % 2 == 0 {
+                    blend_pixel(buf, buf_w, buf_h, x, y_60, 148, 163, 184, 54);
+                }
+            }
+        }
+
+        // 3. Continuous interpolated vertical gradient fill (zero comb striping)
+        let n = pts.len();
+        for x in ix0..=ix1 {
+            let u = ((x - ix0) as f32 / iw).clamp(0.0, 1.0) * (n - 1) as f32;
+            let idx0 = (u.floor() as usize).min(n - 1);
+            let idx1 = (idx0 + 1).min(n - 1);
+            let frac = (u - idx0 as f32) as f64;
+            let ft = pts[idx0] * (1.0 - frac) + pts[idx1] * frac;
+            let y_top = map_y(ft);
+            let rgb = frametime_color(ft);
+
+            let start_y = (y_top.ceil() as i32).clamp(iy0, iy1);
+            let span = (iy1 - start_y).max(1) as f32;
+            for y in start_y..=iy1 {
+                let t = 1.0 - ((y - start_y) as f32 / span);
+                let a = (6.0 + t * t * 62.0).round() as u8;
+                blend_pixel(buf, buf_w, buf_h, x, y, rgb.0, rgb.1, rgb.2, a);
+            }
+        }
+
+        // 4. Anti-aliased polyline segments colored by local frametime health
+        let mut prev_pt: Option<(f32, f32, f64)> = None;
+        for (i, &ft) in pts.iter().enumerate() {
+            let px = ix0 as f32 + (i as f32 / (n - 1) as f32) * iw;
+            let py = map_y(ft);
+            if let Some((ox, oy, oft)) = prev_pt {
+                let seg_rgb = frametime_color(ft.max(oft));
+                draw_aa_segment(buf, buf_w, buf_h, ox, oy, px, py, 1.35, seg_rgb, 240);
+            }
+            prev_pt = Some((px, py, ft));
+        }
+
+        // 5. Crisp luminous live tip dot at rightmost sample
+        if let Some((lx, ly, lft)) = prev_pt {
+            let tip_rgb = frametime_color(lft);
+            draw_circle_aa(buf, buf_w, buf_h, lx, ly, 3.6, tip_rgb, 85);
+            draw_circle_aa(buf, buf_w, buf_h, lx, ly, 1.7, (241, 245, 249), 245);
         }
     }
 
@@ -775,8 +1136,13 @@ mod win32_impl {
                 let cov = ((pixel >> 8) & 0xFF) as u8; // grayscale AA coverage from green channel
                 if cov > 0 {
                     if shadow {
-                        let sh_a = ((u32::from(cov) * 215) / 255) as u8;
-                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py + 1, 0, 0, 0, sh_a);
+                        // Crisp multi-tap dark halo for bright-background transparent HUD legibility
+                        let sh_strong = ((u32::from(cov) * 215) / 255) as u8;
+                        let sh_soft = ((u32::from(cov) * 125) / 255) as u8;
+                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py + 1, 0, 0, 0, sh_strong);
+                        blend_pixel(dst_buf, buf_w, buf_h, px, py + 1, 0, 0, 0, sh_soft);
+                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py, 0, 0, 0, sh_soft);
+                        blend_pixel(dst_buf, buf_w, buf_h, px - 1, py + 1, 0, 0, 0, sh_soft / 2);
                     }
                     blend_pixel(dst_buf, buf_w, buf_h, px, py, rgb.0, rgb.1, rgb.2, cov);
                 }
@@ -786,20 +1152,26 @@ mod win32_impl {
         sz.cx
     }
 
-    unsafe fn paint_frame(hwnd: HWND, frame: &OverlayFrame) -> (i32, i32, (i32, i32, i32, i32)) {
+    pub(super) unsafe fn render_frame_pixels(frame: &OverlayFrame) -> Option<(i32, i32, Vec<u32>)> {
         let rows = build_rows(frame);
         let font_px = (frame.config.font_size.clamp(10, 24) as i32) + 2;
-        let line_h = (font_px as f32 * 1.38).round() as i32;
-        let pad_x = 12;
-        let pad_y = 9;
-        let col_gap = 14;
-        let span_gap = (font_px / 2).max(6);
+        let line_h = (font_px as f32 * 1.42).round() as i32;
+        let sep_h = 9;
+        let pad_x = 13;
+        let pad_y = 10;
+        let col_gap = 15;
+        let span_gap = (font_px / 2).max(7);
+        let dot_indent = 11;
         let show_graph = frame.config.show_frametime_graph && frame.frametime_history.len() >= 2;
-        let graph_h = if show_graph { 28 } else { 0 };
-        let graph_gap = if show_graph { 6 } else { 0 };
+        let graph_h = if show_graph { 34 } else { 0 };
+        let graph_gap = if show_graph { 8 } else { 0 };
 
-        // Create temporary measurement DC + fonts
-        let dc_mem = CreateCompatibleDC(None);
+        let (sh_pad_x, sh_pad_top, sh_pad_bot) = if frame.config.show_background {
+            (5, 3, 7)
+        } else {
+            (0, 0, 0)
+        };
+
         let dc_scratch = CreateCompatibleDC(None);
 
         let font_name_str = {
@@ -854,13 +1226,21 @@ mod win32_impl {
 
         for row in &rows {
             let (lw, _) = measure_text(dc_scratch, &row.label);
-            max_label_w = max_label_w.max(lw);
+            let extra = if row.dot_rgb.is_some() { dot_indent } else { 0 };
+            max_label_w = max_label_w.max(lw + extra);
         }
 
-        SelectObject(dc_scratch, font_reg.into());
         for row in &rows {
             let mut vw = 0;
             for (idx, sp) in row.spans.iter().enumerate() {
+                SelectObject(
+                    dc_scratch,
+                    if sp.bold {
+                        font_bold.into()
+                    } else {
+                        font_reg.into()
+                    },
+                );
                 let (sw, _) = measure_text(dc_scratch, &sp.text);
                 vw += sw;
                 if idx + 1 < row.spans.len() {
@@ -870,18 +1250,23 @@ mod win32_impl {
             max_val_w = max_val_w.max(vw);
         }
 
-        // Stable minimum width (~40ch) so the dark box never jitters horizontally as numbers change
+        SelectObject(dc_scratch, font_reg.into());
         let (char_w, _) = measure_text(dc_scratch, "0");
         let min_content_w = char_w.max(7) * 40;
         let content_w = (max_label_w + col_gap + max_val_w).max(min_content_w);
-        let win_w = (content_w + pad_x * 2).max(260);
-        let win_h = (pad_y * 2 + (rows.len() as i32) * line_h + graph_gap + graph_h).max(40);
+        let sep_count = rows.iter().filter(|r| r.separator_before).count() as i32;
+        let card_w = (content_w + pad_x * 2).max(268);
+        let card_h =
+            (pad_y * 2 + (rows.len() as i32) * line_h + sep_count * sep_h + graph_gap + graph_h)
+                .max(44);
+        let win_w = card_w + sh_pad_x * 2;
+        let win_h = card_h + sh_pad_top + sh_pad_bot;
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: win_w,
-                biHeight: -win_h, // top-down DIB
+                biHeight: -win_h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -890,55 +1275,95 @@ mod win32_impl {
             ..Default::default()
         };
 
-        let mut dst_bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut scratch_bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let Ok(hbmp_dst) = CreateDIBSection(Some(dc_mem), &bmi, DIB_RGB_COLORS, &mut dst_bits, None, 0) else {
+        let Ok(hbmp_scratch) =
+            CreateDIBSection(Some(dc_scratch), &bmi, DIB_RGB_COLORS, &mut scratch_bits, None, 0)
+        else {
             SelectObject(dc_scratch, old_font);
             let _ = DeleteObject(font_bold.into());
             let _ = DeleteObject(font_reg.into());
             let _ = DeleteDC(dc_scratch);
-            let _ = DeleteDC(dc_mem);
-            return (win_w, win_h, (0, 0, win_w, win_h));
-        };
-        let Ok(hbmp_scratch) = CreateDIBSection(Some(dc_scratch), &bmi, DIB_RGB_COLORS, &mut scratch_bits, None, 0) else {
-            let _ = DeleteObject(hbmp_dst.into());
-            SelectObject(dc_scratch, old_font);
-            let _ = DeleteObject(font_bold.into());
-            let _ = DeleteObject(font_reg.into());
-            let _ = DeleteDC(dc_scratch);
-            let _ = DeleteDC(dc_mem);
-            return (win_w, win_h, (0, 0, win_w, win_h));
+            return None;
         };
 
-        let old_dst_bmp = SelectObject(dc_mem, hbmp_dst.into());
         let old_scr_bmp = SelectObject(dc_scratch, hbmp_scratch.into());
         SetBkMode(dc_scratch, TRANSPARENT);
         SetTextColor(dc_scratch, COLORREF(0x00FFFFFF));
 
         let pixel_count = (win_w * win_h) as usize;
-        let dst_buf = std::slice::from_raw_parts_mut(dst_bits as *mut u32, pixel_count);
+        let mut dst_buf = vec![0u32; pixel_count];
         let scratch_buf = std::slice::from_raw_parts_mut(scratch_bits as *mut u32, pixel_count);
-        dst_buf.fill(0);
         scratch_buf.fill(0);
 
+        let card_x = sh_pad_x;
+        let card_y = sh_pad_top;
         if frame.config.show_background {
-            fill_rounded_rect(dst_buf, win_w, win_h, 9);
+            fill_telemetry_card(&mut dst_buf, win_w, win_h, card_x, card_y, card_w, card_h, 10.0);
         }
 
         let shadow = !frame.config.show_background;
-        let mut cur_y = pad_y;
-        let val_x = pad_x + max_label_w + col_gap;
+        let mut cur_y = card_y + pad_y;
+        let label_x = card_x + pad_x;
+        let val_x = label_x + max_label_w + col_gap;
 
         for row in &rows {
+            if row.separator_before {
+                let div_y = cur_y + sep_h / 2;
+                let x_start = label_x;
+                let x_end = card_x + card_w - pad_x;
+                let span_w = (x_end - x_start).max(1) as f32;
+                let base_a = if frame.config.show_background { 28.0 } else { 48.0 };
+                for x in x_start..x_end {
+                    let edge = ((x - x_start).min(x_end - 1 - x) as f32 / (span_w * 0.08).max(8.0))
+                        .clamp(0.0, 1.0);
+                    blend_pixel(
+                        &mut dst_buf,
+                        win_w,
+                        win_h,
+                        x,
+                        div_y,
+                        226,
+                        232,
+                        240,
+                        (base_a * edge).round() as u8,
+                    );
+                }
+                cur_y += sep_h;
+            }
+
+            if row.kind == RowKind::BenchmarkRec {
+                fill_rounded_box(
+                    &mut dst_buf,
+                    win_w,
+                    win_h,
+                    label_x - 5,
+                    cur_y - 2,
+                    card_w - pad_x * 2 + 10,
+                    line_h + 1,
+                    5.0,
+                    (239, 68, 68, 38),
+                    (248, 113, 113, 88),
+                );
+            }
+
+            let mut text_label_x = label_x;
+            if let Some(dot_rgb) = row.dot_rgb {
+                let dot_cx = (label_x + 3) as f32 + 0.5;
+                let dot_cy = cur_y as f32 + (font_px as f32 * 0.62);
+                draw_circle_aa(&mut dst_buf, win_w, win_h, dot_cx, dot_cy, 4.2, dot_rgb, 72);
+                draw_circle_aa(&mut dst_buf, win_w, win_h, dot_cx, dot_cy, 2.5, dot_rgb, 245);
+                text_label_x += dot_indent;
+            }
+
             if !row.label.is_empty() {
                 SelectObject(dc_scratch, font_bold.into());
                 draw_text_aa(
-                    dst_buf,
+                    &mut dst_buf,
                     dc_scratch,
                     scratch_buf,
                     win_w,
                     win_h,
-                    pad_x,
+                    text_label_x,
                     cur_y,
                     &row.label,
                     row.label_rgb,
@@ -946,11 +1371,18 @@ mod win32_impl {
                 );
             }
 
-            SelectObject(dc_scratch, font_reg.into());
             let mut sx = val_x;
             for sp in &row.spans {
+                SelectObject(
+                    dc_scratch,
+                    if sp.bold {
+                        font_bold.into()
+                    } else {
+                        font_reg.into()
+                    },
+                );
                 let adv = draw_text_aa(
-                    dst_buf,
+                    &mut dst_buf,
                     dc_scratch,
                     scratch_buf,
                     win_w,
@@ -966,44 +1398,61 @@ mod win32_impl {
             cur_y += line_h;
         }
 
-        // Draw mini frametime sparkline graph
         if show_graph {
-            let gx = pad_x;
+            let gx = card_x + pad_x;
             let gy = cur_y + graph_gap;
-            let gw = win_w - pad_x * 2;
-            let gh = graph_h;
-
-            // Subtle graph background strip
-            for y in gy..(gy + gh) {
-                for x in gx..(gx + gw) {
-                    blend_pixel(dst_buf, win_w, win_h, x, y, 255, 255, 255, 14);
-                }
-            }
-
-            let pts = &frame.frametime_history;
-            let max_ft = pts.iter().copied().fold(33.3_f64, f64::max).min(100.0);
-            let min_ft = 0.0_f64;
-            let n = pts.len();
-            let mut prev: Option<(i32, i32)> = None;
-            for (i, &ft) in pts.iter().enumerate() {
-                let px = gx + ((i as f64 / (n - 1) as f64) * (gw - 1) as f64).round() as i32;
-                let norm = ((ft.clamp(min_ft, max_ft) - min_ft) / (max_ft - min_ft)).clamp(0.0, 1.0);
-                let py = gy + gh - 2 - (norm * (gh - 4) as f64).round() as i32;
-
-                // Subtle vertical translucent emerald fill below curve
-                for fy in py..(gy + gh - 1) {
-                    blend_pixel(dst_buf, win_w, win_h, px, fy, 16, 185, 129, 36);
-                }
-
-                if let Some((ox, oy)) = prev {
-                    draw_line(dst_buf, win_w, win_h, ox, oy, px, py, (52, 211, 153), 235);
-                }
-                prev = Some((px, py));
-            }
+            let gw = card_w - pad_x * 2;
+            draw_frametime_graph(
+                &mut dst_buf,
+                win_w,
+                win_h,
+                gx,
+                gy,
+                gw,
+                graph_h,
+                &frame.frametime_history,
+                frame.config.show_background,
+            );
         }
 
-        // Anchor to active game window's inner client area (supports Windowed & Multi-Monitor),
-        // falling back to primary monitor for Preview mode.
+        SelectObject(dc_scratch, old_scr_bmp);
+        SelectObject(dc_scratch, old_font);
+        let _ = DeleteObject(hbmp_scratch.into());
+        let _ = DeleteObject(font_bold.into());
+        let _ = DeleteObject(font_reg.into());
+        let _ = DeleteDC(dc_scratch);
+
+        Some((win_w, win_h, dst_buf))
+    }
+
+    unsafe fn paint_frame(hwnd: HWND, frame: &OverlayFrame) -> (i32, i32, (i32, i32, i32, i32)) {
+        let Some((win_w, win_h, pixels)) = render_frame_pixels(frame) else {
+            return (268, 44, (0, 0, 268, 44));
+        };
+
+        let dc_mem = CreateCompatibleDC(None);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: win_w,
+                biHeight: -win_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut dst_bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbmp_dst) = CreateDIBSection(Some(dc_mem), &bmi, DIB_RGB_COLORS, &mut dst_bits, None, 0)
+        else {
+            let _ = DeleteDC(dc_mem);
+            return (win_w, win_h, (0, 0, win_w, win_h));
+        };
+        let old_dst_bmp = SelectObject(dc_mem, hbmp_dst.into());
+        let dst_slice = std::slice::from_raw_parts_mut(dst_bits as *mut u32, pixels.len());
+        dst_slice.copy_from_slice(&pixels);
+
         let rect_used = frame.target_rect.unwrap_or_else(|| {
             let scr_w = GetSystemMetrics(SM_CXSCREEN).max(800);
             let scr_h = GetSystemMetrics(SM_CYSCREEN).max(600);
@@ -1040,15 +1489,8 @@ mod win32_impl {
             ULW_ALPHA,
         );
 
-        // Clean up GDI objects (zero handle leaks)
         SelectObject(dc_mem, old_dst_bmp);
-        SelectObject(dc_scratch, old_scr_bmp);
-        SelectObject(dc_scratch, old_font);
         let _ = DeleteObject(hbmp_dst.into());
-        let _ = DeleteObject(hbmp_scratch.into());
-        let _ = DeleteObject(font_bold.into());
-        let _ = DeleteObject(font_reg.into());
-        let _ = DeleteDC(dc_scratch);
         let _ = DeleteDC(dc_mem);
 
         (win_w, win_h, rect_used)
@@ -1077,6 +1519,7 @@ pub use win32_impl::NativeOverlayHost;
 /// Groups logical thread utilization percentages into physical core entries:
 /// - SMT/HT core (2 threads): `"C1: 50/53%"`
 /// - Single-thread / E-core (1 thread): `"C3: 53%"`
+///
 /// Returns `(label, max_thread_pct)` for color-threshold highlighting.
 pub fn format_physical_core_entries(
     usage: &[u8],
@@ -1114,7 +1557,9 @@ pub fn format_physical_core_entries(
     let cores_usize = cpu_cores.max(1) as usize;
     if usage.len() == cores_usize * 2 {
         usage
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .enumerate()
             .map(|(i, pair)| {
                 let max_pct = pair[0].max(pair[1]);
@@ -1187,6 +1632,84 @@ mod tests {
                 ("C2: 20/95%".to_string(), 95),
             ]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn builds_structured_rows_with_divider_and_renders_preview_frame() {
+        let cfg = OverlayConfig {
+            show_fps_low01: true,
+            ..Default::default()
+        };
+        let (hist, fps, low1, low01, ft) = crate::overlay::build_preview_telemetry(4);
+        let frame = OverlayFrame {
+            visible: true,
+            config: cfg,
+            hw: HardwareInfo {
+                cpu_name: "AMD Ryzen 7 7800X3D".to_string(),
+                cpu_short_name: "Ryzen 7 7800X3D".to_string(),
+                cpu_cores: 8,
+                cpu_threads: 16,
+                cpu_core_topology: Vec::new(),
+                gpus: Vec::new(),
+                primary_gpu_name: "NVIDIA GeForce RTX 4070 Ti".to_string(),
+                primary_gpu_short_name: "RTX 4070 Ti".to_string(),
+                primary_gpu_vendor: "NVIDIA".to_string(),
+                primary_gpu_vram_mb: 12288,
+                primary_gpu_driver: Some("566.36".to_string()),
+                ram_total_mb: 32768,
+                ram_type: Some("DDR5".to_string()),
+                ram_speed_mhz: Some(6000),
+                ram_short_label: "DDR5".to_string(),
+                resolution: "1920x1080".to_string(),
+                refresh_hz: 144,
+                os_build: "Windows 11".to_string(),
+                fingerprint: "test".to_string(),
+            },
+            game_name: "IGT Preview".to_string(),
+            fps: Some(fps),
+            fps_low1: Some(low1),
+            fps_low01: Some(low01),
+            frametime_ms: Some(ft),
+            graphics_api: Some("D3D12".to_string()),
+            benchmark_remaining_s: None,
+            frametime_history: hist,
+            sensors: SensorReading {
+                cpu_usage: Some(34.0),
+                cpu_per_core_usage: Vec::new(),
+                cpu_temp: Some(64.0),
+                cpu_clock_mhz: Some(4850.0),
+                cpu_power_w: Some(48.0),
+                gpu_usage: Some(92.0),
+                gpu_temp: Some(67.0),
+                gpu_clock_mhz: Some(2745.0),
+                gpu_power_w: Some(218.0),
+                vram_used_mb: Some(7420.0),
+                ram_used_mb: Some(14848.0),
+                game_ram_used_mb: Some(4120.0),
+            },
+            today_s: 3600 + 18 * 60 + 24,
+            all_time_s: 42 * 3600 + 18 * 60,
+            target_rect: None,
+            target_hwnd: None,
+            is_preview: true,
+            preview_phase: 4,
+        };
+
+        let rows = win32_impl::build_rows(&frame);
+        let fps_row = rows.iter().find(|r| r.kind == win32_impl::RowKind::FpsHero).unwrap();
+        assert!(fps_row.separator_before);
+        assert!(fps_row.dot_rgb.is_some());
+
+        let (w, h, pixels) = unsafe { win32_impl::render_frame_pixels(&frame) }.unwrap();
+        assert!(w >= 268 && h >= 140);
+        assert!(pixels.iter().any(|&p| (p >> 24) > 200));
+
+        if let Ok(dir) = std::env::var("IGT_DUMP_PREVIEW_DIR") {
+            let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+            let path = std::path::Path::new(&dir).join(format!("preview_overlay_{}x{}.bgra", w, h));
+            let _ = std::fs::write(path, bytes);
+        }
     }
 }
 

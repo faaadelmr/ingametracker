@@ -1,6 +1,6 @@
 use crate::backup;
 use crate::db::{
-    AppSettings, CompletionInfo, DashboardStats, Database, DbStatus, GameRecord,
+    AppSettings, BenchmarkRecord, CompletionInfo, DashboardStats, Database, DbStatus, GameRecord,
     HardwareProfileRecord, MergeSummary, SampleRecord, ScanSummary, SessionRecord,
 };
 use crate::hardware::{self, HardwareInfo};
@@ -10,6 +10,7 @@ use crate::recorder::{self, RecorderCapabilities};
 use crate::scanner;
 use crate::sensors::{SensorHub, SensorReading};
 use crate::sync::{self, SyncResult, SyncStatus};
+use crate::video_recorder;
 use crate::watcher::{ActiveSessionSnapshot, WatcherState};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -259,11 +260,20 @@ pub fn import_local_backup(
 
 #[tauri::command]
 pub fn check_permissions(hub: State<'_, Arc<Mutex<SensorHub>>>) -> PermissionStatus {
-    let pipe_active = hub
+    let (enabled, pipe_active, sidecar_active) = hub
         .lock()
-        .map(|mut h| h.try_reconnect_pipe())
-        .unwrap_or(false);
-    permissions::check_permissions(pipe_active)
+        .map(|mut h| {
+            let enabled = h.is_sidecar_enabled();
+            let pipe = if enabled {
+                h.try_reconnect_pipe()
+            } else {
+                false
+            };
+            let sidecar = h.is_local_sidecar_running();
+            (enabled, pipe, sidecar)
+        })
+        .unwrap_or((true, false, false));
+    permissions::check_permissions(pipe_active, sidecar_active, enabled)
 }
 
 #[tauri::command]
@@ -273,33 +283,77 @@ pub fn setup_permissions() -> Result<(), String> {
 
 #[tauri::command]
 pub fn enable_cpu_temp_service(
+    db: State<'_, Database>,
     hub: State<'_, Arc<Mutex<SensorHub>>>,
 ) -> Result<PermissionStatus, String> {
-    permissions::enable_cpu_temp_service()?;
-    let mut connected = false;
-    for _ in 0..15 {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        if hub
-            .lock()
-            .map(|mut h| h.try_reconnect_pipe())
-            .unwrap_or(false)
-        {
-            connected = true;
-            break;
+    let cur = permissions::check_permissions(false, false, true);
+
+    // If running non-elevated from Program Files without the Scheduled Task yet, install & start it via UAC
+    if !cur.is_elevated && cur.can_install_sensor_service && !cur.sensor_task_installed {
+        permissions::enable_cpu_temp_service()?;
+    }
+
+    db.set_setting_raw("cpu_sensor_enabled", "true")
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(mut h) = hub.lock() {
+        h.set_sidecar_enabled(true);
+    }
+
+    // If a background pipe task is installed (or just registered), give it a short window to accept connections
+    let expect_pipe = !cur.is_elevated && cur.can_install_sensor_service;
+    let mut pipe_active = false;
+    if expect_pipe || cur.sensor_task_installed {
+        let attempts = if expect_pipe { 15 } else { 4 };
+        for _ in 0..attempts {
+            if hub
+                .lock()
+                .map(|mut h| h.try_reconnect_pipe())
+                .unwrap_or(false)
+            {
+                pipe_active = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(350));
         }
     }
-    Ok(permissions::check_permissions(connected))
+
+    let (pipe_now, sidecar_now) = hub
+        .lock()
+        .map(|mut h| {
+            let p = pipe_active || h.is_pipe_connected();
+            let s = h.is_local_sidecar_running();
+            (p, s)
+        })
+        .unwrap_or((pipe_active, false));
+
+    Ok(permissions::check_permissions(pipe_now, sidecar_now, true))
 }
 
 #[tauri::command]
 pub fn disable_cpu_temp_service(
+    db: State<'_, Database>,
     hub: State<'_, Arc<Mutex<SensorHub>>>,
 ) -> Result<PermissionStatus, String> {
-    permissions::disable_cpu_temp_service()?;
-    if let Ok(mut h) = hub.lock() {
-        h.shutdown();
+    let pipe_connected = hub
+        .lock()
+        .map(|h| h.is_pipe_connected())
+        .unwrap_or(false);
+    let cur = permissions::check_permissions(pipe_connected, false, true);
+
+    // Only invoke privileged task cleanup if the SYSTEM Scheduled Task or pipe helper is actually installed/running
+    if cur.sensor_task_installed || cur.sensor_pipe_active {
+        permissions::disable_cpu_temp_service()?;
     }
-    Ok(permissions::check_permissions(false))
+
+    db.set_setting_raw("cpu_sensor_enabled", "false")
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(mut h) = hub.lock() {
+        h.set_sidecar_enabled(false);
+    }
+
+    Ok(permissions::check_permissions(false, false, false))
 }
 
 // --- Phase 7: Overlay FPS ---
@@ -346,19 +400,264 @@ pub fn set_overlay_preview(
 
 #[tauri::command]
 pub fn set_game_completed(
-    app: tauri::AppHandle,
     db: State<'_, Database>,
     game_id: String,
     completed: bool,
 ) -> Result<CompletionInfo, String> {
-    let info = db
-        .set_game_completed(&game_id, completed)
-        .map_err(|e| e.to_string())?;
-    if info.is_completed {
-        let cfg = overlay::load_config(&db);
-        overlay::show_celebration(&app, &cfg, &info, false);
+    db.set_game_completed(&game_id, completed)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_benchmarks(
+    db: State<'_, Database>,
+    limit: Option<usize>,
+) -> Result<Vec<BenchmarkRecord>, String> {
+    db.list_benchmarks(limit.unwrap_or(100))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_benchmark(db: State<'_, Database>, id: String) -> Result<(), String> {
+    db.delete_benchmark(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_csv_file(dest_path: String, content: String) -> Result<usize, String> {
+    let path = PathBuf::from(&dest_path);
+    let is_csv = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("csv"))
+        .unwrap_or(false);
+    if !is_csv {
+        return Err("Destination file must have a .csv extension".to_string());
     }
-    Ok(info)
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(content.len())
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let raw = input
+        .split_once("base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(input);
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("Invalid base64 character".to_string()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Fetches a remote game cover image (https://) in Rust and returns a data URL so HTML5
+/// `<canvas>` Share Card PNG export never hits WebView2 cross-origin canvas tainting.
+#[tauri::command]
+pub async fn fetch_image_data_url(url: String) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Only valid https:// image URLs are allowed".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Image HTTP status {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
+        return Err("Image size out of bounds".to_string());
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        return Err("Unsupported image format".to_string());
+    };
+    Ok(format!("data:{};base64,{}", mime, encode_base64(&bytes)))
+}
+
+#[tauri::command]
+pub fn save_png_file(dest_path: String, base64_png: String) -> Result<usize, String> {
+    let path = PathBuf::from(&dest_path);
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if !is_png {
+        return Err("Destination file must have a .png extension".to_string());
+    }
+    let bytes = decode_base64(&base64_png)?;
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != PNG_MAGIC {
+        return Err("Invalid PNG image data".to_string());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.len())
+}
+
+fn validate_benchmark_video_path(
+    raw: &str,
+    custom_dir: Option<&str>,
+    recorded_paths: &[String],
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Video path is empty".to_string());
+    }
+    let file_path = PathBuf::from(trimmed);
+    let is_mp4 = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    if !is_mp4 {
+        return Err("Only .mp4 benchmark recordings are allowed".to_string());
+    }
+    if !file_path.exists() || !file_path.is_file() {
+        return Err("Benchmark video file not found".to_string());
+    }
+    let canon_file = std::fs::canonicalize(&file_path)
+        .map_err(|e| format!("Could not resolve video path: {}", e))?;
+
+    let mut allowed = false;
+    for dir in [
+        video_recorder::benchmark_videos_dir(),
+        video_recorder::resolve_benchmark_videos_dir(custom_dir),
+    ] {
+        if let Ok(canon_dir) = std::fs::canonicalize(&dir) {
+            if canon_file.starts_with(&canon_dir) {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
+        allowed = recorded_paths.iter().any(|rec| {
+            std::fs::canonicalize(rec)
+                .map(|c| c == canon_file)
+                .unwrap_or(false)
+        });
+    }
+    if !allowed {
+        return Err("Video path is outside the allowed benchmark recordings folder".to_string());
+    }
+    Ok(canon_file)
+}
+
+#[tauri::command]
+pub fn open_benchmark_video(db: State<'_, Database>, path: String) -> Result<(), String> {
+    let cfg = overlay::load_config(&db);
+    let recorded: Vec<String> = db
+        .list_benchmarks(500)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|b| b.video_path)
+        .collect();
+    let canon = validate_benchmark_video_path(&path, Some(&cfg.benchmark_video_dir), &recorded)?;
+    let display = canon.to_string_lossy();
+    let clean = display.strip_prefix(r"\\?\").unwrap_or(&display);
+    #[cfg(windows)]
+    {
+        open_uri_shell_execute(clean)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = clean;
+        Err("Opening benchmark videos is supported on Windows only".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn reveal_benchmark_video(db: State<'_, Database>, path: String) -> Result<(), String> {
+    let cfg = overlay::load_config(&db);
+    let recorded: Vec<String> = db
+        .list_benchmarks(500)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|b| b.video_path)
+        .collect();
+    let canon = validate_benchmark_video_path(&path, Some(&cfg.benchmark_video_dir), &recorded)?;
+    let display = canon.to_string_lossy();
+    let clean = display.strip_prefix(r"\\?\").unwrap_or(&display);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", clean))
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = clean;
+        Err("Revealing benchmark videos is supported on Windows only".to_string())
+    }
 }
 
 #[tauri::command]
@@ -590,5 +889,14 @@ mod tests {
         assert!(build_safe_store_uri("ubisoft", Some("569|powershell")).is_err());
         assert!(build_safe_store_uri("epic", Some("app&start cmd")).is_err());
         assert!(build_safe_store_uri("epic", Some("app?redirect=evil")).is_err());
+    }
+
+    #[test]
+    fn decodes_base64_and_rejects_invalid_video_paths() {
+        let png_hdr_b64 = "data:image/png;base64,iVBORw0KGgo=";
+        let decoded = decode_base64(png_hdr_b64).unwrap();
+        assert_eq!(&decoded, b"\x89PNG\r\n\x1a\n");
+        assert!(validate_benchmark_video_path(r"C:\Windows\System32\cmd.exe", None, &[]).is_err());
+        assert!(validate_benchmark_video_path(r"C:\Temp\evil.mp4", None, &[]).is_err());
     }
 }

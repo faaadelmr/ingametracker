@@ -16,11 +16,13 @@ pub struct SensorReading {
     pub cpu_usage: Option<f64>,
     pub cpu_temp: Option<f64>,
     pub cpu_clock_mhz: Option<f64>,
+    pub cpu_power_w: Option<f64>,
     #[serde(default)]
     pub cpu_per_core_usage: Vec<u8>,
     pub gpu_usage: Option<f64>,
     pub gpu_temp: Option<f64>,
     pub gpu_clock_mhz: Option<f64>,
+    pub gpu_power_w: Option<f64>,
     pub vram_used_mb: Option<f64>,
     pub ram_used_mb: Option<f64>,
     pub game_ram_used_mb: Option<f64>,
@@ -56,6 +58,7 @@ mod nvml {
     type FnGetTemp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
     type FnGetMem = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
     type FnGetClock = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+    type FnGetPower = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 
     pub struct NvmlReader {
         module: HMODULE,
@@ -65,6 +68,7 @@ mod nvml {
         fn_get_temp: FnGetTemp,
         fn_get_mem: FnGetMem,
         fn_get_clock: Option<FnGetClock>,
+        fn_get_power: Option<FnGetPower>,
     }
 
     // Safety: NvmlReader is only accessed from a single owner behind Mutex or single thread
@@ -101,6 +105,11 @@ mod nvml {
                     s!("nvmlDeviceGetClockInfo"),
                 )
                 .map(|f| std::mem::transmute(f));
+                let get_power: Option<FnGetPower> = GetProcAddress(
+                    module,
+                    s!("nvmlDeviceGetPowerUsage"),
+                )
+                .map(|f| std::mem::transmute(f));
 
                 if init() != 0 {
                     let _ = FreeLibrary(module);
@@ -122,11 +131,13 @@ mod nvml {
                     fn_get_temp: get_temp,
                     fn_get_mem: get_mem,
                     fn_get_clock: get_clock,
+                    fn_get_power: get_power,
                 })
             }
         }
 
-        pub fn sample(&self) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+        #[allow(clippy::type_complexity)]
+        pub fn sample(&self) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
             unsafe {
                 let mut util = NvmlUtilization::default();
                 let gpu_usage = if (self.fn_get_util)(self.device, &mut util) == 0 {
@@ -160,7 +171,17 @@ mod nvml {
                     }
                 });
 
-                (gpu_usage, gpu_temp, vram_used_mb, gpu_clock_mhz)
+                // Returns power usage in milliwatts -> convert to Watts
+                let gpu_power_w = self.fn_get_power.and_then(|f| {
+                    let mut mw: u32 = 0;
+                    if f(self.device, &mut mw) == 0 && mw > 0 {
+                        Some(f64::from(mw) / 1000.0)
+                    } else {
+                        None
+                    }
+                });
+
+                (gpu_usage, gpu_temp, vram_used_mb, gpu_clock_mhz, gpu_power_w)
             }
         }
     }
@@ -418,6 +439,7 @@ pub struct SensorHub {
     sys: System,
     last_cpu_refresh: Instant,
     last_pipe_probe: Instant,
+    sidecar_enabled: bool,
     #[cfg(windows)]
     nvml: Option<nvml::NvmlReader>,
     #[cfg(windows)]
@@ -427,7 +449,7 @@ pub struct SensorHub {
 }
 
 impl SensorHub {
-    pub fn new() -> Self {
+    pub fn new_with_sidecar(sidecar_enabled: bool) -> Self {
         let sys = System::new_with_specifics(
             RefreshKind::nothing()
                 .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
@@ -439,17 +461,23 @@ impl SensorHub {
         let pdh_gpu = pdh_gpu::PdhGpuReader::try_init();
 
         // Prefer elevated background Named Pipe helper if running; otherwise spawn local child sidecar
-        let pipe = PipeSensor::try_connect();
-        let sidecar = if pipe.is_some() {
-            None
+        let (pipe, sidecar) = if sidecar_enabled {
+            let p = PipeSensor::try_connect();
+            let sc = if p.is_some() {
+                None
+            } else {
+                SidecarSensor::try_spawn()
+            };
+            (p, sc)
         } else {
-            SidecarSensor::try_spawn()
+            (None, None)
         };
 
         Self {
             sys,
             last_cpu_refresh: Instant::now() - Duration::from_secs(1),
             last_pipe_probe: Instant::now(),
+            sidecar_enabled,
             #[cfg(windows)]
             nvml,
             #[cfg(windows)]
@@ -457,6 +485,32 @@ impl SensorHub {
             pipe,
             sidecar,
         }
+    }
+
+    pub fn is_sidecar_enabled(&self) -> bool {
+        self.sidecar_enabled
+    }
+
+    pub fn set_sidecar_enabled(&mut self, enabled: bool) {
+        self.sidecar_enabled = enabled;
+        if !enabled {
+            self.shutdown();
+        } else if !self.try_reconnect_pipe() && !self.is_local_sidecar_running() {
+            self.sidecar = SidecarSensor::try_spawn();
+        }
+    }
+
+    pub fn is_local_sidecar_running(&mut self) -> bool {
+        if let Some(ref mut sc) = self.sidecar {
+            match sc.child.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    self.sidecar = None;
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     pub fn has_nvml(&self) -> bool {
@@ -478,6 +532,9 @@ impl SensorHub {
     }
 
     pub fn try_reconnect_pipe(&mut self) -> bool {
+        if !self.sidecar_enabled {
+            return false;
+        }
         if self.is_pipe_connected() {
             return true;
         }
@@ -492,13 +549,16 @@ impl SensorHub {
     }
 
     pub fn has_sidecar(&mut self) -> bool {
+        if !self.sidecar_enabled {
+            return false;
+        }
         if self.is_pipe_connected() {
             return true;
         }
         if self.try_reconnect_pipe() {
             return true;
         }
-        if self.sidecar.is_none() {
+        if !self.is_local_sidecar_running() {
             self.sidecar = SidecarSensor::try_spawn();
         }
         self.sidecar.is_some()
@@ -545,10 +605,12 @@ impl SensorHub {
             cpu_usage,
             cpu_temp: None,
             cpu_clock_mhz: cpu_freq,
+            cpu_power_w: None,
             cpu_per_core_usage,
             gpu_usage: None,
             gpu_temp: None,
             gpu_clock_mhz: None,
+            gpu_power_w: None,
             vram_used_mb: None,
             ram_used_mb,
             game_ram_used_mb: None,
@@ -557,55 +619,72 @@ impl SensorHub {
         // Fill GPU metrics from NVML (zero-admin NVIDIA)
         #[cfg(windows)]
         if let Some(ref nv) = self.nvml {
-            let (usage, temp, vram, clock) = nv.sample();
+            let (usage, temp, vram, clock, power) = nv.sample();
             reading.gpu_usage = usage;
             reading.gpu_temp = temp;
             reading.vram_used_mb = vram;
             reading.gpu_clock_mhz = clock;
+            reading.gpu_power_w = power;
         }
 
-        // If elevated pipe disconnected, drop it and fall back; otherwise periodically probe for newly started pipe
-        if self.pipe.is_some() && !self.is_pipe_connected() {
-            self.pipe = None;
-            if self.sidecar.is_none() {
-                self.sidecar = SidecarSensor::try_spawn();
+        // Optional LibreHardwareMonitor telemetry (disabled cleanly when user turns off CPU sensor helper)
+        if self.sidecar_enabled {
+            // If elevated pipe disconnected, drop it and fall back; otherwise periodically probe for newly started pipe
+            if self.pipe.is_some() && !self.is_pipe_connected() {
+                self.pipe = None;
+                if self.sidecar.is_none() {
+                    self.sidecar = SidecarSensor::try_spawn();
+                }
+            } else if self.pipe.is_none() && self.last_pipe_probe.elapsed() >= Duration::from_secs(5)
+            {
+                self.last_pipe_probe = Instant::now();
+                self.try_reconnect_pipe();
             }
-        } else if self.pipe.is_none() && self.last_pipe_probe.elapsed() >= Duration::from_secs(5) {
-            self.last_pipe_probe = Instant::now();
-            self.try_reconnect_pipe();
-        }
 
-        // Merge LibreHardwareMonitor data (prefer elevated Named Pipe, else local child sidecar)
-        let ext_opt = if let Some(ref p) = self.pipe {
-            Some(p.read())
-        } else {
-            self.sidecar.as_ref().map(|sc| sc.read())
-        };
+            // Merge LibreHardwareMonitor data (prefer elevated Named Pipe, else local child sidecar)
+            let ext_opt = if let Some(ref p) = self.pipe {
+                Some(p.read())
+            } else {
+                self.sidecar.as_ref().map(|sc| sc.read())
+            };
 
-        if let Some(ext) = ext_opt {
-            if ext.cpu_usage.is_some() {
-                reading.cpu_usage = ext.cpu_usage;
-            }
-            if !ext.cpu_per_core_usage.is_empty() {
-                reading.cpu_per_core_usage = ext.cpu_per_core_usage;
-            }
-            if ext.cpu_temp.is_some() {
-                reading.cpu_temp = ext.cpu_temp;
-            }
-            if ext.cpu_clock_mhz.is_some() {
-                reading.cpu_clock_mhz = ext.cpu_clock_mhz;
-            }
-            if reading.gpu_usage.is_none() {
-                reading.gpu_usage = ext.gpu_usage;
-            }
-            if reading.gpu_temp.is_none() {
-                reading.gpu_temp = ext.gpu_temp;
-            }
-            if reading.gpu_clock_mhz.is_none() {
-                reading.gpu_clock_mhz = ext.gpu_clock_mhz;
-            }
-            if reading.vram_used_mb.is_none() {
-                reading.vram_used_mb = ext.vram_used_mb;
+            if let Some(ext) = ext_opt {
+                if ext.cpu_usage.is_some() {
+                    reading.cpu_usage = ext.cpu_usage;
+                }
+                if !ext.cpu_per_core_usage.is_empty() {
+                    reading.cpu_per_core_usage = ext.cpu_per_core_usage;
+                }
+                if ext.cpu_temp.is_some() {
+                    reading.cpu_temp = ext.cpu_temp;
+                }
+                if ext.cpu_clock_mhz.is_some() {
+                    reading.cpu_clock_mhz = ext.cpu_clock_mhz;
+                }
+                if let Some(w) = ext.cpu_power_w {
+                    if w >= 0.5 {
+                        reading.cpu_power_w = Some(w);
+                    }
+                }
+                if reading.gpu_usage.is_none() {
+                    reading.gpu_usage = ext.gpu_usage;
+                }
+                if reading.gpu_temp.is_none() {
+                    reading.gpu_temp = ext.gpu_temp;
+                }
+                if reading.gpu_clock_mhz.is_none() {
+                    reading.gpu_clock_mhz = ext.gpu_clock_mhz;
+                }
+                if reading.gpu_power_w.is_none() {
+                    if let Some(w) = ext.gpu_power_w {
+                        if w >= 0.5 {
+                            reading.gpu_power_w = Some(w);
+                        }
+                    }
+                }
+                if reading.vram_used_mb.is_none() {
+                    reading.vram_used_mb = ext.vram_used_mb;
+                }
             }
         }
 
@@ -627,7 +706,7 @@ mod tests {
 
     #[test]
     fn reads_live_system_and_gpu_sensors() {
-        let mut hub = SensorHub::new();
+        let mut hub = SensorHub::new_with_sidecar(true);
         std::thread::sleep(std::time::Duration::from_millis(250));
         let r = hub.sample();
         assert!(r.cpu_usage.is_some());
@@ -646,5 +725,18 @@ mod tests {
             r.vram_used_mb.map(|v| v.round()),
             r.ram_used_mb.map(|v| v.round()),
         );
+    }
+
+    #[test]
+    fn disabled_sidecar_never_spawns_sensor_helper() {
+        let mut hub = SensorHub::new_with_sidecar(false);
+        assert!(!hub.is_sidecar_enabled());
+        assert!(!hub.has_sidecar());
+        assert!(!hub.is_local_sidecar_running());
+        assert!(!hub.is_pipe_connected());
+        let r = hub.sample();
+        assert!(r.cpu_usage.is_some());
+        assert!(r.ram_used_mb.unwrap_or(0.0) > 0.0);
+        assert!(!hub.is_local_sidecar_running());
     }
 }

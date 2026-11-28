@@ -107,7 +107,7 @@ pub fn run_weekly_auto_backup(db: &Database, app_data_dir: &Path) -> Result<Opti
         })
         .collect();
 
-    existing.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+    existing.sort_by_key(|a| std::cmp::Reverse(a.0)); // newest first
 
     if let Some((newest_time, _)) = existing.first() {
         if let Ok(age) = SystemTime::now().duration_since(*newest_time) {
@@ -165,9 +165,11 @@ mod tests {
             cpu_usage: Some(30.0),
             cpu_temp: Some(55.0),
             cpu_clock_mhz: Some(3600.0),
+            cpu_power_w: Some(42.0),
             gpu_usage: Some(70.0),
             gpu_temp: Some(62.0),
             gpu_clock_mhz: Some(1800.0),
+            gpu_power_w: Some(138.0),
             vram_used_mb: Some(2048.0),
             ram_used_mb: Some(10240.0),
             game_ram_used_mb: Some(1536.0),
@@ -190,11 +192,44 @@ mod tests {
                 gpu_max: Some(80.0),
                 cpu_temp_max: Some(55.0),
                 gpu_temp_max: Some(62.0),
+                cpu_power_avg: Some(42.0),
+                gpu_power_avg: Some(138.0),
                 ram_max: Some(10240.0),
                 game_ram_max: Some(1536.0),
                 vram_max: Some(2048.0),
             }),
         )
+        .unwrap();
+
+        db_a.set_game_completed(&game_id, true).unwrap();
+        db_a.insert_benchmark(&crate::db::BenchmarkRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            game_id: game_id.clone(),
+            game_name: "Backup Test Game".into(),
+            started_at: Utc::now().to_rfc3339(),
+            duration_s: 60,
+            graphics_api: Some("D3D12".into()),
+            resolution: Some("1920x1080".into()),
+            cpu_name: Some("i5-12400".into()),
+            gpu_name: Some("RTX 4060".into()),
+            fps_avg: Some(88.4),
+            fps_min: Some(61.0),
+            fps_max: Some(112.0),
+            fps_low1: Some(72.1),
+            fps_low01: Some(58.3),
+            frametime_avg_ms: Some(11.3),
+            cpu_temp_avg: Some(62.0),
+            cpu_temp_max: Some(68.0),
+            gpu_temp_avg: Some(69.0),
+            gpu_temp_max: Some(72.0),
+            cpu_power_avg: Some(45.0),
+            gpu_power_avg: Some(142.0),
+            vram_max_mb: Some(4371.0),
+            game_ram_max_mb: Some(3200.0),
+            sys_ram_max_mb: Some(15800.0),
+            samples_json: Some("[{\"t\":1,\"fps\":88.4}]".into()),
+            video_path: None,
+        })
         .unwrap();
 
         export_backup(&db_a, &backup_file).unwrap();
@@ -209,6 +244,12 @@ mod tests {
         assert_eq!(restored_sessions[0].game_ram_max, Some(1536.0));
         let restored_samples = db_b.get_session_samples(&sid).unwrap();
         assert_eq!(restored_samples[0].game_ram_used_mb, Some(1536.0));
+        let restored_games = db_b.list_games(true).unwrap();
+        assert!(restored_games[0].is_completed);
+        let restored_benches = db_b.list_benchmarks(10).unwrap();
+        assert_eq!(restored_benches.len(), 1);
+        assert_eq!(restored_benches[0].fps_avg, Some(88.4));
+        assert_eq!(restored_benches[0].gpu_power_avg, Some(142.0));
 
         // Corrupt non-SQLite payload should be rejected
         let bad_file = base.join("bad.igtbackup");

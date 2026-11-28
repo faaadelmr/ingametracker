@@ -1,10 +1,11 @@
 use crate::db::{Database, TrackableGame};
 use crate::hardware;
 use crate::overlay::{self, OverlayConfig, OverlayState};
-use crate::recorder::SessionRecorder;
+use crate::recorder::{BenchmarkCapture, SessionRecorder};
 use crate::scanner;
 use crate::sensors::{SensorHub, SensorReading};
 use crate::sync;
+use crate::video_recorder::{self, VideoCodec, VideoQuality, VideoRecorder};
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -41,8 +42,10 @@ pub struct ActiveSessionSnapshot {
     pub presentmon_active: bool,
     pub live_fps: Option<f64>,
     pub live_fps_low1: Option<f64>,
+    pub live_fps_low01: Option<f64>,
     pub live_frametime_ms: Option<f64>,
     pub live_graphics_api: Option<String>,
+    pub benchmark_remaining_s: Option<i64>,
     pub live_sensors: SensorReading,
 }
 
@@ -50,6 +53,7 @@ pub struct ActiveSessionSnapshot {
 pub struct WatcherState {
     pub active: Mutex<Option<ActiveSessionSnapshot>>,
     config_dirty: AtomicBool,
+    benchmark_toggle_requested: AtomicBool,
     shutdown_requested: AtomicBool,
     shutdown_done: AtomicBool,
 }
@@ -71,6 +75,14 @@ impl WatcherState {
 
     fn take_config_dirty(&self) -> bool {
         self.config_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn request_benchmark_toggle(&self) {
+        self.benchmark_toggle_requested.store(true, Ordering::Release);
+    }
+
+    fn take_benchmark_toggle(&self) -> bool {
+        self.benchmark_toggle_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn request_shutdown(&self) {
@@ -111,6 +123,11 @@ struct RunningSession {
     background_since: Option<Instant>,
     last_controller_input: Instant,
     last_xinput_packets: [u32; 4],
+    resolution: String,
+    cpu_short: String,
+    gpu_short: String,
+    active_benchmark: Option<BenchmarkCapture>,
+    active_video: Option<VideoRecorder>,
     recorder: SessionRecorder,
 }
 
@@ -147,13 +164,11 @@ fn poll_controller_activity(last_packets: &mut [u32; 4]) -> bool {
     for idx in 0..4u32 {
         let mut state = XINPUT_STATE::default();
         let res = unsafe { XInputGetState(idx, &mut state) };
-        if res == 0 {
-            if state.dwPacketNumber != last_packets[idx as usize] {
-                if last_packets[idx as usize] != 0 {
-                    any_changed = true;
-                }
-                last_packets[idx as usize] = state.dwPacketNumber;
+        if res == 0 && state.dwPacketNumber != last_packets[idx as usize] {
+            if last_packets[idx as usize] != 0 {
+                any_changed = true;
             }
+            last_packets[idx as usize] = state.dwPacketNumber;
         }
     }
     any_changed
@@ -165,6 +180,7 @@ fn poll_controller_activity(_last_packets: &mut [u32; 4]) -> bool {
 }
 
 #[cfg(windows)]
+#[allow(clippy::type_complexity)]
 fn foreground_window_info() -> (Option<u32>, Option<(i32, i32, i32, i32)>, Option<isize>) {
     use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -213,6 +229,7 @@ fn foreground_window_info() -> (Option<u32>, Option<(i32, i32, i32, i32)>, Optio
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::type_complexity)]
 fn foreground_window_info() -> (Option<u32>, Option<(i32, i32, i32, i32)>, Option<isize>) {
     (None, None, None)
 }
@@ -292,6 +309,19 @@ fn finalize_session(
     sess: &mut RunningSession,
     trigger_auto_sync: bool,
 ) {
+    // Save any active benchmark capture if the game closes after >= 3s of recording
+    let video_path = sess.active_video.take().and_then(|v| v.stop());
+    if let Some(bench) = sess.active_benchmark.take() {
+        if bench.elapsed_s >= 3 {
+            let rec = bench.finish(video_path);
+            let _ = db.insert_benchmark(&rec);
+            overlay::show_benchmark_toast(app, &rec);
+            let _ = app.emit("benchmark-completed", rec);
+        } else if let Some(path) = video_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     let remaining = sess.recorder.flush_remaining();
     let _ = db.insert_samples_batch(&remaining);
     let summary = sess.recorder.compute_summary();
@@ -506,6 +536,98 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
 
                             let (live_fps, live_frametime_ms) = sess.recorder.tick(&sensors, is_afk);
 
+                            // Handle Ctrl+Shift+B Benchmark Recorder toggle & capture ticks
+                            if watcher_state.take_benchmark_toggle() {
+                                if let Some(bench) = sess.active_benchmark.take() {
+                                    let video_path = sess.active_video.take().and_then(|v| v.stop());
+                                    let rec = bench.finish(video_path);
+                                    if let Err(err) = db.insert_benchmark(&rec) {
+                                        log::warn!("Failed to save benchmark: {}", err);
+                                    }
+                                    overlay::show_benchmark_toast(&app, &rec);
+                                    let _ = app.emit("benchmark-completed", rec);
+                                } else {
+                                    let dur_s =
+                                        i64::from(cached_overlay_cfg.benchmark_duration_s.clamp(5, 3600));
+                                    log::info!(
+                                        "Started {}s benchmark capture for {}",
+                                        dur_s,
+                                        sess.game_name
+                                    );
+                                    sess.active_benchmark = Some(BenchmarkCapture::start(
+                                        sess.game_id.clone(),
+                                        sess.game_name.clone(),
+                                        Some(sess.resolution.clone()),
+                                        Some(sess.cpu_short.clone()),
+                                        Some(sess.gpu_short.clone()),
+                                        dur_s,
+                                    ));
+                                    if cached_overlay_cfg.record_benchmark_video {
+                                        let out_path = video_recorder::build_benchmark_video_path(
+                                            &sess.game_name,
+                                            Some(cached_overlay_cfg.benchmark_video_dir.as_str()),
+                                        );
+                                        let codec = VideoCodec::from_str_opt(
+                                            &cached_overlay_cfg.benchmark_video_codec,
+                                        );
+                                        let quality = VideoQuality::from_str_opt(
+                                            &cached_overlay_cfg.benchmark_video_quality,
+                                        );
+                                        let fps = cached_overlay_cfg.benchmark_video_fps;
+                                        match VideoRecorder::start(
+                                            out_path,
+                                            codec,
+                                            quality,
+                                            fps,
+                                            game_hwnd,
+                                        ) {
+                                            Ok(vr) => {
+                                                sess.active_video = Some(vr);
+                                                log::info!(
+                                                    "Started hardware video recording ({}, {}fps)",
+                                                    codec.as_str(),
+                                                    fps
+                                                );
+                                            }
+                                            Err(err) => {
+                                                log::warn!(
+                                                    "Benchmark video recording skipped: {}",
+                                                    err
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(ref mut bench) = sess.active_benchmark {
+                                bench.push_tick(
+                                    delta_s,
+                                    sess.recorder.last_tick_frametimes(),
+                                    live_fps,
+                                    sess.recorder.graphics_api(),
+                                    &sensors,
+                                );
+                                if bench.is_complete() {
+                                    let video_path = sess.active_video.take().and_then(|v| v.stop());
+                                    if let Some(done_bench) = sess.active_benchmark.take() {
+                                        let rec = done_bench.finish(video_path);
+                                        log::info!(
+                                            "Benchmark complete for {}: avg={:?} 1%={:?} 0.1%={:?}",
+                                            rec.game_name,
+                                            rec.fps_avg,
+                                            rec.fps_low1,
+                                            rec.fps_low01
+                                        );
+                                        if let Err(err) = db.insert_benchmark(&rec) {
+                                            log::warn!("Failed to save benchmark: {}", err);
+                                        }
+                                        overlay::show_benchmark_toast(&app, &rec);
+                                        let _ = app.emit("benchmark-completed", rec);
+                                    }
+                                }
+                            }
+
                             if let Some(batch) = sess.recorder.take_batch_if_ready(SAMPLE_BATCH_SIZE)
                             {
                                 if let Err(err) = db.insert_samples_batch(&batch) {
@@ -541,8 +663,13 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                 presentmon_active: sess.recorder.is_presentmon_active(),
                                 live_fps,
                                 live_fps_low1: sess.recorder.rolling_low1_fps(),
+                                live_fps_low01: sess.recorder.rolling_low01_fps(),
                                 live_frametime_ms,
                                 live_graphics_api: sess.recorder.graphics_api(),
+                                benchmark_remaining_s: sess
+                                    .active_benchmark
+                                    .as_ref()
+                                    .map(|b| b.remaining_s()),
                                 live_sensors: sensors,
                             };
                             watcher_state.set_active(Some(snap.clone()));
@@ -628,6 +755,7 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     session_id.clone(),
                                     primary_pid,
                                     exe_name,
+                                    Some(exe_path.clone()),
                                 );
                                 let pm_active = recorder.is_presentmon_active();
                                 let now_inst = Instant::now();
@@ -649,8 +777,10 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     presentmon_active: pm_active,
                                     live_fps: None,
                                     live_fps_low1: None,
+                                    live_fps_low01: None,
                                     live_frametime_ms: None,
                                     live_graphics_api: None,
+                                    benchmark_remaining_s: None,
                                     live_sensors: SensorReading::default(),
                                 };
                                 watcher_state.set_active(Some(snap.clone()));
@@ -690,6 +820,11 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     background_since: None,
                                     last_controller_input: now_inst,
                                     last_xinput_packets: [0; 4],
+                                    resolution: hw.resolution.clone(),
+                                    cpu_short: hw.cpu_short_name.clone(),
+                                    gpu_short: hw.primary_gpu_short_name.clone(),
+                                    active_benchmark: None,
+                                    active_video: None,
                                     recorder,
                                 });
                             }

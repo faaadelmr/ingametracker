@@ -1,13 +1,44 @@
-use crate::celebration_overlay::{CelebrationFrame, NativeCelebrationHost};
-use crate::db::{CompletionInfo, Database};
+use crate::celebration_overlay::{BenchmarkToastFrame, CelebrationFrame, NativeCelebrationHost};
+use crate::db::{BenchmarkRecord, CompletionInfo, Database};
 use crate::hardware::HardwareInfo;
 use crate::native_overlay::{FrametimeHistory, NativeOverlayHost, OverlayFrame};
 use crate::sensors::SensorReading;
 use crate::watcher::ActiveSessionSnapshot;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
+
+static PREVIEW_TICK: AtomicUsize = AtomicUsize::new(0);
+
+/// Realistic 48-sample looping frametime waveform (ms) for live Preview Overlay animation.
+/// Centers around ~11.1ms (~90 FPS) with occasional subtle frame pacing waves and a realistic
+/// 17.4ms micro-spike so the 16.7ms (60 FPS) guide line & stutter color-coding can be previewed live.
+const PREVIEW_WAVE_MS: [f64; 48] = [
+    11.1, 10.9, 11.2, 11.4, 10.8, 11.0, 11.3, 12.1,
+    11.2, 10.9, 10.7, 11.1, 11.5, 11.2, 10.8, 11.0,
+    11.6, 13.8, 11.9, 11.0, 10.9, 11.2, 11.1, 10.8,
+    11.3, 11.5, 11.0, 10.9, 11.1, 11.4, 10.7, 10.9,
+    11.2, 12.4, 17.6, 13.2, 11.3, 11.0, 10.8, 11.1,
+    11.4, 11.0, 10.9, 11.2, 11.1, 10.8, 11.3, 11.0,
+];
+
+pub(crate) fn build_preview_telemetry(phase: usize) -> (Vec<f64>, f64, f64, f64, f64) {
+    const WINDOW: usize = 36;
+    let n = PREVIEW_WAVE_MS.len();
+    let mut hist = Vec::with_capacity(WINDOW);
+    for i in 0..WINDOW {
+        hist.push(PREVIEW_WAVE_MS[(phase + i) % n]);
+    }
+    let cur_ft = *hist.last().unwrap_or(&11.1);
+    let cur_fps = (1000.0 / cur_ft).clamp(55.0, 110.0);
+    // Gentle deterministic low-percentile variance tied to window peaks
+    let peak_ft = hist.iter().copied().fold(11.1_f64, f64::max);
+    let low1 = if peak_ft > 16.0 { 73.0 } else { 76.0 };
+    let low01 = if peak_ft > 16.0 { 59.0 } else { 63.0 };
+    (hist, cur_fps, low1, low01, cur_ft)
+}
 
 fn default_true() -> bool {
     true
@@ -15,6 +46,22 @@ fn default_true() -> bool {
 
 fn default_font_family() -> String {
     "Segoe UI".to_string()
+}
+
+fn default_benchmark_duration_s() -> u32 {
+    60
+}
+
+fn default_video_codec() -> String {
+    "h264".to_string()
+}
+
+fn default_video_quality() -> String {
+    "high".to_string()
+}
+
+fn default_video_fps() -> u32 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +89,8 @@ pub struct OverlayConfig {
     pub show_gpu_vram: bool,
     #[serde(default = "default_true")]
     pub show_gpu_clock: bool,
+    #[serde(default = "default_true")]
+    pub show_gpu_power: bool,
     pub show_cpu: bool,
     #[serde(default = "default_true")]
     pub show_cpu_usage: bool,
@@ -49,6 +98,8 @@ pub struct OverlayConfig {
     pub show_cpu_temp: bool,
     #[serde(default = "default_true")]
     pub show_cpu_clock: bool,
+    #[serde(default = "default_true")]
+    pub show_cpu_power: bool,
     #[serde(default)]
     pub show_cpu_cores: bool,
     pub show_ram: bool,
@@ -60,7 +111,21 @@ pub struct OverlayConfig {
     #[serde(default = "default_true")]
     pub show_fps_low1: bool,
     #[serde(default = "default_true")]
+    pub show_fps_low01: bool,
+    #[serde(default = "default_true")]
     pub show_fps_frametime: bool,
+    #[serde(default = "default_benchmark_duration_s")]
+    pub benchmark_duration_s: u32,
+    #[serde(default)]
+    pub record_benchmark_video: bool,
+    #[serde(default = "default_video_codec")]
+    pub benchmark_video_codec: String,
+    #[serde(default = "default_video_quality")]
+    pub benchmark_video_quality: String,
+    #[serde(default = "default_video_fps")]
+    pub benchmark_video_fps: u32,
+    #[serde(default)]
+    pub benchmark_video_dir: String,
 }
 
 impl Default for OverlayConfig {
@@ -83,17 +148,26 @@ impl Default for OverlayConfig {
             show_gpu_temp: true,
             show_gpu_vram: true,
             show_gpu_clock: true,
+            show_gpu_power: true,
             show_cpu: true,
             show_cpu_usage: true,
             show_cpu_temp: true,
             show_cpu_clock: true,
+            show_cpu_power: true,
             show_cpu_cores: false,
             show_ram: true,
             show_ram_game: true,
             show_ram_system: true,
             show_fps: true,
             show_fps_low1: true,
+            show_fps_low01: true,
             show_fps_frametime: true,
+            benchmark_duration_s: default_benchmark_duration_s(),
+            record_benchmark_video: false,
+            benchmark_video_codec: default_video_codec(),
+            benchmark_video_quality: default_video_quality(),
+            benchmark_video_fps: default_video_fps(),
+            benchmark_video_dir: String::new(),
         }
     }
 }
@@ -237,14 +311,18 @@ pub fn render_session_frame(
         game_name: snap.game_name.clone(),
         fps: snap.live_fps,
         fps_low1: snap.live_fps_low1,
+        fps_low01: snap.live_fps_low01,
         frametime_ms: snap.live_frametime_ms,
         graphics_api: snap.live_graphics_api.clone(),
+        benchmark_remaining_s: snap.benchmark_remaining_s,
         frametime_history: ft_hist,
         sensors: snap.live_sensors.clone(),
         today_s,
         all_time_s,
         target_rect,
         target_hwnd,
+        is_preview: false,
+        preview_phase: 0,
     };
 
     if let Ok(mut last) = state.last_frame.lock() {
@@ -257,7 +335,8 @@ pub fn render_session_frame(
     }
 }
 
-/// Push a live preview frame (using real current hardware sensors) when user toggles Preview Overlay.
+/// Push a live preview frame (using real current hardware sensors + rolling frametime waveform)
+/// when user toggles Preview Overlay.
 pub fn render_preview_frame(
     app: &AppHandle,
     cfg: &OverlayConfig,
@@ -268,27 +347,28 @@ pub fn render_preview_frame(
     let state = app.state::<OverlayState>();
     let hw = state.hw.lock().map(|g| g.clone()).unwrap_or_else(|_| crate::hardware::detect_hardware());
 
-    // Synthetic smooth sparkline for preview
-    let preview_hist = vec![
-        11.2, 11.0, 11.4, 10.8, 11.1, 12.6, 11.0, 10.9, 11.3, 11.1, 10.7, 11.5, 11.2, 10.9,
-        11.0, 13.4, 11.1, 10.8, 11.2, 11.0, 10.9, 11.1, 11.3, 10.8, 11.0, 11.1,
-    ];
+    let phase = PREVIEW_TICK.fetch_add(1, Ordering::Relaxed);
+    let (preview_hist, cur_fps, low1, low01, cur_ft) = build_preview_telemetry(phase);
 
     let frame = OverlayFrame {
         visible: true,
         config: cfg.clone(),
         hw,
         game_name: "IGT Preview".to_string(),
-        fps: Some(90.0),
-        fps_low1: Some(74.0),
-        frametime_ms: Some(11.1),
+        fps: Some(cur_fps),
+        fps_low1: Some(low1),
+        fps_low01: Some(low01),
+        frametime_ms: Some(cur_ft),
         graphics_api: Some("D3D12".to_string()),
+        benchmark_remaining_s: None,
         frametime_history: preview_hist,
         sensors,
         today_s,
         all_time_s,
         target_rect: None,
         target_hwnd: None,
+        is_preview: true,
+        preview_phase: phase as u32,
     };
 
     if let Ok(mut last) = state.last_frame.lock() {
@@ -381,8 +461,41 @@ pub fn hide_celebration(app: &AppHandle) {
     state.celebration_host.hide();
 }
 
-/// Global hotkey `Ctrl+Shift+C`: marks the currently running game as Completed and displays
-/// the celebration overlay over the game (e.g. during credits) with live total playtime & start->end dates.
+pub fn show_benchmark_toast(app: &AppHandle, rec: &BenchmarkRecord) {
+    let state = app.state::<OverlayState>();
+    let fmt1 = |v: Option<f64>| v.map(|x| format!("{:.1}", x)).unwrap_or_else(|| "--".to_string());
+    let fmt_hw = |temp: Option<f64>, power: Option<f64>| -> String {
+        match (temp, power) {
+            (Some(t), Some(w)) if w >= 0.5 => {
+                format!("{}°C \u{00B7} {}W", t.round() as i64, w.round() as i64)
+            }
+            (Some(t), _) => format!("{}°C", t.round() as i64),
+            (None, Some(w)) if w >= 0.5 => format!("{}W", w.round() as i64),
+            _ => "--".to_string(),
+        }
+    };
+    let vram_summary = rec
+        .vram_max_mb
+        .map(|v| format!("{} MB", v.round() as i64))
+        .unwrap_or_else(|| "--".to_string());
+
+    state.celebration_host.show_benchmark(BenchmarkToastFrame {
+        game_name: rec.game_name.clone(),
+        duration_s: rec.duration_s,
+        graphics_api: rec.graphics_api.clone(),
+        fps_avg: fmt1(rec.fps_avg),
+        fps_low1: fmt1(rec.fps_low1),
+        fps_low01: fmt1(rec.fps_low01),
+        cpu_summary: fmt_hw(rec.cpu_temp_max, rec.cpu_power_avg),
+        gpu_summary: fmt_hw(rec.gpu_temp_max, rec.gpu_power_avg),
+        vram_summary,
+        has_video: rec.video_path.is_some(),
+    });
+}
+
+/// Global hotkey `Ctrl+Shift+C`: displays the Ancient Scroll celebration overlay over the currently
+/// running game (e.g. during credits) with live total playtime & start->end dates without forcing
+/// the game's Completed badge in Library (user toggles Completed manually in Library).
 pub fn trigger_celebration_hotkey(app: &AppHandle) {
     let state = app.state::<OverlayState>();
     if state.celebration_host.is_visible() {
@@ -397,12 +510,13 @@ pub fn trigger_celebration_hotkey(app: &AppHandle) {
 
     let db = app.state::<Database>();
     let cfg = load_config(&db);
-    if let Ok(mut info) = db.set_game_completed(&snap.game_id, true) {
+    if let Ok(mut info) = db.get_game_completion_info(&snap.game_id) {
         // Include the active ongoing session's playtime right up to the credit scene
         info.total_playtime_s = snap.all_time_playtime_s.max(info.total_playtime_s);
         if info.first_played_at.is_none() {
             info.first_played_at = Some(snap.started_at.clone());
         }
+        info.completed_at = Some(Utc::now().to_rfc3339());
         show_celebration(app, &cfg, &info, false);
     }
 }
@@ -411,4 +525,20 @@ pub fn shutdown_overlay(app: &AppHandle) {
     let state = app.state::<OverlayState>();
     state.host.shutdown();
     state.celebration_host.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_telemetry_rolls_smoothly_across_ticks() {
+        let (h0, fps0, _, _, _) = build_preview_telemetry(0);
+        let (h1, fps1, _, _, _) = build_preview_telemetry(1);
+        assert_eq!(h0.len(), 36);
+        assert_eq!(h1.len(), 36);
+        assert_ne!(h0, h1);
+        assert!((55.0..=110.0).contains(&fps0));
+        assert!((55.0..=110.0).contains(&fps1));
+    }
 }

@@ -12,6 +12,8 @@ pub struct PermissionStatus {
     pub sensor_task_installed: bool,
     pub can_install_sensor_service: bool,
     pub sensor_pipe_active: bool,
+    pub sensor_sidecar_active: bool,
+    pub cpu_sensor_enabled: bool,
 }
 
 #[cfg(windows)]
@@ -66,6 +68,35 @@ fn run_elevated_ps(ps_script: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn is_current_process_elevated() -> bool {
+    run_hidden("whoami", &["/groups"])
+        .map(|g| g.contains("S-1-16-12288"))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn run_ps_privileged(ps_script: &str) -> Result<(), String> {
+    if is_current_process_elevated() {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", ps_script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Failed to execute PowerShell: {}", e))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Elevated PowerShell command failed".to_string()
+        } else {
+            stderr.lines().next().unwrap_or(&stderr).to_string()
+        });
+    }
+    run_elevated_ps(ps_script)
+}
+
 /// Returns `igt-sensor.exe` ONLY if it resides inside `%ProgramFiles%` (admin-only write ACL).
 /// This guarantees that registering an elevated Scheduled Task cannot be abused for Local Privilege Escalation.
 pub fn find_trusted_program_files_sensor() -> Option<PathBuf> {
@@ -91,7 +122,11 @@ pub fn find_trusted_program_files_sensor() -> Option<PathBuf> {
     }
 }
 
-pub fn check_permissions(sensor_pipe_active: bool) -> PermissionStatus {
+pub fn check_permissions(
+    sensor_pipe_active: bool,
+    sensor_sidecar_active: bool,
+    cpu_sensor_enabled: bool,
+) -> PermissionStatus {
     #[cfg(not(windows))]
     {
         return PermissionStatus {
@@ -100,6 +135,8 @@ pub fn check_permissions(sensor_pipe_active: bool) -> PermissionStatus {
             sensor_task_installed: false,
             can_install_sensor_service: false,
             sensor_pipe_active,
+            sensor_sidecar_active,
+            cpu_sensor_enabled,
         };
     }
 
@@ -124,6 +161,8 @@ pub fn check_permissions(sensor_pipe_active: bool) -> PermissionStatus {
             sensor_task_installed,
             can_install_sensor_service,
             sensor_pipe_active,
+            sensor_sidecar_active,
+            cpu_sensor_enabled,
         }
     }
 }
@@ -184,11 +223,11 @@ pub fn enable_cpu_temp_service() -> Result<(), String> {
             exe_str, SENSOR_TASK_NAME, SENSOR_TASK_NAME
         );
 
-        run_elevated_ps(&ps_script)
+        run_ps_privileged(&ps_script)
     }
 }
 
-/// Disables and removes the opt-in elevated CPU Temp background helper task and stops any running `--pipe` instance.
+/// Disables and removes the opt-in elevated CPU Temp background helper task and stops any running `igt-sensor.exe` instance.
 pub fn disable_cpu_temp_service() -> Result<(), String> {
     #[cfg(not(windows))]
     {
@@ -200,12 +239,12 @@ pub fn disable_cpu_temp_service() -> Result<(), String> {
         let ps_script = format!(
             "Stop-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue; \
              Unregister-ScheduledTask -TaskName '{}' -Confirm:$false -ErrorAction SilentlyContinue; \
-             Get-CimInstance Win32_Process -Filter \"Name='igt-sensor.exe'\" | Where-Object {{ $_.CommandLine -like '*--pipe*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; \
+             Get-Process -Name 'igt-sensor' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
              exit 0",
             SENSOR_TASK_NAME, SENSOR_TASK_NAME
         );
 
-        run_elevated_ps(&ps_script)
+        run_ps_privileged(&ps_script)
     }
 }
 

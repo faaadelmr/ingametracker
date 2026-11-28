@@ -36,9 +36,9 @@ var pipeMode = args.Any(a => a.Equals("--pipe", StringComparison.OrdinalIgnoreCa
 
 static string SampleJson(Computer computer)
 {
-    double? cpuUsage = null, cpuTemp = null, cpuClock = null;
+    double? cpuUsage = null, cpuTemp = null, cpuClock = null, cpuPowerW = null;
     var cpuPerCore = new List<(int idx, int pct)>();
-    double? gpuUsage = null, gpuTemp = null, gpuClock = null, vramUsedMb = null;
+    double? gpuUsage = null, gpuTemp = null, gpuClock = null, vramUsedMb = null, gpuPowerW = null;
     double? ramUsedMb = null;
 
     foreach (var hw in computer.Hardware)
@@ -66,12 +66,17 @@ static string SampleJson(Computer computer)
                     cpuTemp = s.Value;
                 else if (s.SensorType == SensorType.Clock && s.Name.Contains("Core", StringComparison.OrdinalIgnoreCase))
                     clocks.Add(s.Value.Value);
+                else if (s.SensorType == SensorType.Power &&
+                         (s.Name.Contains("Package", StringComparison.OrdinalIgnoreCase) ||
+                          s.Name.Contains("PPT", StringComparison.OrdinalIgnoreCase) ||
+                          cpuPowerW is null))
+                    cpuPowerW = s.Value;
             }
             if (clocks.Count > 0) cpuClock = clocks.Average();
         }
         else if (hw.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel)
         {
-            double? localLoad = null, localTemp = null, localClock = null, localVram = null;
+            double? localLoad = null, localTemp = null, localClock = null, localVram = null, localPower = null;
             foreach (var s in hw.Sensors)
             {
                 if (s.Value is null) continue;
@@ -91,6 +96,13 @@ static string SampleJson(Computer computer)
                           s.Name.Contains("D3D Dedicated Memory Used", StringComparison.OrdinalIgnoreCase) ||
                           s.Name.Contains("Memory Used", StringComparison.OrdinalIgnoreCase)))
                     localVram = s.Value;
+                else if (s.SensorType == SensorType.Power &&
+                         (s.Name.Contains("Package", StringComparison.OrdinalIgnoreCase) ||
+                          s.Name.Contains("GPU Power", StringComparison.OrdinalIgnoreCase) ||
+                          s.Name.Contains("Total", StringComparison.OrdinalIgnoreCase) ||
+                          s.Name.Contains("Core", StringComparison.OrdinalIgnoreCase) ||
+                          localPower is null))
+                    localPower = s.Value;
             }
             if (gpuUsage is null || (localLoad ?? 0) > gpuUsage)
             {
@@ -98,6 +110,7 @@ static string SampleJson(Computer computer)
                 gpuTemp = localTemp ?? gpuTemp;
                 gpuClock = localClock ?? gpuClock;
                 vramUsedMb = localVram ?? vramUsedMb;
+                gpuPowerW = localPower ?? gpuPowerW;
             }
         }
         else if (hw.HardwareType == HardwareType.Memory)
@@ -115,10 +128,12 @@ static string SampleJson(Computer computer)
         cpuUsage,
         cpuTemp,
         cpuClock,
+        cpuPowerW,
         cpuPerCore.OrderBy(x => x.idx).Select(x => x.pct).ToArray(),
         gpuUsage,
         gpuTemp,
         gpuClock,
+        gpuPowerW,
         vramUsedMb,
         ramUsedMb);
 
@@ -220,10 +235,12 @@ sealed record SensorPayload(
     double? CpuUsage,
     double? CpuTemp,
     double? CpuClockMhz,
+    double? CpuPowerW,
     int[] CpuPerCoreUsage,
     double? GpuUsage,
     double? GpuTemp,
     double? GpuClockMhz,
+    double? GpuPowerW,
     double? VramUsedMb,
     double? RamUsedMb);
 
