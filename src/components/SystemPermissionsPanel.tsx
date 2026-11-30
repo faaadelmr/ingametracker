@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw } from "lucide-react";
 import {
-  checkForAppUpdate,
+  checkAppUpdate,
   checkPermissions,
   disableCpuTempService,
   enableCpuTempService,
+  PendingAppUpdate,
   PermissionStatus,
   setupPermissions,
 } from "../lib/tauri";
+import ConfirmDialog from "./ConfirmDialog";
 
 export default function SystemPermissionsPanel() {
   const { t } = useTranslation();
@@ -18,6 +20,17 @@ export default function SystemPermissionsPanel() {
   const [cpuError, setCpuError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingUpdate, setPendingUpdate] = useState<PendingAppUpdate | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [downloadPct, setDownloadPct] = useState<number | null>(null);
+  const pendingUpdateRef = useRef<PendingAppUpdate | null>(null);
+  pendingUpdateRef.current = pendingUpdate;
+
+  useEffect(() => {
+    return () => {
+      void pendingUpdateRef.current?.close();
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     const p = await checkPermissions();
@@ -113,9 +126,12 @@ export default function SystemPermissionsPanel() {
     setError(null);
     setMessage(null);
     try {
-      const res = await checkForAppUpdate();
-      if (res.available) {
-        setMessage(t("systemPerms.updateInstalled", { version: res.version ?? "" }));
+      await pendingUpdate?.close();
+      setPendingUpdate(null);
+      const found = await checkAppUpdate();
+      if (found) {
+        setDownloadPct(null);
+        setPendingUpdate(found);
       } else {
         setMessage(t("systemPerms.upToDate"));
       }
@@ -123,6 +139,36 @@ export default function SystemPermissionsPanel() {
       setError(String(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleConfirmInstallUpdate() {
+    if (!pendingUpdate) return;
+    const target = pendingUpdate;
+    setInstallingUpdate(true);
+    setDownloadPct(0);
+    setError(null);
+    setMessage(null);
+    try {
+      await target.install((pct) => setDownloadPct(pct));
+      setPendingUpdate(null);
+      setMessage(t("systemPerms.updateInstalled", { version: target.version }));
+    } catch (err) {
+      setPendingUpdate(null);
+      await target.close();
+      setError(String(err));
+    } finally {
+      setInstallingUpdate(false);
+      setDownloadPct(null);
+    }
+  }
+
+  async function handleCancelUpdate() {
+    if (installingUpdate) return;
+    const target = pendingUpdate;
+    setPendingUpdate(null);
+    if (target) {
+      await target.close();
     }
   }
 
@@ -261,6 +307,36 @@ export default function SystemPermissionsPanel() {
         {message && <p className="text-xs text-[var(--accent-ink)]">{message}</p>}
         {error && <p className="text-xs text-[var(--signal-danger)]">{error}</p>}
       </section>
+
+      <ConfirmDialog
+        open={pendingUpdate !== null}
+        title={t("systemPerms.updateConfirmTitle", {
+          version: pendingUpdate?.version ?? "",
+        })}
+        message={t("systemPerms.updateConfirmBody", {
+          current: pendingUpdate?.currentVersion ?? "",
+          version: pendingUpdate?.version ?? "",
+        })}
+        detail={
+          pendingUpdate
+            ? pendingUpdate.body?.trim()
+              ? `v${pendingUpdate.currentVersion} → v${pendingUpdate.version}\n\n${pendingUpdate.body.trim().slice(0, 500)}`
+              : `v${pendingUpdate.currentVersion} → v${pendingUpdate.version}`
+            : undefined
+        }
+        confirmLabel={
+          installingUpdate
+            ? downloadPct !== null
+              ? t("systemPerms.updateDownloading", { pct: downloadPct })
+              : t("systemPerms.updateInstalling")
+            : t("systemPerms.updateInstallBtn")
+        }
+        cancelLabel={t("library.cancel")}
+        tone="primary"
+        busy={installingUpdate}
+        onConfirm={handleConfirmInstallUpdate}
+        onCancel={() => void handleCancelUpdate()}
+      />
     </div>
   );
 }

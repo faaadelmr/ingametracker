@@ -691,12 +691,50 @@ export async function disableCpuTempService(): Promise<PermissionStatus> {
   return invoke<PermissionStatus>("disable_cpu_temp_service");
 }
 
-export async function checkForAppUpdate(): Promise<{ available: boolean; version?: string }> {
-  if (!isTauriRuntime()) return { available: false };
+export interface PendingAppUpdate {
+  currentVersion: string;
+  version: string;
+  date?: string;
+  body?: string;
+  install: (onProgress?: (pct: number | null) => void) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+export async function checkAppUpdate(): Promise<PendingAppUpdate | null> {
+  if (!isTauriRuntime()) return null;
   const update = await check();
-  if (!update) return { available: false };
-  await update.downloadAndInstall();
-  return { available: true, version: update.version };
+  if (!update) return null;
+  return {
+    currentVersion: update.currentVersion,
+    version: update.version,
+    date: update.date,
+    body: update.body,
+    install: async (onProgress) => {
+      let total = 0;
+      let downloaded = 0;
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          downloaded = 0;
+          onProgress?.(total > 0 ? 0 : null);
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          if (total > 0) {
+            onProgress?.(Math.min(100, Math.round((downloaded / total) * 100)));
+          }
+        } else if (event.event === "Finished") {
+          onProgress?.(100);
+        }
+      });
+    },
+    close: async () => {
+      try {
+        await update.close();
+      } catch {
+        // Ignore already-consumed updater resource
+      }
+    },
+  };
 }
 
 export async function getOverlayConfig(): Promise<OverlayConfig> {

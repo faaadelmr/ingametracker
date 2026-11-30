@@ -93,7 +93,7 @@ export default function ConfirmDialog({
         </div>
 
         {detail && (
-          <div className="mt-3 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-well)] px-3 py-2 font-mono text-[11px] text-[var(--ink-primary)] break-all">
+          <div className="mt-3 max-h-44 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[var(--border-subtle)] bg-[var(--surface-well)] px-3 py-2 font-mono text-[11px] text-[var(--ink-primary)]">
             {detail}
           </div>
         )}
