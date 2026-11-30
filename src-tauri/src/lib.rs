@@ -136,6 +136,7 @@ pub fn run() {
                     if event.state() == ShortcutState::Pressed {
                         match shortcut.key {
                             Code::KeyF => overlay::toggle_overlay_hotkey(app),
+                            Code::KeyH => overlay::toggle_opacity_slider_hotkey(app),
                             Code::KeyC => overlay::trigger_celebration_hotkey(app),
                             Code::KeyB => {
                                 app.state::<Arc<WatcherState>>().request_benchmark_toggle();
@@ -209,6 +210,18 @@ pub fn run() {
             app.manage(OverlayState::new(hw));
             app.manage(AppQuitFlag::default());
 
+            fn persist_overlay_cfg(handle: &tauri::AppHandle, cfg: &overlay::OverlayConfig) {
+                let db = handle.state::<Database>();
+                if let Err(err) = overlay::save_config(&db, cfg) {
+                    log::warn!("Failed to save overlay config update: {}", err);
+                }
+                handle
+                    .state::<Arc<WatcherState>>()
+                    .invalidate_config_cache();
+                overlay::configure_overlay_window(handle, cfg);
+                let _ = handle.emit("overlay-config-updated", cfg);
+            }
+
             let app_handle_pos = app.handle().clone();
             app.state::<OverlayState>().host.set_on_position_changed(
                 move |position, offset_x, offset_y| {
@@ -217,24 +230,34 @@ pub fn run() {
                     cfg.position = position;
                     cfg.offset_x = offset_x;
                     cfg.offset_y = offset_y;
-                    if let Err(err) = overlay::save_config(&db, &cfg) {
-                        log::warn!("Failed to save dragged overlay position: {}", err);
-                    }
-                    app_handle_pos
-                        .state::<Arc<WatcherState>>()
-                        .invalidate_config_cache();
-                    overlay::configure_overlay_window(&app_handle_pos, &cfg);
-                    let _ = app_handle_pos.emit("overlay-config-updated", &cfg);
+                    persist_overlay_cfg(&app_handle_pos, &cfg);
+                },
+            );
+
+            let app_handle_op = app.handle().clone();
+            app.state::<OverlayState>().host.set_on_opacity_changed(
+                move |opacity| {
+                    let db = app_handle_op.state::<Database>();
+                    let mut cfg = overlay::load_config(&db);
+                    cfg.opacity = opacity;
+                    persist_overlay_cfg(&app_handle_op, &cfg);
                 },
             );
 
             // Register global hotkeys:
             //   Ctrl+Shift+F -> toggle native FPS overlay
+            //   Ctrl+Shift+H -> toggle in-game overlay opacity slider bar
             //   Ctrl+Shift+C -> trigger in-game Game Completed celebration overlay
+            //   Ctrl+Shift+B -> toggle benchmark recording
             let toggle_shortcut =
                 Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyF);
             if let Err(err) = app.global_shortcut().register(toggle_shortcut) {
                 log::warn!("Failed to register global hotkey Ctrl+Shift+F: {}", err);
+            }
+            let opacity_shortcut =
+                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyH);
+            if let Err(err) = app.global_shortcut().register(opacity_shortcut) {
+                log::warn!("Failed to register global hotkey Ctrl+Shift+H: {}", err);
             }
             let celebrate_shortcut =
                 Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyC);

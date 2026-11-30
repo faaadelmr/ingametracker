@@ -34,6 +34,31 @@ pub struct OverlayFrame {
 }
 
 pub type PositionChangedCallback = Arc<dyn Fn(String, i32, i32) + Send + Sync>;
+pub type OpacityChangedCallback = Arc<dyn Fn(u8) + Send + Sync>;
+
+pub(crate) fn scale_premultiplied_alpha(buf: &mut [u32], opacity_pct: u8) {
+    let pct = u32::from(opacity_pct.clamp(15, 100));
+    if pct >= 100 {
+        return;
+    }
+    for px in buf.iter_mut() {
+        let v = *px;
+        if v == 0 {
+            continue;
+        }
+        let a = ((v >> 24) & 0xFF) * pct / 100;
+        let r = ((v >> 16) & 0xFF) * pct / 100;
+        let g = ((v >> 8) & 0xFF) * pct / 100;
+        let b = (v & 0xFF) * pct / 100;
+        *px = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+}
+
+pub(crate) fn compute_slider_opacity(client_x: i32, track_x0: i32, track_x1: i32) -> u8 {
+    let span = (track_x1 - track_x0).max(1) as f32;
+    let frac = ((client_x - track_x0) as f32 / span).clamp(0.0, 1.0);
+    (15.0 + frac * 85.0).round().clamp(15.0, 100.0) as u8
+}
 
 pub(crate) fn compute_corner_pos(
     rect: (i32, i32, i32, i32),
@@ -108,6 +133,7 @@ mod win32_impl {
     use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -126,7 +152,7 @@ mod win32_impl {
         GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
         GetWindowRect, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-        CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_SIZEALL, MA_NOACTIVATE, MSG,
+        CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG,
         SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED,
         WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
@@ -137,7 +163,9 @@ mod win32_impl {
     const WM_APP_RENDER: u32 = WM_APP + 1;
     const WM_APP_HIDE: u32 = WM_APP + 2;
     const WM_APP_SHUTDOWN: u32 = WM_APP + 3;
+    const WM_APP_TOGGLE_OPACITY: u32 = WM_APP + 4;
     const TIMER_TRACK_POS: usize = 1;
+    const OPACITY_BAR_IDLE: Duration = Duration::from_secs(5);
 
     struct OverlayLoopState {
         tracked_hwnd: isize,
@@ -151,6 +179,15 @@ mod win32_impl {
         drag_cursor_offset: (i32, i32),
         drag_current_tl: (i32, i32),
         on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
+        opacity_bar_open: bool,
+        opacity_bar_activity: Option<Instant>,
+        opacity_dragging: bool,
+        opacity_pct: u8,
+        last_synced_opacity: u8,
+        opacity_override_until: Option<(u8, Instant)>,
+        opacity_track_rect: (i32, i32, i32, i32),
+        opacity_bar_rect: (i32, i32, i32, i32),
+        on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>>,
     }
 
     thread_local! {
@@ -162,6 +199,7 @@ mod win32_impl {
         pending: Arc<Mutex<Option<OverlayFrame>>>,
         visible: Arc<std::sync::atomic::AtomicBool>,
         on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
+        on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>>,
     }
 
     impl NativeOverlayHost {
@@ -171,16 +209,19 @@ mod win32_impl {
             let visible = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>> =
                 Arc::new(Mutex::new(None));
+            let on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>> =
+                Arc::new(Mutex::new(None));
 
             let hwnd_clone = Arc::clone(&hwnd_raw);
             let pending_clone = Arc::clone(&pending);
             let visible_clone = Arc::clone(&visible);
             let cb_clone = Arc::clone(&on_position_changed);
+            let op_cb_clone = Arc::clone(&on_opacity_changed);
 
             let _ = std::thread::Builder::new()
                 .name("igt-native-overlay".to_string())
                 .spawn(move || {
-                    run_overlay_loop(hwnd_clone, pending_clone, visible_clone, cb_clone);
+                    run_overlay_loop(hwnd_clone, pending_clone, visible_clone, cb_clone, op_cb_clone);
                 });
 
             Self {
@@ -188,6 +229,7 @@ mod win32_impl {
                 pending,
                 visible,
                 on_position_changed,
+                on_opacity_changed,
             }
         }
 
@@ -197,6 +239,28 @@ mod win32_impl {
         {
             if let Ok(mut guard) = self.on_position_changed.lock() {
                 *guard = Some(Arc::new(cb));
+            }
+        }
+
+        pub fn set_on_opacity_changed<F>(&self, cb: F)
+        where
+            F: Fn(u8) + Send + Sync + 'static,
+        {
+            if let Ok(mut guard) = self.on_opacity_changed.lock() {
+                *guard = Some(Arc::new(cb));
+            }
+        }
+
+        pub fn toggle_opacity_slider(&self) {
+            if !self.visible.load(Ordering::Acquire) {
+                return;
+            }
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_TOGGLE_OPACITY, WPARAM(0), LPARAM(0));
+                }
             }
         }
 
@@ -273,14 +337,100 @@ mod win32_impl {
         }
     }
 
+    fn point_in_rect(pt: (i32, i32), rc: (i32, i32, i32, i32)) -> bool {
+        pt.0 >= rc.0 && pt.0 <= rc.2 && pt.1 >= rc.1 && pt.1 <= rc.3
+    }
+
+    unsafe fn sync_interactive_style(hwnd: HWND) {
+        let want_interactive = LOOP_STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|st| st.draggable_style || st.dragging || st.opacity_bar_open || st.opacity_dragging)
+                .unwrap_or(false)
+        });
+        set_draggable_ex_style(hwnd, want_interactive);
+    }
+
+    unsafe fn repaint_loop_state(hwnd: HWND) {
+        let snap = LOOP_STATE.with(|cell| {
+            let opt = cell.borrow();
+            let st = opt.as_ref()?;
+            let mut frame = st.last_frame.clone()?;
+            if st.opacity_dragging || st.opacity_bar_open {
+                frame.config.opacity = st.opacity_pct;
+            } else if let Some((ov, until)) = st.opacity_override_until {
+                if Instant::now() < until {
+                    frame.config.opacity = ov;
+                }
+            }
+            let drag_ov = if st.dragging {
+                Some(st.drag_current_tl)
+            } else {
+                None
+            };
+            let highlight = st.dragging || st.draggable_style;
+            let bar_opt = if st.opacity_bar_open {
+                Some(st.opacity_pct)
+            } else {
+                None
+            };
+            Some((frame, drag_ov, highlight, bar_opt))
+        });
+
+        if let Some((frame, drag_ov, highlight, bar_opt)) = snap {
+            let (w, h, rect_used, track_r, bar_r) =
+                paint_frame(hwnd, &frame, drag_ov, highlight, bar_opt);
+            LOOP_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.last_win_size = (w, h);
+                    st.last_rect = rect_used;
+                    st.opacity_track_rect = track_r;
+                    st.opacity_bar_rect = bar_r;
+                }
+            });
+        }
+    }
+
+    unsafe fn finish_opacity_drag(hwnd: HWND, release: bool) {
+        let committed = LOOP_STATE.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let st = opt.as_mut()?;
+            if !st.opacity_dragging {
+                return None;
+            }
+            st.opacity_dragging = false;
+            st.opacity_bar_activity = Some(Instant::now());
+            let pct = st.opacity_pct.clamp(15, 100);
+            st.opacity_pct = pct;
+            st.last_synced_opacity = pct;
+            st.opacity_override_until = Some((pct, Instant::now() + Duration::from_millis(600)));
+            if let Some(ref mut f) = st.last_frame {
+                f.config.opacity = pct;
+            }
+            let cb = st.on_opacity_changed.lock().ok().and_then(|g| g.clone());
+            Some((pct, cb))
+        });
+
+        if release {
+            let _ = ReleaseCapture();
+        }
+        sync_interactive_style(hwnd);
+
+        if let Some((pct, Some(cb))) = committed {
+            std::thread::spawn(move || {
+                cb(pct);
+            });
+        }
+    }
+
     unsafe fn sync_drag_highlight(hwnd: HWND, want_drag: bool) {
-        let (frame_opt, override_tl, cur_draggable) = LOOP_STATE.with(|cell| {
+        let (frame_opt, override_tl, cur_draggable, bar_opt) = LOOP_STATE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let Some(st) = opt.as_mut() else {
-                return (None, None, false);
+                return (None, None, false, None);
             };
             if want_drag == st.draggable_style {
-                return (None, None, st.draggable_style);
+                return (None, None, st.draggable_style, None);
             }
             st.draggable_style = want_drag;
             let ov = if st.dragging {
@@ -288,12 +438,32 @@ mod win32_impl {
             } else {
                 None
             };
-            (st.last_frame.clone(), ov, want_drag)
+            let mut frame = st.last_frame.clone();
+            if let Some(ref mut f) = frame {
+                if st.opacity_dragging || st.opacity_bar_open {
+                    f.config.opacity = st.opacity_pct;
+                }
+            }
+            let bar = if st.opacity_bar_open {
+                Some(st.opacity_pct)
+            } else {
+                None
+            };
+            (frame, ov, want_drag, bar)
         });
 
-        set_draggable_ex_style(hwnd, want_drag);
+        sync_interactive_style(hwnd);
         if let Some(frame) = frame_opt {
-            paint_frame(hwnd, &frame, override_tl, cur_draggable);
+            let (w, h, rect_used, track_r, bar_r) =
+                paint_frame(hwnd, &frame, override_tl, cur_draggable, bar_opt);
+            LOOP_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.last_win_size = (w, h);
+                    st.last_rect = rect_used;
+                    st.opacity_track_rect = track_r;
+                    st.opacity_bar_rect = bar_r;
+                }
+            });
         }
     }
 
@@ -385,6 +555,35 @@ mod win32_impl {
         }
     }
 
+    unsafe fn step_opacity_cursor(hwnd: HWND) {
+        let mut pt = POINT::default();
+        let mut wr = RECT::default();
+        if !GetCursorPos(&mut pt).is_ok() || !GetWindowRect(hwnd, &mut wr).is_ok() {
+            return;
+        }
+        let cx = pt.x - wr.left;
+        let changed = LOOP_STATE.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let Some(st) = opt.as_mut() else {
+                return false;
+            };
+            if !st.opacity_dragging {
+                return false;
+            }
+            st.opacity_bar_activity = Some(Instant::now());
+            let next_pct =
+                compute_slider_opacity(cx, st.opacity_track_rect.0, st.opacity_track_rect.2);
+            if next_pct == st.opacity_pct {
+                return false;
+            }
+            st.opacity_pct = next_pct;
+            true
+        });
+        if changed {
+            repaint_loop_state(hwnd);
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -394,13 +593,35 @@ mod win32_impl {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_SETCURSOR => {
-                let active = LOOP_STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|s| s.dragging || s.draggable_style)
-                        .unwrap_or(false)
-                });
-                if active {
+                let mut pt = POINT::default();
+                let mut wr = RECT::default();
+                let cursor_mode = if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() {
+                    let local = (pt.x - wr.left, pt.y - wr.top);
+                    LOOP_STATE.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .map(|s| {
+                                if s.opacity_dragging
+                                    || (s.opacity_bar_open && point_in_rect(local, s.opacity_bar_rect))
+                                {
+                                    2
+                                } else if s.dragging || s.draggable_style {
+                                    1
+                                } else {
+                                    0
+                                }
+                            })
+                            .unwrap_or(0)
+                    })
+                } else {
+                    0
+                };
+                if cursor_mode == 2 {
+                    if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                        let _ = SetCursor(Some(cur));
+                        return LRESULT(1);
+                    }
+                } else if cursor_mode == 1 {
                     if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
                         let _ = SetCursor(Some(cur));
                         return LRESULT(1);
@@ -411,53 +632,118 @@ mod win32_impl {
             WM_LBUTTONDOWN => {
                 let mut pt = POINT::default();
                 let mut wr = RECT::default();
-                if is_ctrl_shift_down()
-                    && GetCursorPos(&mut pt).is_ok()
-                    && GetWindowRect(hwnd, &mut wr).is_ok()
-                {
-                    let prev_ms = LOOP_STATE.with(|cell| {
+                if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() {
+                    let local = (pt.x - wr.left, pt.y - wr.top);
+                    let hit_opacity = LOOP_STATE.with(|cell| {
                         let mut opt = cell.borrow_mut();
-                        let Some(st) = opt.as_mut() else {
-                            return 0;
-                        };
-                        st.dragging = true;
-                        st.drag_cursor_offset = (pt.x - wr.left, pt.y - wr.top);
-                        st.drag_current_tl = (wr.left, wr.top);
-                        let old = st.timer_interval_ms;
-                        st.timer_interval_ms = 16;
-                        old
-                    });
-                    if prev_ms != 16 {
-                        if prev_ms != 0 {
-                            let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                        let st = opt.as_mut()?;
+                        if st.opacity_bar_open && point_in_rect(local, st.opacity_bar_rect) {
+                            st.opacity_dragging = true;
+                            st.opacity_bar_activity = Some(Instant::now());
+                            let next_pct = compute_slider_opacity(
+                                local.0,
+                                st.opacity_track_rect.0,
+                                st.opacity_track_rect.2,
+                            );
+                            let changed = next_pct != st.opacity_pct;
+                            st.opacity_pct = next_pct;
+                            let old = st.timer_interval_ms;
+                            st.timer_interval_ms = 16;
+                            Some((changed, old))
+                        } else {
+                            None
                         }
-                        let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, 16, None);
+                    });
+                    if let Some((changed, prev_ms)) = hit_opacity {
+                        if prev_ms != 16 {
+                            if prev_ms != 0 {
+                                let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                            }
+                            let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, 16, None);
+                        }
+                        if changed {
+                            repaint_loop_state(hwnd);
+                        }
+                        SetCapture(hwnd);
+                        if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                            let _ = SetCursor(Some(cur));
+                        }
+                        return LRESULT(0);
                     }
-                    sync_drag_highlight(hwnd, true);
-                    SetCapture(hwnd);
-                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                        let _ = SetCursor(Some(cur));
+
+                    if is_ctrl_shift_down() {
+                        let prev_ms = LOOP_STATE.with(|cell| {
+                            let mut opt = cell.borrow_mut();
+                            let Some(st) = opt.as_mut() else {
+                                return 0;
+                            };
+                            st.dragging = true;
+                            st.drag_cursor_offset = (pt.x - wr.left, pt.y - wr.top);
+                            st.drag_current_tl = (wr.left, wr.top);
+                            let old = st.timer_interval_ms;
+                            st.timer_interval_ms = 16;
+                            old
+                        });
+                        if prev_ms != 16 {
+                            if prev_ms != 0 {
+                                let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                            }
+                            let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, 16, None);
+                        }
+                        sync_drag_highlight(hwnd, true);
+                        SetCapture(hwnd);
+                        if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                            let _ = SetCursor(Some(cur));
+                        }
+                        return LRESULT(0);
                     }
-                    return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_MOUSEMOVE => {
-                let dragging = LOOP_STATE.with(|cell| {
-                    cell.borrow().as_ref().map(|s| s.dragging).unwrap_or(false)
+                let (card_drag, op_drag, op_open) = LOOP_STATE.with(|cell| {
+                    let mut opt = cell.borrow_mut();
+                    let Some(s) = opt.as_mut() else {
+                        return (false, false, false);
+                    };
+                    if s.opacity_bar_open {
+                        s.opacity_bar_activity = Some(Instant::now());
+                    }
+                    (s.dragging, s.opacity_dragging, s.opacity_bar_open)
                 });
-                if dragging {
+                if op_drag {
+                    step_opacity_cursor(hwnd);
+                    return LRESULT(0);
+                }
+                if card_drag {
                     step_drag_cursor(hwnd);
+                    return LRESULT(0);
+                }
+                if op_open {
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONUP => {
-                finish_drag(hwnd, true);
+                let op_drag = LOOP_STATE.with(|cell| {
+                    cell.borrow().as_ref().map(|s| s.opacity_dragging).unwrap_or(false)
+                });
+                if op_drag {
+                    finish_opacity_drag(hwnd, true);
+                } else {
+                    finish_drag(hwnd, true);
+                }
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                finish_drag(hwnd, false);
+                let op_drag = LOOP_STATE.with(|cell| {
+                    cell.borrow().as_ref().map(|s| s.opacity_dragging).unwrap_or(false)
+                });
+                if op_drag {
+                    finish_opacity_drag(hwnd, false);
+                } else {
+                    finish_drag(hwnd, false);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => LRESULT(0),
@@ -470,6 +756,7 @@ mod win32_impl {
         pending: Arc<Mutex<Option<OverlayFrame>>>,
         visible: Arc<std::sync::atomic::AtomicBool>,
         on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
+        on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>>,
     ) {
         unsafe {
             let hmodule = match GetModuleHandleW(None) {
@@ -531,33 +818,103 @@ mod win32_impl {
                     drag_cursor_offset: (0, 0),
                     drag_current_tl: (16, 16),
                     on_position_changed,
+                    opacity_bar_open: false,
+                    opacity_bar_activity: None,
+                    opacity_dragging: false,
+                    opacity_pct: 100,
+                    last_synced_opacity: 100,
+                    opacity_override_until: None,
+                    opacity_track_rect: (0, 0, 0, 0),
+                    opacity_bar_rect: (0, 0, 0, 0),
+                    on_opacity_changed,
                 });
             });
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 match msg.message {
+                    WM_APP_TOGGLE_OPACITY => {
+                        if !visible.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let (closing_drag, prev_ms, desired_ms) = LOOP_STATE.with(|cell| {
+                            let mut opt = cell.borrow_mut();
+                            let Some(st) = opt.as_mut() else {
+                                return (false, 0, 0);
+                            };
+                            let next_open = !st.opacity_bar_open;
+                            let was_drag = st.opacity_dragging;
+                            st.opacity_bar_open = next_open;
+                            st.opacity_bar_activity = if next_open {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
+                            if !next_open {
+                                st.opacity_dragging = false;
+                            }
+                            let want_ms = if next_open || st.dragging || st.tracked_hwnd != 0 {
+                                16
+                            } else {
+                                50
+                            };
+                            let old_ms = st.timer_interval_ms;
+                            st.timer_interval_ms = want_ms;
+                            (was_drag && !next_open, old_ms, want_ms)
+                        });
+                        if closing_drag {
+                            let _ = ReleaseCapture();
+                        }
+                        if prev_ms != desired_ms {
+                            if prev_ms != 0 {
+                                let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                            }
+                            let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, desired_ms, None);
+                        }
+                        sync_interactive_style(hwnd);
+                        repaint_loop_state(hwnd);
+                    }
                     WM_APP_RENDER => {
                         let frame_opt = pending.lock().ok().and_then(|mut g| g.take());
-                        if let Some(frame) = frame_opt {
+                        if let Some(mut frame) = frame_opt {
                             if frame.visible {
-                                let (drag_override, cur_highlight) = LOOP_STATE.with(|cell| {
-                                    cell.borrow()
-                                        .as_ref()
-                                        .map(|st| {
-                                            (
-                                                if st.dragging {
-                                                    Some(st.drag_current_tl)
-                                                } else {
-                                                    None
-                                                },
-                                                st.dragging || st.draggable_style,
-                                            )
-                                        })
-                                        .unwrap_or((None, false))
+                                let (drag_override, cur_highlight, bar_opt, eff_opacity) = LOOP_STATE.with(|cell| {
+                                    let mut opt = cell.borrow_mut();
+                                    let Some(st) = opt.as_mut() else {
+                                        return (None, false, None, frame.config.opacity.clamp(15, 100));
+                                    };
+                                    let incoming_op = frame.config.opacity.clamp(15, 100);
+                                    if st.opacity_dragging {
+                                        // Keep live knob value while user drags slider
+                                    } else if let Some((ov, until)) = st.opacity_override_until {
+                                        if incoming_op == ov || Instant::now() >= until {
+                                            st.opacity_override_until = None;
+                                            st.opacity_pct = incoming_op;
+                                            st.last_synced_opacity = incoming_op;
+                                        }
+                                    } else if incoming_op != st.last_synced_opacity || !st.opacity_bar_open {
+                                        st.opacity_pct = incoming_op;
+                                        st.last_synced_opacity = incoming_op;
+                                    }
+                                    let eff_op = st.opacity_pct;
+                                    (
+                                        if st.dragging {
+                                            Some(st.drag_current_tl)
+                                        } else {
+                                            None
+                                        },
+                                        st.dragging || st.draggable_style,
+                                        if st.opacity_bar_open {
+                                            Some(eff_op)
+                                        } else {
+                                            None
+                                        },
+                                        eff_op,
+                                    )
                                 });
-                                let (w, h, rect_used) =
-                                    paint_frame(hwnd, &frame, drag_override, cur_highlight);
+                                frame.config.opacity = eff_opacity;
+                                let (w, h, rect_used, track_r, bar_r) =
+                                    paint_frame(hwnd, &frame, drag_override, cur_highlight, bar_opt);
                                 let next_tracked = frame.target_hwnd.unwrap_or(0);
 
                                 let (prev_ms, desired_ms) = LOOP_STATE.with(|cell| {
@@ -567,6 +924,8 @@ mod win32_impl {
                                     };
                                     st.last_win_size = (w, h);
                                     st.last_rect = rect_used;
+                                    st.opacity_track_rect = track_r;
+                                    st.opacity_bar_rect = bar_r;
                                     if !st.dragging {
                                         st.last_pos_cfg = (
                                             frame.config.position.clone(),
@@ -576,7 +935,7 @@ mod win32_impl {
                                     }
                                     st.last_frame = Some(frame);
                                     st.tracked_hwnd = next_tracked;
-                                    let next_ms = if st.dragging || next_tracked != 0 {
+                                    let next_ms = if st.dragging || st.opacity_bar_open || next_tracked != 0 {
                                         16
                                     } else {
                                         50
@@ -605,24 +964,27 @@ mod win32_impl {
                                     let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, desired_ms, None);
                                 }
                             } else {
-                                let (was_dragging, had_timer, was_draggable) = LOOP_STATE.with(|cell| {
+                                let (was_capture, had_timer, was_interactive) = LOOP_STATE.with(|cell| {
                                     let mut opt = cell.borrow_mut();
                                     let Some(st) = opt.as_mut() else {
                                         return (false, false, false);
                                     };
-                                    let d = st.dragging;
+                                    let cap = st.dragging || st.opacity_dragging;
                                     let t = st.timer_interval_ms != 0;
-                                    let dr = st.draggable_style;
+                                    let ia = st.draggable_style || st.dragging || st.opacity_bar_open || st.opacity_dragging;
                                     st.dragging = false;
                                     st.draggable_style = false;
+                                    st.opacity_bar_open = false;
+                                    st.opacity_bar_activity = None;
+                                    st.opacity_dragging = false;
                                     st.timer_interval_ms = 0;
                                     st.tracked_hwnd = 0;
-                                    (d, t, dr)
+                                    (cap, t, ia)
                                 });
-                                if was_dragging {
+                                if was_capture {
                                     let _ = ReleaseCapture();
                                 }
-                                if was_draggable {
+                                if was_interactive {
                                     set_draggable_ex_style(hwnd, false);
                                 }
                                 if had_timer {
@@ -635,16 +997,18 @@ mod win32_impl {
                     }
                     WM_TIMER => {
                         if msg.wParam.0 == TIMER_TRACK_POS && visible.load(Ordering::Acquire) {
-                            let (tracked, dragging, cur_draggable, prev_rect, win_size, pos_cfg) =
+                            let (tracked, dragging, cur_draggable, op_open, op_dragging, prev_rect, win_size, pos_cfg) =
                                 LOOP_STATE.with(|cell| {
                                     let opt = cell.borrow();
                                     let Some(st) = opt.as_ref() else {
-                                        return (0, false, false, (0, 0, 0, 0), (0, 0), (String::new(), 16, 16));
+                                        return (0, false, false, false, false, (0, 0, 0, 0), (0, 0), (String::new(), 16, 16));
                                     };
                                     (
                                         st.tracked_hwnd,
                                         st.dragging,
                                         st.draggable_style,
+                                        st.opacity_bar_open,
+                                        st.opacity_dragging,
                                         st.last_rect,
                                         st.last_win_size,
                                         st.last_pos_cfg.clone(),
@@ -654,12 +1018,18 @@ mod win32_impl {
                             if !dragging && tracked != 0 {
                                 let target = HWND(tracked as *mut std::ffi::c_void);
                                 if GetForegroundWindow() != target {
-                                    if cur_draggable {
+                                    if cur_draggable || op_open || op_dragging {
                                         set_draggable_ex_style(hwnd, false);
+                                    }
+                                    if op_dragging {
+                                        let _ = ReleaseCapture();
                                     }
                                     LOOP_STATE.with(|cell| {
                                         if let Some(st) = cell.borrow_mut().as_mut() {
                                             st.draggable_style = false;
+                                            st.opacity_bar_open = false;
+                                            st.opacity_bar_activity = None;
+                                            st.opacity_dragging = false;
                                             st.timer_interval_ms = 0;
                                         }
                                     });
@@ -696,10 +1066,19 @@ mod win32_impl {
                                 }
                             }
 
+                            if op_dragging {
+                                if !is_lbutton_down() {
+                                    finish_opacity_drag(hwnd, true);
+                                    continue;
+                                }
+                                step_opacity_cursor(hwnd);
+                                continue;
+                            }
+
                             if dragging {
                                 if !is_lbutton_down() {
                                     finish_drag(hwnd, true);
-                                    let want_ms = if tracked != 0 { 16 } else { 50 };
+                                    let want_ms = if tracked != 0 || op_open { 16 } else { 50 };
                                     if want_ms != 16 {
                                         LOOP_STATE.with(|cell| {
                                             if let Some(st) = cell.borrow_mut().as_mut() {
@@ -715,44 +1094,84 @@ mod win32_impl {
                                 continue;
                             }
 
-                            let mut want_drag = false;
-                            if is_ctrl_shift_down() {
-                                let mut pt = POINT::default();
-                                let mut wr = RECT::default();
-                                if GetCursorPos(&mut pt).is_ok()
-                                    && GetWindowRect(hwnd, &mut wr).is_ok()
-                                    && pt.x >= wr.left
-                                    && pt.x <= wr.right
-                                    && pt.y >= wr.top
-                                    && pt.y <= wr.bottom
-                                {
-                                    want_drag = true;
+                            let mut cursor_in_win = false;
+                            let mut pt = POINT::default();
+                            let mut wr = RECT::default();
+                            if GetCursorPos(&mut pt).is_ok()
+                                && GetWindowRect(hwnd, &mut wr).is_ok()
+                                && pt.x >= wr.left
+                                && pt.x <= wr.right
+                                && pt.y >= wr.top
+                                && pt.y <= wr.bottom
+                            {
+                                cursor_in_win = true;
+                            }
+
+                            if op_open {
+                                let timed_out = LOOP_STATE.with(|cell| {
+                                    let mut opt = cell.borrow_mut();
+                                    let Some(st) = opt.as_mut() else {
+                                        return false;
+                                    };
+                                    if cursor_in_win {
+                                        st.opacity_bar_activity = Some(Instant::now());
+                                        return false;
+                                    }
+                                    if st
+                                        .opacity_bar_activity
+                                        .map(|t| t.elapsed() >= OPACITY_BAR_IDLE)
+                                        .unwrap_or(true)
+                                    {
+                                        st.opacity_bar_open = false;
+                                        st.opacity_bar_activity = None;
+                                        return true;
+                                    }
+                                    false
+                                });
+                                if timed_out {
+                                    sync_interactive_style(hwnd);
+                                    repaint_loop_state(hwnd);
+                                    let want_ms = if tracked != 0 { 16 } else { 50 };
+                                    if want_ms != 16 {
+                                        LOOP_STATE.with(|cell| {
+                                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                                st.timer_interval_ms = want_ms;
+                                            }
+                                        });
+                                        let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                                        let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, want_ms, None);
+                                    }
                                 }
                             }
+
+                            let want_drag = is_ctrl_shift_down() && cursor_in_win;
                             if want_drag != cur_draggable {
                                 sync_drag_highlight(hwnd, want_drag);
                             }
                         }
                     }
                     WM_APP_HIDE => {
-                        let (was_dragging, had_timer, was_draggable) = LOOP_STATE.with(|cell| {
+                        let (was_capture, had_timer, was_interactive) = LOOP_STATE.with(|cell| {
                             let mut opt = cell.borrow_mut();
                             let Some(st) = opt.as_mut() else {
                                 return (false, false, false);
                             };
-                            let d = st.dragging;
+                            let cap = st.dragging || st.opacity_dragging;
                             let t = st.timer_interval_ms != 0;
-                            let dr = st.draggable_style;
+                            let ia = st.draggable_style || st.dragging || st.opacity_bar_open || st.opacity_dragging;
                             st.dragging = false;
                             st.draggable_style = false;
+                            st.opacity_bar_open = false;
+                            st.opacity_bar_activity = None;
+                            st.opacity_dragging = false;
                             st.timer_interval_ms = 0;
                             st.tracked_hwnd = 0;
-                            (d, t, dr)
+                            (cap, t, ia)
                         });
-                        if was_dragging {
+                        if was_capture {
                             let _ = ReleaseCapture();
                         }
-                        if was_draggable {
+                        if was_interactive {
                             set_draggable_ex_style(hwnd, false);
                         }
                         if had_timer {
@@ -1603,10 +2022,147 @@ mod win32_impl {
         sz.cx
     }
 
+    type OverlayRect = (i32, i32, i32, i32);
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_opacity_bar(
+        dst_buf: &mut [u32],
+        dc_scratch: HDC,
+        scratch_buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        bar_x: i32,
+        bar_y: i32,
+        bar_w: i32,
+        bar_h: i32,
+        opacity_pct: u8,
+    ) -> (OverlayRect, OverlayRect) {
+        fill_rounded_box(
+            dst_buf,
+            buf_w,
+            buf_h,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            8.0,
+            (14, 19, 28, 240),
+            (52, 211, 153, 155),
+        );
+
+        let bar_font_wide: Vec<u16> = OsStr::new("Segoe UI")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let font_bar = CreateFontW(
+            -12,
+            0,
+            0,
+            0,
+            FW_BOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            PCWSTR(bar_font_wide.as_ptr()),
+        );
+        let prev_f = SelectObject(dc_scratch, font_bar.into());
+
+        let label = "OPACITY";
+        let (lbl_w, lbl_h) = measure_text(dc_scratch, label);
+        let (max_pct_w, _) = measure_text(dc_scratch, "100%");
+        let pct_clamped = opacity_pct.clamp(15, 100);
+        let pct_text = format!("{}%", pct_clamped);
+        let (pct_w, _) = measure_text(dc_scratch, &pct_text);
+
+        let pad_side = 12;
+        let text_y = bar_y + (bar_h - lbl_h) / 2;
+        draw_text_aa(
+            dst_buf,
+            dc_scratch,
+            scratch_buf,
+            buf_w,
+            buf_h,
+            bar_x + pad_side,
+            text_y,
+            label,
+            (154, 167, 189),
+            false,
+        );
+        draw_text_aa(
+            dst_buf,
+            dc_scratch,
+            scratch_buf,
+            buf_w,
+            buf_h,
+            bar_x + bar_w - pad_side - pct_w,
+            text_y,
+            &pct_text,
+            (52, 211, 153),
+            false,
+        );
+
+        SelectObject(dc_scratch, prev_f);
+        let _ = DeleteObject(font_bar.into());
+
+        let track_x0 = bar_x + pad_side + lbl_w + 10;
+        let track_x1 = (bar_x + bar_w - pad_side - max_pct_w - 10).max(track_x0 + 36);
+        let track_w = (track_x1 - track_x0).max(36);
+        let track_cy = bar_y + bar_h / 2;
+        let track_y0 = track_cy - 2;
+
+        // Trough
+        fill_rounded_box(
+            dst_buf,
+            buf_w,
+            buf_h,
+            track_x0,
+            track_y0,
+            track_w,
+            5,
+            2.5,
+            (45, 55, 72, 235),
+            (148, 163, 184, 55),
+        );
+
+        let frac = f32::from(pct_clamped - 15) / 85.0;
+        let knob_cx = track_x0 as f32 + frac * track_w as f32;
+        let active_w = (knob_cx.round() as i32 - track_x0).clamp(5, track_w);
+        fill_rounded_box(
+            dst_buf,
+            buf_w,
+            buf_h,
+            track_x0,
+            track_y0,
+            active_w,
+            5,
+            2.5,
+            (16, 185, 129, 245),
+            (52, 211, 153, 190),
+        );
+
+        // Slider knob
+        let ky = track_cy as f32 + 0.5;
+        draw_circle_aa(dst_buf, buf_w, buf_h, knob_cx, ky, 6.2, (10, 14, 20), 230);
+        draw_circle_aa(dst_buf, buf_w, buf_h, knob_cx, ky, 5.2, (237, 242, 247), 255);
+        draw_circle_aa(dst_buf, buf_w, buf_h, knob_cx, ky, 2.3, (16, 185, 129), 255);
+
+        (
+            (track_x0, bar_y, track_x1, bar_y + bar_h),
+            (bar_x, bar_y, bar_x + bar_w, bar_y + bar_h),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
     pub(super) unsafe fn render_frame_pixels_ex(
         frame: &OverlayFrame,
         grab_highlight: bool,
-    ) -> Option<(i32, i32, Vec<u32>)> {
+        opacity_bar: Option<u8>,
+    ) -> Option<(i32, i32, Vec<u32>, (i32, i32, i32, i32), (i32, i32, i32, i32))> {
         let rows = build_rows(frame);
         let font_px = (frame.config.font_size.clamp(10, 24) as i32) + 2;
         let line_h = (font_px as f32 * 1.42).round() as i32;
@@ -1625,6 +2181,8 @@ mod win32_impl {
         } else {
             (0, 0, 0)
         };
+        let bar_gap = if opacity_bar.is_some() { 6 } else { 0 };
+        let bar_h = if opacity_bar.is_some() { 34 } else { 0 };
 
         let dc_scratch = CreateCompatibleDC(None);
 
@@ -1714,7 +2272,8 @@ mod win32_impl {
             (pad_y * 2 + (rows.len() as i32) * line_h + sep_count * sep_h + graph_gap + graph_h)
                 .max(44);
         let win_w = card_w + sh_pad_x * 2;
-        let win_h = card_h + sh_pad_top + sh_pad_bot;
+        let bot_pad = if opacity_bar.is_some() { sh_pad_bot.max(4) } else { sh_pad_bot };
+        let win_h = card_h + sh_pad_top + bot_pad + bar_gap + bar_h;
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -1888,6 +2447,30 @@ mod win32_impl {
             );
         }
 
+        // Apply HUD opacity only to the overlay card + telemetry contents so the
+        // interactive Ctrl+Shift+H opacity bar stays crisp & legible even at 15%.
+        let hud_opacity = opacity_bar.unwrap_or(frame.config.opacity);
+        scale_premultiplied_alpha(&mut dst_buf, hud_opacity);
+
+        let (track_rect, bar_rect) = if let Some(bar_pct) = opacity_bar {
+            let bar_x = sh_pad_x;
+            let bar_y = card_y + card_h + bar_gap;
+            draw_opacity_bar(
+                &mut dst_buf,
+                dc_scratch,
+                scratch_buf,
+                win_w,
+                win_h,
+                bar_x,
+                bar_y,
+                card_w,
+                bar_h,
+                bar_pct,
+            )
+        } else {
+            ((0, 0, 0, 0), (0, 0, 0, 0))
+        };
+
         SelectObject(dc_scratch, old_scr_bmp);
         SelectObject(dc_scratch, old_font);
         let _ = DeleteObject(hbmp_scratch.into());
@@ -1895,17 +2478,21 @@ mod win32_impl {
         let _ = DeleteObject(font_reg.into());
         let _ = DeleteDC(dc_scratch);
 
-        Some((win_w, win_h, dst_buf))
+        Some((win_w, win_h, dst_buf, track_rect, bar_rect))
     }
 
+    #[allow(clippy::type_complexity)]
     unsafe fn paint_frame(
         hwnd: HWND,
         frame: &OverlayFrame,
         override_tl: Option<(i32, i32)>,
         grab_highlight: bool,
-    ) -> (i32, i32, (i32, i32, i32, i32)) {
-        let Some((win_w, win_h, pixels)) = render_frame_pixels_ex(frame, grab_highlight) else {
-            return (268, 44, (0, 0, 268, 44));
+        opacity_bar: Option<u8>,
+    ) -> (i32, i32, (i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+        let Some((win_w, win_h, pixels, track_r, bar_r)) =
+            render_frame_pixels_ex(frame, grab_highlight, opacity_bar)
+        else {
+            return (268, 44, (0, 0, 268, 44), (0, 0, 0, 0), (0, 0, 0, 0));
         };
 
         let dc_mem = CreateCompatibleDC(None);
@@ -1925,7 +2512,7 @@ mod win32_impl {
         let Ok(hbmp_dst) = CreateDIBSection(Some(dc_mem), &bmi, DIB_RGB_COLORS, &mut dst_bits, None, 0)
         else {
             let _ = DeleteDC(dc_mem);
-            return (win_w, win_h, (0, 0, win_w, win_h));
+            return (win_w, win_h, (0, 0, win_w, win_h), track_r, bar_r);
         };
         let old_dst_bmp = SelectObject(dc_mem, hbmp_dst.into());
         let dst_slice = std::slice::from_raw_parts_mut(dst_bits as *mut u32, pixels.len());
@@ -1973,7 +2560,7 @@ mod win32_impl {
         let _ = DeleteObject(hbmp_dst.into());
         let _ = DeleteDC(dc_mem);
 
-        (win_w, win_h, rect_used)
+        (win_w, win_h, rect_used, track_r, bar_r)
     }
 }
 
@@ -1990,6 +2577,12 @@ mod win32_impl {
             F: Fn(String, i32, i32) + Send + Sync + 'static,
         {
         }
+        pub fn set_on_opacity_changed<F>(&self, _cb: F)
+        where
+            F: Fn(u8) + Send + Sync + 'static,
+        {
+        }
+        pub fn toggle_opacity_slider(&self) {}
         pub fn render(&self, _frame: OverlayFrame) {}
         pub fn hide(&self) {}
         pub fn is_visible(&self) -> bool {
@@ -2186,10 +2779,21 @@ mod tests {
         assert!(fps_row.separator_before);
         assert!(fps_row.dot_rgb.is_some());
 
-        let (w, h, pixels) =
-            unsafe { win32_impl::render_frame_pixels_ex(&frame, false) }.unwrap();
+        let (w, h, pixels, _, _) =
+            unsafe { win32_impl::render_frame_pixels_ex(&frame, false, None) }.unwrap();
         assert!(w >= 268 && h >= 140);
         assert!(pixels.iter().any(|&p| (p >> 24) > 200));
+
+        // Rendering with Ctrl+Shift+H opacity bar extends height and keeps slider pixels bright even at 15% HUD opacity
+        let mut low_op_frame = frame.clone();
+        low_op_frame.config.opacity = 15;
+        let (bw, bh, bpixels, track_r, bar_r) =
+            unsafe { win32_impl::render_frame_pixels_ex(&low_op_frame, false, Some(15)) }.unwrap();
+        assert_eq!(bw, w);
+        assert!(bh > h);
+        assert!(track_r.2 > track_r.0);
+        assert!(bar_r.3 > bar_r.1);
+        assert!(bpixels.iter().any(|&p| (p >> 24) > 200));
 
         if let Ok(dir) = std::env::var("IGT_DUMP_PREVIEW_DIR") {
             let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -2250,5 +2854,21 @@ mod position_tests {
         let (pos, ox, oy, cx, cy) = snap_rect_to_corner(rect, 3000, -50, w, h);
         assert_eq!(pos, "top-right");
         assert_eq!((ox, oy, cx, cy), (0, 0, 1920 - w, 0));
+    }
+
+    #[test]
+    fn scales_alpha_and_maps_opacity_slider_within_bounds() {
+        assert_eq!(compute_slider_opacity(0, 100, 270), 15);
+        assert_eq!(compute_slider_opacity(100, 100, 270), 15);
+        assert_eq!(compute_slider_opacity(185, 100, 270), 58);
+        assert_eq!(compute_slider_opacity(270, 100, 270), 100);
+        assert_eq!(compute_slider_opacity(500, 100, 270), 100);
+
+        let mut buf = vec![0xFFFF8040u32, 0x00000000u32];
+        scale_premultiplied_alpha(&mut buf, 50);
+        assert_eq!(buf[1], 0);
+        let a = (buf[0] >> 24) & 0xFF;
+        let r = (buf[0] >> 16) & 0xFF;
+        assert!(a == 127 && r == 127, "expected ~50% scaled pixel, got a={a}, r={r}");
     }
 }

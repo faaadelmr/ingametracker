@@ -540,7 +540,30 @@ export default function OverlaySettingsPanel() {
       {/* Granular per-row metric checkboxes + Inline Live Preview */}
       <div className="grid grid-cols-1 gap-5 border-t border-[var(--border-subtle)] pt-4 lg:grid-cols-[minmax(0,1.08fr)_minmax(360px,0.92fr)] lg:items-start">
         <div className="flex flex-col gap-2 text-xs">
-          <div className="igt-label">{t("overlay.metricsTitle")}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="igt-label">{t("overlay.metricsTitle")}</span>
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="overlay-opacity-slider"
+                className="text-[11px] font-medium text-[var(--ink-secondary)]"
+              >
+                {t("overlay.opacity")}
+              </label>
+              <input
+                id="overlay-opacity-slider"
+                type="range"
+                min={15}
+                max={100}
+                step={1}
+                value={Math.min(100, Math.max(15, config.opacity ?? 100))}
+                onChange={(e) => update({ opacity: Number(e.target.value) })}
+                className="h-1.5 w-24 cursor-pointer accent-emerald-500 sm:w-28"
+              />
+              <span className="w-8 text-right font-mono text-[11px] font-semibold tabular-nums text-[var(--ink-primary)]">
+                {Math.min(100, Math.max(15, config.opacity ?? 100))}%
+              </span>
+            </div>
+          </div>
 
           <div className="igt-well divide-y divide-[var(--border-subtle)] overflow-hidden">
             {(
@@ -1005,6 +1028,7 @@ function InlineOverlayPreview({
                 top: `${renderY}px`,
                 fontFamily,
                 fontSize: `${fontPx}px`,
+                opacity: Math.min(1, Math.max(0.15, (config.opacity ?? 100) / 100)),
               }}
               className={`absolute max-w-[92%] cursor-grab rounded-md px-2.5 py-1.5 leading-tight transition-shadow active:cursor-grabbing ${
                 config.showBackground
