@@ -33,9 +33,79 @@ pub struct OverlayFrame {
     pub preview_phase: u32,
 }
 
+pub type PositionChangedCallback = Arc<dyn Fn(String, i32, i32) + Send + Sync>;
+
+pub(crate) fn compute_corner_pos(
+    rect: (i32, i32, i32, i32),
+    win_w: i32,
+    win_h: i32,
+    position: &str,
+    offset_x: i32,
+    offset_y: i32,
+) -> (i32, i32) {
+    let (area_l, area_t, area_r, area_b) = rect;
+    let pos_x = match position {
+        "top-right" | "bottom-right" => (area_r - win_w - offset_x).max(area_l),
+        _ => area_l + offset_x,
+    };
+    let pos_y = match position {
+        "bottom-left" | "bottom-right" => (area_b - win_h - offset_y).max(area_t),
+        _ => area_t + offset_y,
+    };
+    (pos_x, pos_y)
+}
+
+/// Clamps `(x, y)` inside `rect` and computes the nearest corner anchor (`top-left`, `top-right`,
+/// `bottom-left`, `bottom-right`) with non-negative `(offset_x, offset_y)` pixels from that corner.
+/// Returns `(position, offset_x, offset_y, clamped_x, clamped_y)`.
+pub(crate) fn snap_rect_to_corner(
+    rect: (i32, i32, i32, i32),
+    x: i32,
+    y: i32,
+    win_w: i32,
+    win_h: i32,
+) -> (String, i32, i32, i32, i32) {
+    let (area_l, area_t, area_r, area_b) = rect;
+    let area_w = (area_r - area_l).max(win_w);
+    let area_h = (area_b - area_t).max(win_h);
+    let max_x = area_l + (area_w - win_w).max(0);
+    let max_y = area_t + (area_h - win_h).max(0);
+    let cx = x.clamp(area_l, max_x);
+    let cy = y.clamp(area_t, max_y);
+
+    let mid_x = cx + win_w / 2;
+    let mid_y = cy + win_h / 2;
+    let rect_mid_x = area_l + area_w / 2;
+    let rect_mid_y = area_t + area_h / 2;
+
+    let right_half = mid_x > rect_mid_x;
+    let bottom_half = mid_y > rect_mid_y;
+
+    let position = match (right_half, bottom_half) {
+        (false, false) => "top-left",
+        (true, false) => "top-right",
+        (false, true) => "bottom-left",
+        (true, true) => "bottom-right",
+    };
+
+    let offset_x = if right_half {
+        (area_r - (cx + win_w)).max(0)
+    } else {
+        (cx - area_l).max(0)
+    };
+    let offset_y = if bottom_half {
+        (area_b - (cy + win_h)).max(0)
+    } else {
+        (cy - area_t).max(0)
+    };
+
+    (position.to_string(), offset_x, offset_y, cx, cy)
+}
+
 #[cfg(windows)]
 mod win32_impl {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{w, PCWSTR};
@@ -48,14 +118,20 @@ mod win32_impl {
         HDC, OUT_DEFAULT_PRECIS, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetForegroundWindow, GetMessageW, GetSystemMetrics, KillTimer, PostMessageW,
-        RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-        UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
-        WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+        GetWindowRect, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+        CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_SIZEALL, MA_NOACTIVATE, MSG,
+        SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED,
+        WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
+        WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_APP_RENDER: u32 = WM_APP + 1;
@@ -63,10 +139,29 @@ mod win32_impl {
     const WM_APP_SHUTDOWN: u32 = WM_APP + 3;
     const TIMER_TRACK_POS: usize = 1;
 
+    struct OverlayLoopState {
+        tracked_hwnd: isize,
+        last_rect: (i32, i32, i32, i32),
+        last_win_size: (i32, i32),
+        last_pos_cfg: (String, i32, i32),
+        last_frame: Option<OverlayFrame>,
+        timer_interval_ms: u32,
+        draggable_style: bool,
+        dragging: bool,
+        drag_cursor_offset: (i32, i32),
+        drag_current_tl: (i32, i32),
+        on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
+    }
+
+    thread_local! {
+        static LOOP_STATE: RefCell<Option<OverlayLoopState>> = const { RefCell::new(None) };
+    }
+
     pub struct NativeOverlayHost {
         hwnd_raw: Arc<AtomicIsize>,
         pending: Arc<Mutex<Option<OverlayFrame>>>,
         visible: Arc<std::sync::atomic::AtomicBool>,
+        on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
     }
 
     impl NativeOverlayHost {
@@ -74,21 +169,34 @@ mod win32_impl {
             let hwnd_raw = Arc::new(AtomicIsize::new(0));
             let pending: Arc<Mutex<Option<OverlayFrame>>> = Arc::new(Mutex::new(None));
             let visible = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>> =
+                Arc::new(Mutex::new(None));
 
             let hwnd_clone = Arc::clone(&hwnd_raw);
             let pending_clone = Arc::clone(&pending);
             let visible_clone = Arc::clone(&visible);
+            let cb_clone = Arc::clone(&on_position_changed);
 
             let _ = std::thread::Builder::new()
                 .name("igt-native-overlay".to_string())
                 .spawn(move || {
-                    run_overlay_loop(hwnd_clone, pending_clone, visible_clone);
+                    run_overlay_loop(hwnd_clone, pending_clone, visible_clone, cb_clone);
                 });
 
             Self {
                 hwnd_raw,
                 pending,
                 visible,
+                on_position_changed,
+            }
+        }
+
+        pub fn set_on_position_changed<F>(&self, cb: F)
+        where
+            F: Fn(String, i32, i32) + Send + Sync + 'static,
+        {
+            if let Ok(mut guard) = self.on_position_changed.lock() {
+                *guard = Some(Arc::new(cb));
             }
         }
 
@@ -133,6 +241,150 @@ mod win32_impl {
         }
     }
 
+    unsafe fn is_ctrl_shift_down() -> bool {
+        let ctrl = (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16) & 0x8000 != 0;
+        let shift = (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16) & 0x8000 != 0;
+        ctrl && shift
+    }
+
+    unsafe fn is_lbutton_down() -> bool {
+        (GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16) & 0x8000 != 0
+    }
+
+    unsafe fn set_draggable_ex_style(hwnd: HWND, draggable: bool) {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let transparent_bit = WS_EX_TRANSPARENT.0 as isize;
+        let next = if draggable {
+            cur & !transparent_bit
+        } else {
+            cur | transparent_bit
+        };
+        if next != cur {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    unsafe fn sync_drag_highlight(hwnd: HWND, want_drag: bool) {
+        let (frame_opt, override_tl, cur_draggable) = LOOP_STATE.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let Some(st) = opt.as_mut() else {
+                return (None, None, false);
+            };
+            if want_drag == st.draggable_style {
+                return (None, None, st.draggable_style);
+            }
+            st.draggable_style = want_drag;
+            let ov = if st.dragging {
+                Some(st.drag_current_tl)
+            } else {
+                None
+            };
+            (st.last_frame.clone(), ov, want_drag)
+        });
+
+        set_draggable_ex_style(hwnd, want_drag);
+        if let Some(frame) = frame_opt {
+            paint_frame(hwnd, &frame, override_tl, cur_draggable);
+        }
+    }
+
+    unsafe fn finish_drag(hwnd: HWND, release: bool) {
+        let committed = LOOP_STATE.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let st = opt.as_mut()?;
+            if !st.dragging {
+                return None;
+            }
+            st.dragging = false;
+            let (pos, off_x, off_y, final_x, final_y) = snap_rect_to_corner(
+                st.last_rect,
+                st.drag_current_tl.0,
+                st.drag_current_tl.1,
+                st.last_win_size.0,
+                st.last_win_size.1,
+            );
+            st.last_pos_cfg = (pos.clone(), off_x, off_y);
+            if let Some(ref mut f) = st.last_frame {
+                f.config.position = pos.clone();
+                f.config.offset_x = off_x;
+                f.config.offset_y = off_y;
+            }
+            let cb = st.on_position_changed.lock().ok().and_then(|g| g.clone());
+            Some((pos, off_x, off_y, final_x, final_y, cb))
+        });
+
+        if release {
+            let _ = ReleaseCapture();
+        }
+
+        if let Some((pos, off_x, off_y, final_x, final_y, cb_opt)) = committed {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                final_x,
+                final_y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE,
+            );
+            let keep_highlight = is_ctrl_shift_down();
+            sync_drag_highlight(hwnd, keep_highlight);
+            if let Some(cb) = cb_opt {
+                std::thread::spawn(move || {
+                    cb(pos, off_x, off_y);
+                });
+            }
+        }
+    }
+
+    unsafe fn step_drag_cursor(hwnd: HWND) {
+        let mut pt = POINT::default();
+        if !GetCursorPos(&mut pt).is_ok() {
+            return;
+        }
+        let move_to = LOOP_STATE.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let st = opt.as_mut()?;
+            if !st.dragging {
+                return None;
+            }
+            let raw_x = pt.x - st.drag_cursor_offset.0;
+            let raw_y = pt.y - st.drag_cursor_offset.1;
+            let (_, _, _, cx, cy) = snap_rect_to_corner(
+                st.last_rect,
+                raw_x,
+                raw_y,
+                st.last_win_size.0,
+                st.last_win_size.1,
+            );
+            if st.drag_current_tl == (cx, cy) {
+                return None;
+            }
+            st.drag_current_tl = (cx, cy);
+            Some((cx, cy))
+        });
+        if let Some((cx, cy)) = move_to {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                cx,
+                cy,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE,
+            );
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -140,6 +392,74 @@ mod win32_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETCURSOR => {
+                let active = LOOP_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|s| s.dragging || s.draggable_style)
+                        .unwrap_or(false)
+                });
+                if active {
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                        let _ = SetCursor(Some(cur));
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONDOWN => {
+                let mut pt = POINT::default();
+                let mut wr = RECT::default();
+                if is_ctrl_shift_down()
+                    && GetCursorPos(&mut pt).is_ok()
+                    && GetWindowRect(hwnd, &mut wr).is_ok()
+                {
+                    let prev_ms = LOOP_STATE.with(|cell| {
+                        let mut opt = cell.borrow_mut();
+                        let Some(st) = opt.as_mut() else {
+                            return 0;
+                        };
+                        st.dragging = true;
+                        st.drag_cursor_offset = (pt.x - wr.left, pt.y - wr.top);
+                        st.drag_current_tl = (wr.left, wr.top);
+                        let old = st.timer_interval_ms;
+                        st.timer_interval_ms = 16;
+                        old
+                    });
+                    if prev_ms != 16 {
+                        if prev_ms != 0 {
+                            let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                        }
+                        let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, 16, None);
+                    }
+                    sync_drag_highlight(hwnd, true);
+                    SetCapture(hwnd);
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                        let _ = SetCursor(Some(cur));
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                let dragging = LOOP_STATE.with(|cell| {
+                    cell.borrow().as_ref().map(|s| s.dragging).unwrap_or(false)
+                });
+                if dragging {
+                    step_drag_cursor(hwnd);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONUP => {
+                finish_drag(hwnd, true);
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                finish_drag(hwnd, false);
+                LRESULT(0)
+            }
             WM_DESTROY => LRESULT(0),
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -149,6 +469,7 @@ mod win32_impl {
         hwnd_raw: Arc<AtomicIsize>,
         pending: Arc<Mutex<Option<OverlayFrame>>>,
         visible: Arc<std::sync::atomic::AtomicBool>,
+        on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
     ) {
         unsafe {
             let hmodule = match GetModuleHandleW(None) {
@@ -197,12 +518,21 @@ mod win32_impl {
 
             hwnd_raw.store(hwnd.0 as isize, Ordering::Release);
 
-            // Live tracking state for smooth 60 Hz window-move / instant Alt-Tab hide without repainting
-            let mut tracked_hwnd: isize = 0;
-            let mut last_rect: Option<(i32, i32, i32, i32)> = None;
-            let mut last_win_size: (i32, i32) = (420, 180);
-            let mut last_pos_cfg: (String, i32, i32) = ("top-left".to_string(), 16, 16);
-            let mut timer_active = false;
+            LOOP_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(OverlayLoopState {
+                    tracked_hwnd: 0,
+                    last_rect: (0, 0, 1920, 1080),
+                    last_win_size: (420, 180),
+                    last_pos_cfg: ("top-left".to_string(), 16, 16),
+                    last_frame: None,
+                    timer_interval_ms: 0,
+                    draggable_style: false,
+                    dragging: false,
+                    drag_cursor_offset: (0, 0),
+                    drag_current_tl: (16, 16),
+                    on_position_changed,
+                });
+            });
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -211,15 +541,50 @@ mod win32_impl {
                         let frame_opt = pending.lock().ok().and_then(|mut g| g.take());
                         if let Some(frame) = frame_opt {
                             if frame.visible {
-                                let (w, h, rect_used) = paint_frame(hwnd, &frame);
-                                last_win_size = (w, h);
-                                last_rect = Some(rect_used);
-                                last_pos_cfg = (
-                                    frame.config.position.clone(),
-                                    frame.config.offset_x,
-                                    frame.config.offset_y,
-                                );
-                                tracked_hwnd = frame.target_hwnd.unwrap_or(0);
+                                let (drag_override, cur_highlight) = LOOP_STATE.with(|cell| {
+                                    cell.borrow()
+                                        .as_ref()
+                                        .map(|st| {
+                                            (
+                                                if st.dragging {
+                                                    Some(st.drag_current_tl)
+                                                } else {
+                                                    None
+                                                },
+                                                st.dragging || st.draggable_style,
+                                            )
+                                        })
+                                        .unwrap_or((None, false))
+                                });
+                                let (w, h, rect_used) =
+                                    paint_frame(hwnd, &frame, drag_override, cur_highlight);
+                                let next_tracked = frame.target_hwnd.unwrap_or(0);
+
+                                let (prev_ms, desired_ms) = LOOP_STATE.with(|cell| {
+                                    let mut opt = cell.borrow_mut();
+                                    let Some(st) = opt.as_mut() else {
+                                        return (0, 0);
+                                    };
+                                    st.last_win_size = (w, h);
+                                    st.last_rect = rect_used;
+                                    if !st.dragging {
+                                        st.last_pos_cfg = (
+                                            frame.config.position.clone(),
+                                            frame.config.offset_x,
+                                            frame.config.offset_y,
+                                        );
+                                    }
+                                    st.last_frame = Some(frame);
+                                    st.tracked_hwnd = next_tracked;
+                                    let next_ms = if st.dragging || next_tracked != 0 {
+                                        16
+                                    } else {
+                                        50
+                                    };
+                                    let old_ms = st.timer_interval_ms;
+                                    st.timer_interval_ms = next_ms;
+                                    (old_ms, next_ms)
+                                });
 
                                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                                 let _ = SetWindowPos(
@@ -233,71 +598,177 @@ mod win32_impl {
                                 );
                                 visible.store(true, Ordering::Release);
 
-                                if tracked_hwnd != 0 && !timer_active {
-                                    let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, 16, None);
-                                    timer_active = true;
-                                } else if tracked_hwnd == 0 && timer_active {
-                                    let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
-                                    timer_active = false;
+                                if prev_ms != desired_ms {
+                                    if prev_ms != 0 {
+                                        let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                                    }
+                                    let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, desired_ms, None);
                                 }
                             } else {
-                                if timer_active {
-                                    let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
-                                    timer_active = false;
+                                let (was_dragging, had_timer, was_draggable) = LOOP_STATE.with(|cell| {
+                                    let mut opt = cell.borrow_mut();
+                                    let Some(st) = opt.as_mut() else {
+                                        return (false, false, false);
+                                    };
+                                    let d = st.dragging;
+                                    let t = st.timer_interval_ms != 0;
+                                    let dr = st.draggable_style;
+                                    st.dragging = false;
+                                    st.draggable_style = false;
+                                    st.timer_interval_ms = 0;
+                                    st.tracked_hwnd = 0;
+                                    (d, t, dr)
+                                });
+                                if was_dragging {
+                                    let _ = ReleaseCapture();
                                 }
-                                tracked_hwnd = 0;
+                                if was_draggable {
+                                    set_draggable_ex_style(hwnd, false);
+                                }
+                                if had_timer {
+                                    let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                                }
                                 let _ = ShowWindow(hwnd, SW_HIDE);
                                 visible.store(false, Ordering::Release);
                             }
                         }
                     }
                     WM_TIMER => {
-                        if msg.wParam.0 == TIMER_TRACK_POS && tracked_hwnd != 0 {
-                            let target = HWND(tracked_hwnd as *mut std::ffi::c_void);
-                            let fg = GetForegroundWindow();
-                            if fg != target {
-                                // User Alt-Tabbed away -> hide immediately without waiting 1s
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                visible.store(false, Ordering::Release);
-                                let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
-                                timer_active = false;
+                        if msg.wParam.0 == TIMER_TRACK_POS && visible.load(Ordering::Acquire) {
+                            let (tracked, dragging, cur_draggable, prev_rect, win_size, pos_cfg) =
+                                LOOP_STATE.with(|cell| {
+                                    let opt = cell.borrow();
+                                    let Some(st) = opt.as_ref() else {
+                                        return (0, false, false, (0, 0, 0, 0), (0, 0), (String::new(), 16, 16));
+                                    };
+                                    (
+                                        st.tracked_hwnd,
+                                        st.dragging,
+                                        st.draggable_style,
+                                        st.last_rect,
+                                        st.last_win_size,
+                                        st.last_pos_cfg.clone(),
+                                    )
+                                });
+
+                            if !dragging && tracked != 0 {
+                                let target = HWND(tracked as *mut std::ffi::c_void);
+                                if GetForegroundWindow() != target {
+                                    if cur_draggable {
+                                        set_draggable_ex_style(hwnd, false);
+                                    }
+                                    LOOP_STATE.with(|cell| {
+                                        if let Some(st) = cell.borrow_mut().as_mut() {
+                                            st.draggable_style = false;
+                                            st.timer_interval_ms = 0;
+                                        }
+                                    });
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                    visible.store(false, Ordering::Release);
+                                    let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                                    continue;
+                                }
+                                if let Some(cur_rect) = query_client_rect(target) {
+                                    if prev_rect != cur_rect {
+                                        LOOP_STATE.with(|cell| {
+                                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                                st.last_rect = cur_rect;
+                                            }
+                                        });
+                                        let (pos_x, pos_y) = compute_corner_pos(
+                                            cur_rect,
+                                            win_size.0,
+                                            win_size.1,
+                                            &pos_cfg.0,
+                                            pos_cfg.1,
+                                            pos_cfg.2,
+                                        );
+                                        let _ = SetWindowPos(
+                                            hwnd,
+                                            Some(HWND_TOPMOST),
+                                            pos_x,
+                                            pos_y,
+                                            0,
+                                            0,
+                                            SWP_NOACTIVATE | SWP_NOSIZE,
+                                        );
+                                    }
+                                }
+                            }
+
+                            if dragging {
+                                if !is_lbutton_down() {
+                                    finish_drag(hwnd, true);
+                                    let want_ms = if tracked != 0 { 16 } else { 50 };
+                                    if want_ms != 16 {
+                                        LOOP_STATE.with(|cell| {
+                                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                                st.timer_interval_ms = want_ms;
+                                            }
+                                        });
+                                        let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                                        let _ = SetTimer(Some(hwnd), TIMER_TRACK_POS, want_ms, None);
+                                    }
+                                    continue;
+                                }
+                                step_drag_cursor(hwnd);
                                 continue;
                             }
-                            if let Some(cur_rect) = query_client_rect(target) {
-                                if last_rect != Some(cur_rect) {
-                                    last_rect = Some(cur_rect);
-                                    let (pos_x, pos_y) = compute_corner_pos(
-                                        cur_rect,
-                                        last_win_size.0,
-                                        last_win_size.1,
-                                        &last_pos_cfg.0,
-                                        last_pos_cfg.1,
-                                        last_pos_cfg.2,
-                                    );
-                                    let _ = SetWindowPos(
-                                        hwnd,
-                                        Some(HWND_TOPMOST),
-                                        pos_x,
-                                        pos_y,
-                                        0,
-                                        0,
-                                        SWP_NOACTIVATE | SWP_NOSIZE,
-                                    );
+
+                            let mut want_drag = false;
+                            if is_ctrl_shift_down() {
+                                let mut pt = POINT::default();
+                                let mut wr = RECT::default();
+                                if GetCursorPos(&mut pt).is_ok()
+                                    && GetWindowRect(hwnd, &mut wr).is_ok()
+                                    && pt.x >= wr.left
+                                    && pt.x <= wr.right
+                                    && pt.y >= wr.top
+                                    && pt.y <= wr.bottom
+                                {
+                                    want_drag = true;
                                 }
+                            }
+                            if want_drag != cur_draggable {
+                                sync_drag_highlight(hwnd, want_drag);
                             }
                         }
                     }
                     WM_APP_HIDE => {
-                        if timer_active {
-                            let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
-                            timer_active = false;
+                        let (was_dragging, had_timer, was_draggable) = LOOP_STATE.with(|cell| {
+                            let mut opt = cell.borrow_mut();
+                            let Some(st) = opt.as_mut() else {
+                                return (false, false, false);
+                            };
+                            let d = st.dragging;
+                            let t = st.timer_interval_ms != 0;
+                            let dr = st.draggable_style;
+                            st.dragging = false;
+                            st.draggable_style = false;
+                            st.timer_interval_ms = 0;
+                            st.tracked_hwnd = 0;
+                            (d, t, dr)
+                        });
+                        if was_dragging {
+                            let _ = ReleaseCapture();
                         }
-                        tracked_hwnd = 0;
+                        if was_draggable {
+                            set_draggable_ex_style(hwnd, false);
+                        }
+                        if had_timer {
+                            let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
+                        }
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         visible.store(false, Ordering::Release);
                     }
                     WM_APP_SHUTDOWN => {
-                        if timer_active {
+                        let had_timer = LOOP_STATE.with(|cell| {
+                            cell.borrow_mut()
+                                .take()
+                                .map(|st| st.timer_interval_ms != 0)
+                                .unwrap_or(false)
+                        });
+                        if had_timer {
                             let _ = KillTimer(Some(hwnd), TIMER_TRACK_POS);
                         }
                         let _ = DestroyWindow(hwnd);
@@ -334,26 +805,6 @@ mod win32_impl {
             }
         }
         None
-    }
-
-    fn compute_corner_pos(
-        rect: (i32, i32, i32, i32),
-        win_w: i32,
-        win_h: i32,
-        position: &str,
-        offset_x: i32,
-        offset_y: i32,
-    ) -> (i32, i32) {
-        let (area_l, area_t, area_r, area_b) = rect;
-        let pos_x = match position {
-            "top-right" | "bottom-right" => (area_r - win_w - offset_x).max(area_l),
-            _ => area_l + offset_x,
-        };
-        let pos_y = match position {
-            "bottom-left" | "bottom-right" => (area_b - win_h - offset_y).max(area_t),
-            _ => area_t + offset_y,
-        };
-        (pos_x, pos_y)
     }
 
     #[derive(Clone)]
@@ -1152,7 +1603,10 @@ mod win32_impl {
         sz.cx
     }
 
-    pub(super) unsafe fn render_frame_pixels(frame: &OverlayFrame) -> Option<(i32, i32, Vec<u32>)> {
+    pub(super) unsafe fn render_frame_pixels_ex(
+        frame: &OverlayFrame,
+        grab_highlight: bool,
+    ) -> Option<(i32, i32, Vec<u32>)> {
         let rows = build_rows(frame);
         let font_px = (frame.config.font_size.clamp(10, 24) as i32) + 2;
         let line_h = (font_px as f32 * 1.42).round() as i32;
@@ -1300,6 +1754,25 @@ mod win32_impl {
         if frame.config.show_background {
             fill_telemetry_card(&mut dst_buf, win_w, win_h, card_x, card_y, card_w, card_h, 10.0);
         }
+        if grab_highlight {
+            let fill = if frame.config.show_background {
+                (0, 0, 0, 0)
+            } else {
+                (13, 17, 23, 150)
+            };
+            fill_rounded_box(
+                &mut dst_buf,
+                win_w,
+                win_h,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                10.0,
+                fill,
+                (52, 211, 153, 215),
+            );
+        }
 
         let shadow = !frame.config.show_background;
         let mut cur_y = card_y + pad_y;
@@ -1425,8 +1898,13 @@ mod win32_impl {
         Some((win_w, win_h, dst_buf))
     }
 
-    unsafe fn paint_frame(hwnd: HWND, frame: &OverlayFrame) -> (i32, i32, (i32, i32, i32, i32)) {
-        let Some((win_w, win_h, pixels)) = render_frame_pixels(frame) else {
+    unsafe fn paint_frame(
+        hwnd: HWND,
+        frame: &OverlayFrame,
+        override_tl: Option<(i32, i32)>,
+        grab_highlight: bool,
+    ) -> (i32, i32, (i32, i32, i32, i32)) {
+        let Some((win_w, win_h, pixels)) = render_frame_pixels_ex(frame, grab_highlight) else {
             return (268, 44, (0, 0, 268, 44));
         };
 
@@ -1458,14 +1936,16 @@ mod win32_impl {
             let scr_h = GetSystemMetrics(SM_CYSCREEN).max(600);
             (0, 0, scr_w, scr_h)
         });
-        let (pos_x, pos_y) = compute_corner_pos(
-            rect_used,
-            win_w,
-            win_h,
-            &frame.config.position,
-            frame.config.offset_x,
-            frame.config.offset_y,
-        );
+        let (pos_x, pos_y) = override_tl.unwrap_or_else(|| {
+            compute_corner_pos(
+                rect_used,
+                win_w,
+                win_h,
+                &frame.config.position,
+                frame.config.offset_x,
+                frame.config.offset_y,
+            )
+        });
 
         let pt_dst = POINT { x: pos_x, y: pos_y };
         let pt_src = POINT { x: 0, y: 0 };
@@ -1504,6 +1984,11 @@ mod win32_impl {
     impl NativeOverlayHost {
         pub fn new() -> Self {
             Self
+        }
+        pub fn set_on_position_changed<F>(&self, _cb: F)
+        where
+            F: Fn(String, i32, i32) + Send + Sync + 'static,
+        {
         }
         pub fn render(&self, _frame: OverlayFrame) {}
         pub fn hide(&self) {}
@@ -1701,7 +2186,8 @@ mod tests {
         assert!(fps_row.separator_before);
         assert!(fps_row.dot_rgb.is_some());
 
-        let (w, h, pixels) = unsafe { win32_impl::render_frame_pixels(&frame) }.unwrap();
+        let (w, h, pixels) =
+            unsafe { win32_impl::render_frame_pixels_ex(&frame, false) }.unwrap();
         assert!(w >= 268 && h >= 140);
         assert!(pixels.iter().any(|&p| (p >> 24) > 200));
 
@@ -1733,5 +2219,36 @@ impl FrametimeHistory {
 
     pub fn snapshot(&self) -> Vec<f64> {
         self.buf.iter().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    #[test]
+    fn snaps_rect_to_nearest_corner_and_roundtrips() {
+        let rect = (0, 0, 1920, 1080);
+        let (w, h) = (320, 140);
+
+        let cases = [
+            (24, 30, "top-left", 24, 30),
+            (1500, 40, "top-right", 100, 40),
+            (50, 880, "bottom-left", 50, 60),
+            (1580, 920, "bottom-right", 20, 20),
+        ];
+
+        for (x, y, exp_pos, exp_ox, exp_oy) in cases {
+            let (pos, ox, oy, cx, cy) = snap_rect_to_corner(rect, x, y, w, h);
+            assert_eq!(pos, exp_pos);
+            assert_eq!((ox, oy), (exp_ox, exp_oy));
+            assert_eq!((cx, cy), (x, y));
+            assert_eq!(compute_corner_pos(rect, w, h, &pos, ox, oy), (cx, cy));
+        }
+
+        // Clamping out-of-bounds drop coordinates
+        let (pos, ox, oy, cx, cy) = snap_rect_to_corner(rect, 3000, -50, w, h);
+        assert_eq!(pos, "top-right");
+        assert_eq!((ox, oy, cx, cy), (0, 0, 1920 - w, 0));
     }
 }

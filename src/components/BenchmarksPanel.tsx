@@ -12,6 +12,7 @@ import {
 } from "../lib/tauri";
 import GameCoverArt from "./GameCoverArt";
 import ConfirmDialog from "./ConfirmDialog";
+import ShortcutText from "./ShortcutText";
 
 const BenchmarkDetailModal = lazy(() => import("./BenchmarkDetailModal"));
 const PAGE_SIZE = 10;
@@ -150,7 +151,7 @@ export default function BenchmarksPanel({
             {t("benchmarks.title")}
           </div>
           <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-            {t("benchmarks.subtitle")}
+            <ShortcutText text={t("benchmarks.subtitle")} />
           </p>
         </div>
         {rows.length > 0 && (
@@ -170,7 +171,7 @@ export default function BenchmarksPanel({
 
       {rows.length === 0 ? (
         <div className="px-5 py-8 text-center text-xs text-[var(--ink-muted)]">
-          {t("benchmarks.empty")}
+          <ShortcutText text={t("benchmarks.empty")} />
         </div>
       ) : (
         <div className="overflow-x-auto">

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Cloud, Copy, Download, KeyRound, RefreshCw, Trash2, Upload } from "lucide-react";
+import { Copy, Download, KeyRound, RefreshCw, Trash2, Upload } from "lucide-react";
 import {
   deleteCloudData,
   enableCloudSync,
@@ -189,10 +189,7 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
       {/* Cloud Sync */}
       <section className="igt-panel space-y-4 p-5">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Cloud className="h-4 w-4 text-[var(--accent-ink)]" />
-          {t("sync.title")}
-        </div>
+        <h2 className="text-sm font-semibold">{t("sync.title")}</h2>
         <p className="text-xs text-[var(--ink-secondary)]">{t("sync.subtitle")}</p>
 
         {status?.enabled ? (
@@ -258,7 +255,6 @@ export default function SyncBackupPanel({ onDataChanged }: SyncBackupPanelProps)
               onClick={() => setPending({ kind: "enable" })}
               className="igt-btn-primary"
             >
-              <Cloud className="h-3.5 w-3.5" />
               {t("sync.enableBtn")}
             </button>
 

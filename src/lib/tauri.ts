@@ -824,6 +824,13 @@ export async function onBenchmarkCompleted(
   return listen<BenchmarkRecord>("benchmark-completed", (e) => cb(e.payload));
 }
 
+export async function onOverlayConfigUpdated(
+  cb: (cfg: OverlayConfig) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<OverlayConfig>("overlay-config-updated", (e) => cb(e.payload));
+}
+
 export async function getGlobalPlaytime(): Promise<[number, number]> {
   if (!isTauriRuntime()) return [0, 0];
   return invoke<[number, number]>("get_global_playtime");

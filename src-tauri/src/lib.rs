@@ -209,6 +209,25 @@ pub fn run() {
             app.manage(OverlayState::new(hw));
             app.manage(AppQuitFlag::default());
 
+            let app_handle_pos = app.handle().clone();
+            app.state::<OverlayState>().host.set_on_position_changed(
+                move |position, offset_x, offset_y| {
+                    let db = app_handle_pos.state::<Database>();
+                    let mut cfg = overlay::load_config(&db);
+                    cfg.position = position;
+                    cfg.offset_x = offset_x;
+                    cfg.offset_y = offset_y;
+                    if let Err(err) = overlay::save_config(&db, &cfg) {
+                        log::warn!("Failed to save dragged overlay position: {}", err);
+                    }
+                    app_handle_pos
+                        .state::<Arc<WatcherState>>()
+                        .invalidate_config_cache();
+                    overlay::configure_overlay_window(&app_handle_pos, &cfg);
+                    let _ = app_handle_pos.emit("overlay-config-updated", &cfg);
+                },
+            );
+
             // Register global hotkeys:
             //   Ctrl+Shift+F -> toggle native FPS overlay
             //   Ctrl+Shift+C -> trigger in-game Game Completed celebration overlay
