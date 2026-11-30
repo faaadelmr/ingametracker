@@ -226,17 +226,22 @@ pub fn enable_cpu_temp_service() -> Result<(), String> {
             "CPU Temp background helper can only be enabled when In Game Tracker is installed in Program Files."
                 .to_string()
         })?;
-        let exe_str = escape_ps_single_quoted(&trusted_exe.to_string_lossy());
+        let exe_raw = trusted_exe.to_string_lossy();
+        let exe_clean = exe_raw.strip_prefix(r"\\?\").unwrap_or(&exe_raw);
+        let exe_str = escape_ps_single_quoted(exe_clean);
 
         let ps_script = format!(
-            "$a = New-ScheduledTaskAction -Execute '{}' -Argument '--pipe'; \
+            "$ErrorActionPreference = 'Stop'; \
+             Get-Process -Name 'igt-sensor' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 150; \
+             $a = New-ScheduledTaskAction -Execute '{}' -Argument '--pipe'; \
              $t = New-ScheduledTaskTrigger -AtLogOn; \
              $p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; \
              $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
              Register-ScheduledTask -TaskName '{}' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null; \
-             Start-ScheduledTask -TaskName '{}'; \
-             exit 0",
-            exe_str, SENSOR_TASK_NAME, SENSOR_TASK_NAME
+             Enable-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue | Out-Null; \
+             Start-ScheduledTask -TaskName '{}'",
+            exe_str, SENSOR_TASK_NAME, SENSOR_TASK_NAME, SENSOR_TASK_NAME
         );
 
         run_ps_privileged(&ps_script)
@@ -256,6 +261,7 @@ pub fn disable_cpu_temp_service() -> Result<(), String> {
             "Stop-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue; \
              Unregister-ScheduledTask -TaskName '{}' -Confirm:$false -ErrorAction SilentlyContinue; \
              Get-Process -Name 'igt-sensor' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 150; \
              exit 0",
             SENSOR_TASK_NAME, SENSOR_TASK_NAME
         );

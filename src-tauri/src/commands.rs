@@ -287,10 +287,16 @@ pub fn enable_cpu_temp_service(
     db: State<'_, Database>,
     hub: State<'_, Arc<Mutex<SensorHub>>>,
 ) -> Result<PermissionStatus, String> {
-    let cur = permissions::check_permissions(false, false, true);
+    let pipe_already = hub
+        .lock()
+        .map(|mut h| h.try_reconnect_pipe())
+        .unwrap_or(false);
+    let cur = permissions::check_permissions(pipe_already, false, true);
 
-    // If running non-elevated from Program Files without the Scheduled Task yet, install & start it via UAC
-    if !cur.is_elevated && cur.can_install_sensor_service && !cur.sensor_task_installed {
+    // If running from Program Files and the Scheduled Task is missing or its pipe isn't active yet,
+    // (re-)register and start it (via UAC if non-elevated, or directly if elevated).
+    let expect_pipe = cur.can_install_sensor_service;
+    if expect_pipe && (!cur.sensor_task_installed || !pipe_already) {
         permissions::enable_cpu_temp_service()?;
     }
 
@@ -298,14 +304,14 @@ pub fn enable_cpu_temp_service(
         .map_err(|e| e.to_string())?;
 
     if let Ok(mut h) = hub.lock() {
-        h.set_sidecar_enabled(true);
+        // Defer local child sidecar spawn while waiting for the elevated Named Pipe to come up
+        h.set_sidecar_enabled_with_spawn(true, !expect_pipe);
     }
 
-    // If a background pipe task is installed (or just registered), give it a short window to accept connections
-    let expect_pipe = !cur.is_elevated && cur.can_install_sensor_service;
-    let mut pipe_active = false;
+    // Give the background pipe helper a short window to initialize LibreHardwareMonitor & open the pipe
+    let mut pipe_active = pipe_already;
     if expect_pipe || cur.sensor_task_installed {
-        let attempts = if expect_pipe { 15 } else { 4 };
+        let attempts = if expect_pipe { 18 } else { 4 };
         for _ in 0..attempts {
             if hub
                 .lock()
@@ -323,6 +329,9 @@ pub fn enable_cpu_temp_service(
         .lock()
         .map(|mut h| {
             let p = pipe_active || h.is_pipe_connected();
+            if !p && !h.is_local_sidecar_running() {
+                let _ = h.has_sidecar();
+            }
             let s = h.is_local_sidecar_running();
             (p, s)
         })

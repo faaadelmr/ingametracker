@@ -524,10 +524,21 @@ impl SensorHub {
     }
 
     pub fn set_sidecar_enabled(&mut self, enabled: bool) {
+        self.set_sidecar_enabled_with_spawn(enabled, true);
+    }
+
+    pub fn set_sidecar_enabled_with_spawn(
+        &mut self,
+        enabled: bool,
+        spawn_fallback_immediately: bool,
+    ) {
         self.sidecar_enabled = enabled;
         if !enabled {
             self.shutdown();
-        } else if !self.try_reconnect_pipe() && !self.is_local_sidecar_running() {
+        } else if !self.try_reconnect_pipe()
+            && spawn_fallback_immediately
+            && !self.is_local_sidecar_running()
+        {
             self.sidecar = SidecarSensor::try_spawn();
         }
     }

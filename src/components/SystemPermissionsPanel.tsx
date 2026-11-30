@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Cpu, RefreshCw, ShieldCheck } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import {
   checkForAppUpdate,
   checkPermissions,
@@ -30,7 +30,7 @@ export default function SystemPermissionsPanel() {
 
   const needsPerfGroup = perms !== null && !perms.inPerfLogUsers && !perms.isElevated;
   const isRunning = Boolean(
-    perms && (perms.sensorPipeActive || perms.sensorSidecarActive || perms.sensorTaskInstalled),
+    perms && (perms.sensorPipeActive || perms.sensorSidecarActive),
   );
   const isFullyActive = Boolean(
     perms &&
@@ -51,6 +51,17 @@ export default function SystemPermissionsPanel() {
   const canUpgradeToService = Boolean(isLimitedNonAdmin && perms?.canInstallSensorService);
   const disableNeedsUac = Boolean(perms?.sensorTaskInstalled && !perms?.isElevated);
   const enableNeedsUac = Boolean(!perms?.isElevated && perms?.canInstallSensorService);
+
+  useEffect(() => {
+    if (!isStarting) return;
+    let count = 0;
+    const timer = setInterval(() => {
+      count += 1;
+      refresh();
+      if (count >= 5) clearInterval(timer);
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [isStarting, refresh]);
 
   async function handleEnablePerms() {
     setBusy(true);
@@ -122,7 +133,6 @@ export default function SystemPermissionsPanel() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-              <Cpu className="h-4 w-4 text-[var(--accent-ink)]" />
               {t("systemPerms.cpuServiceTitle")}
               <span
                 className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
@@ -156,7 +166,6 @@ export default function SystemPermissionsPanel() {
                   onClick={handleEnableCpuSensor}
                   className="igt-btn-primary"
                 >
-                  <ShieldCheck className="h-3.5 w-3.5" />
                   {t("systemPerms.enableCpuService")}
                 </button>
                 <button
@@ -175,7 +184,6 @@ export default function SystemPermissionsPanel() {
                 onClick={handleDisableCpuSensor}
                 className="igt-btn-danger"
               >
-                <ShieldCheck className="h-3.5 w-3.5" />
                 {disableNeedsUac
                   ? t("systemPerms.disableCpuService")
                   : t("systemPerms.disableCpuSimple")}
@@ -187,7 +195,6 @@ export default function SystemPermissionsPanel() {
                 onClick={handleEnableCpuSensor}
                 className="igt-btn-primary"
               >
-                <ShieldCheck className="h-3.5 w-3.5" />
                 {enableNeedsUac
                   ? t("systemPerms.enableCpuService")
                   : t("systemPerms.enableCpuSimple")}
@@ -220,10 +227,7 @@ export default function SystemPermissionsPanel() {
       <section className="igt-panel space-y-3 p-5">
         <div className="flex items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              <RefreshCw className="h-4 w-4 text-[var(--accent-ink)]" />
-              {t("systemPerms.title")}
-            </div>
+            <h2 className="text-sm font-semibold">{t("systemPerms.title")}</h2>
             <p className="mt-1 text-xs text-[var(--ink-secondary)]">
               {t("systemPerms.subtitle")}
             </p>
@@ -249,7 +253,6 @@ export default function SystemPermissionsPanel() {
               onClick={handleEnablePerms}
               className="igt-btn-primary"
             >
-              <ShieldCheck className="h-3.5 w-3.5" />
               {t("systemPerms.enableBtn")}
             </button>
           </div>
