@@ -68,6 +68,12 @@ fn default_video_fps() -> u32 {
     60
 }
 
+fn default_opacity() -> u8 {
+    100
+}
+
+pub const MIN_OVERLAY_OPACITY: u8 = 15;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayConfig {
@@ -78,6 +84,8 @@ pub struct OverlayConfig {
     pub font_size: u32,
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    #[serde(default = "default_opacity")]
+    pub opacity: u8,
     pub show_background: bool,
     pub show_frametime_graph: bool,
     pub playtime_mode: String,  // "both" | "today" | "all_time" | "off"
@@ -143,6 +151,7 @@ impl Default for OverlayConfig {
             offset_y: 16,
             font_size: 13,
             font_family: default_font_family(),
+            opacity: default_opacity(),
             show_background: true,
             show_frametime_graph: true,
             playtime_mode: "both".to_string(),
@@ -236,15 +245,20 @@ impl OverlayState {
 }
 
 pub fn load_config(db: &Database) -> OverlayConfig {
-    db.get_setting_raw("overlay_config")
+    let mut cfg = db
+        .get_setting_raw("overlay_config")
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<OverlayConfig>(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.opacity = cfg.opacity.clamp(MIN_OVERLAY_OPACITY, 100);
+    cfg
 }
 
 pub fn save_config(db: &Database, cfg: &OverlayConfig) -> Result<(), String> {
-    let json = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+    let mut normalized = cfg.clone();
+    normalized.opacity = normalized.opacity.clamp(MIN_OVERLAY_OPACITY, 100);
+    let json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
     db.set_setting_raw("overlay_config", &json)
         .map_err(|e| e.to_string())
 }
@@ -398,6 +412,13 @@ pub fn toggle_overlay_hotkey(app: &AppHandle) {
     } else {
         state.set_user_hidden(false);
         set_overlay_visible(app, true);
+    }
+}
+
+pub fn toggle_opacity_slider_hotkey(app: &AppHandle) {
+    let state = app.state::<OverlayState>();
+    if state.host.is_visible() {
+        state.host.toggle_opacity_slider();
     }
 }
 

@@ -341,6 +341,7 @@ export interface OverlayConfig {
   offsetY: number;
   fontSize: number;
   fontFamily: string;
+  opacity: number;
   showBackground: boolean;
   showFrametimeGraph: boolean;
   playtimeMode: "both" | "today" | "all_time" | "off";
@@ -381,6 +382,7 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   offsetY: 16,
   fontSize: 13,
   fontFamily: "Segoe UI",
+  opacity: 100,
   showBackground: true,
   showFrametimeGraph: true,
   playtimeMode: "both",
