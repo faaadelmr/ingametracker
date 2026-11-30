@@ -36,7 +36,6 @@ export default function OverlaySettingsPanel() {
   );
   const [previewing, setPreviewing] = useState(false);
   const [celebrating, setCelebrating] = useState(false);
-  const [showInlinePreview, setShowInlinePreview] = useState(true);
   const [waveTick, setWaveTick] = useState(0);
 
   useEffect(() => {
@@ -64,12 +63,11 @@ export default function OverlaySettingsPanel() {
   }, []);
 
   useEffect(() => {
-    if (!showInlinePreview) return;
     const timer = setInterval(() => {
       setWaveTick((n) => (n + 1) % INLINE_WAVE_MS.length);
     }, 800);
     return () => clearInterval(timer);
-  }, [showInlinePreview]);
+  }, []);
 
   async function update(patch: Partial<OverlayConfig>) {
     const next = { ...config, ...patch };
@@ -540,261 +538,157 @@ export default function OverlaySettingsPanel() {
       </div>
 
       {/* Granular per-row metric checkboxes + Inline Live Preview */}
-      <div className="grid grid-cols-1 gap-5 border-t border-[var(--border-subtle)] pt-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(340px,0.85fr)]">
-        <div className="space-y-2.5 text-xs">
+      <div className="grid grid-cols-1 gap-5 border-t border-[var(--border-subtle)] pt-4 lg:grid-cols-[minmax(0,1.08fr)_minmax(360px,0.92fr)] lg:items-start">
+        <div className="flex flex-col gap-2 text-xs">
           <div className="igt-label">{t("overlay.metricsTitle")}</div>
 
-          {/* CPU */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--signal-cpu)]">
-              <input
-                type="checkbox"
-                checked={config.showCpu}
-                onChange={(e) => update({ showCpu: e.target.checked })}
-                className="accent-emerald-500"
-              />
-              CPU
-            </label>
-            <div className={`flex flex-wrap gap-3 ${!config.showCpu ? "pointer-events-none opacity-40" : ""}`}>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showCpuUsage}
-                  onChange={(e) => update({ showCpuUsage: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Usage %
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showCpuTemp}
-                  onChange={(e) => update({ showCpuTemp: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Temp °C
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showCpuClock}
-                  onChange={(e) => update({ showCpuClock: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Clock MHz
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showCpuPower}
-                  onChange={(e) => update({ showCpuPower: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Power W
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showCpuCores}
-                  onChange={(e) => update({ showCpuCores: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Cores / Threads
-              </label>
-            </div>
-          </div>
-
-          {/* GPU */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--signal-gpu)]">
-              <input
-                type="checkbox"
-                checked={config.showGpu}
-                onChange={(e) => update({ showGpu: e.target.checked })}
-                className="accent-emerald-500"
-              />
-              GPU
-            </label>
-            <div className={`flex flex-wrap gap-3 ${!config.showGpu ? "pointer-events-none opacity-40" : ""}`}>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showGpuUsage}
-                  onChange={(e) => update({ showGpuUsage: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Usage %
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showGpuTemp}
-                  onChange={(e) => update({ showGpuTemp: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Temp °C
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showGpuVram}
-                  onChange={(e) => update({ showGpuVram: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                VRAM
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showGpuClock}
-                  onChange={(e) => update({ showGpuClock: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Clock MHz
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showGpuPower}
-                  onChange={(e) => update({ showGpuPower: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Power W
-              </label>
-            </div>
-          </div>
-
-          {/* RAM */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--signal-ram)]">
-              <input
-                type="checkbox"
-                checked={config.showRam}
-                onChange={(e) => update({ showRam: e.target.checked })}
-                className="accent-emerald-500"
-              />
-              RAM
-            </label>
-            <div className={`flex flex-wrap gap-3 ${!config.showRam ? "pointer-events-none opacity-40" : ""}`}>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showRamGame}
-                  onChange={(e) => update({ showRamGame: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Game RAM
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showRamSystem}
-                  onChange={(e) => update({ showRamSystem: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                System RAM
-              </label>
-            </div>
-          </div>
-
-          {/* FPS */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <label className="flex w-16 items-center gap-1.5 font-semibold text-[var(--accent-ink)]">
-              <input
-                type="checkbox"
-                checked={config.showFps}
-                onChange={(e) => update({ showFps: e.target.checked })}
-                className="accent-emerald-500"
-              />
-              FPS
-            </label>
-            <div className={`flex flex-wrap gap-3 ${!config.showFps ? "pointer-events-none opacity-40" : ""}`}>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showFpsLow1}
-                  onChange={(e) => update({ showFpsLow1: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                1% Low
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showFpsLow01}
-                  onChange={(e) => update({ showFpsLow01: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                0.1% Low
-              </label>
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={config.showFpsFrametime}
-                  onChange={(e) => update({ showFpsFrametime: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                Frametime ms
-              </label>
-            </div>
-          </div>
-
-          {/* Playtime display & scope */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-0.5">
-            <span className="w-16 font-semibold text-[var(--ink-secondary)]">
-              {t("overlay.playtimeRow")}
-            </span>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label={t("overlay.playtimeMode")}
-                value={config.playtimeMode}
-                onChange={(e) =>
-                  update({ playtimeMode: e.target.value as OverlayConfig["playtimeMode"] })
-                }
-                className="igt-select px-2.5 py-1 text-xs"
+          <div className="igt-well divide-y divide-[var(--border-subtle)] overflow-hidden">
+            {(
+              [
+                {
+                  id: "cpu",
+                  label: "CPU",
+                  color: "var(--signal-cpu)",
+                  enabled: config.showCpu,
+                  onToggle: (v: boolean) => update({ showCpu: v }),
+                  chips: [
+                    { label: "Usage %", checked: config.showCpuUsage, onChange: (v: boolean) => update({ showCpuUsage: v }) },
+                    { label: "Temp °C", checked: config.showCpuTemp, onChange: (v: boolean) => update({ showCpuTemp: v }) },
+                    { label: "Clock MHz", checked: config.showCpuClock, onChange: (v: boolean) => update({ showCpuClock: v }) },
+                    { label: "Power W", checked: config.showCpuPower, onChange: (v: boolean) => update({ showCpuPower: v }) },
+                    { label: "Cores / Threads", checked: config.showCpuCores, onChange: (v: boolean) => update({ showCpuCores: v }) },
+                  ],
+                },
+                {
+                  id: "gpu",
+                  label: "GPU",
+                  color: "var(--signal-gpu)",
+                  enabled: config.showGpu,
+                  onToggle: (v: boolean) => update({ showGpu: v }),
+                  chips: [
+                    { label: "Usage %", checked: config.showGpuUsage, onChange: (v: boolean) => update({ showGpuUsage: v }) },
+                    { label: "Temp °C", checked: config.showGpuTemp, onChange: (v: boolean) => update({ showGpuTemp: v }) },
+                    { label: "VRAM", checked: config.showGpuVram, onChange: (v: boolean) => update({ showGpuVram: v }) },
+                    { label: "Clock MHz", checked: config.showGpuClock, onChange: (v: boolean) => update({ showGpuClock: v }) },
+                    { label: "Power W", checked: config.showGpuPower, onChange: (v: boolean) => update({ showGpuPower: v }) },
+                  ],
+                },
+                {
+                  id: "ram",
+                  label: "RAM",
+                  color: "var(--signal-ram)",
+                  enabled: config.showRam,
+                  onToggle: (v: boolean) => update({ showRam: v }),
+                  chips: [
+                    { label: "Game RAM", checked: config.showRamGame, onChange: (v: boolean) => update({ showRamGame: v }) },
+                    { label: "System RAM", checked: config.showRamSystem, onChange: (v: boolean) => update({ showRamSystem: v }) },
+                  ],
+                },
+                {
+                  id: "fps",
+                  label: "FPS",
+                  color: "var(--accent-ink)",
+                  enabled: config.showFps,
+                  onToggle: (v: boolean) => update({ showFps: v }),
+                  chips: [
+                    { label: "1% Low", checked: config.showFpsLow1, onChange: (v: boolean) => update({ showFpsLow1: v }) },
+                    { label: "0.1% Low", checked: config.showFpsLow01, onChange: (v: boolean) => update({ showFpsLow01: v }) },
+                    { label: "Frametime ms", checked: config.showFpsFrametime, onChange: (v: boolean) => update({ showFpsFrametime: v }) },
+                  ],
+                },
+              ] as const
+            ).map((row) => (
+              <div
+                key={row.id}
+                className="grid grid-cols-1 gap-2 px-3 py-2.5 sm:grid-cols-[80px_minmax(0,1fr)] sm:items-center"
               >
-                <option value="both">{t("overlay.ptBoth")}</option>
-                <option value="today">{t("overlay.ptToday")}</option>
-                <option value="all_time">{t("overlay.ptAllTime")}</option>
-                <option value="off">{t("overlay.ptOff")}</option>
-              </select>
-              <select
-                aria-label={t("overlay.playtimeScope")}
-                value={config.playtimeScope}
-                disabled={config.playtimeMode === "off"}
-                onChange={(e) =>
-                  update({ playtimeScope: e.target.value as OverlayConfig["playtimeScope"] })
-                }
-                className={`igt-select px-2.5 py-1 text-xs ${
-                  config.playtimeMode === "off" ? "pointer-events-none opacity-40" : ""
-                }`}
-              >
-                <option value="game">{t("overlay.scopeGame")}</option>
-                <option value="all">{t("overlay.scopeAll")}</option>
-              </select>
-            </div>
-          </div>
+                <label className="inline-flex cursor-pointer items-center gap-2 font-semibold select-none">
+                  <input
+                    type="checkbox"
+                    checked={row.enabled}
+                    onChange={(e) => row.onToggle(e.target.checked)}
+                    className="h-3.5 w-3.5 shrink-0 accent-emerald-500"
+                  />
+                  <span
+                    className="inline-flex items-center gap-1.5"
+                    style={{ color: row.color }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: row.color }}
+                      aria-hidden="true"
+                    />
+                    {row.label}
+                  </span>
+                </label>
 
-          {/* Visual extras */}
-          <div className="flex flex-wrap gap-x-5 gap-y-2 border-t border-[var(--border-subtle)] pt-2.5">
-            <label className="flex items-center gap-1.5">
-              <input
-                type="checkbox"
+                <div
+                  className={`flex flex-wrap gap-1.5 transition-opacity ${
+                    !row.enabled ? "pointer-events-none opacity-40" : ""
+                  }`}
+                >
+                  {row.chips.map((chip) => (
+                    <MetricChip
+                      key={chip.label}
+                      label={chip.label}
+                      checked={chip.checked}
+                      disabled={!row.enabled}
+                      onChange={chip.onChange}
+                    />
+                  ))}
+                </div>
+              </div>
+            ))}
+
+            {/* Playtime display & scope */}
+            <div className="grid grid-cols-1 gap-2 px-3 py-2.5 sm:grid-cols-[80px_minmax(0,1fr)] sm:items-center">
+              <span className="font-semibold text-[var(--ink-secondary)]">
+                {t("overlay.playtimeRow")}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label={t("overlay.playtimeMode")}
+                  value={config.playtimeMode}
+                  onChange={(e) =>
+                    update({ playtimeMode: e.target.value as OverlayConfig["playtimeMode"] })
+                  }
+                  className="igt-select px-2.5 py-1 text-xs"
+                >
+                  <option value="both">{t("overlay.ptBoth")}</option>
+                  <option value="today">{t("overlay.ptToday")}</option>
+                  <option value="all_time">{t("overlay.ptAllTime")}</option>
+                  <option value="off">{t("overlay.ptOff")}</option>
+                </select>
+                <select
+                  aria-label={t("overlay.playtimeScope")}
+                  value={config.playtimeScope}
+                  disabled={config.playtimeMode === "off"}
+                  onChange={(e) =>
+                    update({ playtimeScope: e.target.value as OverlayConfig["playtimeScope"] })
+                  }
+                  className={`igt-select px-2.5 py-1 text-xs ${
+                    config.playtimeMode === "off" ? "pointer-events-none opacity-40" : ""
+                  }`}
+                >
+                  <option value="game">{t("overlay.scopeGame")}</option>
+                  <option value="all">{t("overlay.scopeAll")}</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Visual extras */}
+            <div className="flex flex-wrap items-center gap-2 bg-[var(--surface-elevated)]/35 px-3 py-2.5">
+              <MetricChip
+                label={t("overlay.background")}
                 checked={config.showBackground}
-                onChange={(e) => update({ showBackground: e.target.checked })}
-                className="accent-emerald-500"
+                onChange={(v) => update({ showBackground: v })}
               />
-              {t("overlay.background")}
-            </label>
-            <label className="flex items-center gap-1.5">
-              <input
-                type="checkbox"
+              <MetricChip
+                label={t("overlay.miniGraph")}
                 checked={config.showFrametimeGraph}
-                onChange={(e) => update({ showFrametimeGraph: e.target.checked })}
-                className="accent-emerald-500"
+                onChange={(v) => update({ showFrametimeGraph: v })}
               />
-              {t("overlay.miniGraph")}
-            </label>
+            </div>
           </div>
         </div>
 
@@ -802,8 +696,6 @@ export default function OverlaySettingsPanel() {
         <InlineOverlayPreview
           config={config}
           hardware={hardware}
-          enabled={showInlinePreview}
-          onToggleEnabled={setShowInlinePreview}
           waveTick={waveTick}
           onPositionCommit={(position, offsetX, offsetY) =>
             update({ position, offsetX, offsetY })
@@ -856,19 +748,59 @@ function snapBoxToCorner(
   return { position, cx, cy };
 }
 
+function MetricChip({
+  label,
+  checked,
+  disabled = false,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <label
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors select-none focus-within:ring-1 focus-within:ring-[var(--accent)] ${
+        checked
+          ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--ink-primary)]"
+          : "border-[var(--border-subtle)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
+      }`}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+        className="h-3 w-3 shrink-0 accent-emerald-500"
+      />
+      <span>{label}</span>
+    </label>
+  );
+}
+
+function cornerLabelKey(position: OverlayConfig["position"]): string {
+  switch (position) {
+    case "top-right":
+      return "overlay.posTopRight";
+    case "bottom-left":
+      return "overlay.posBottomLeft";
+    case "bottom-right":
+      return "overlay.posBottomRight";
+    default:
+      return "overlay.posTopLeft";
+  }
+}
+
 function InlineOverlayPreview({
   config,
   hardware,
-  enabled,
-  onToggleEnabled,
   waveTick,
   onPositionCommit,
   onOffsetChange,
 }: {
   config: OverlayConfig;
   hardware: HardwareInfo | null;
-  enabled: boolean;
-  onToggleEnabled: (next: boolean) => void;
   waveTick: number;
   onPositionCommit: (
     position: OverlayConfig["position"],
@@ -899,7 +831,6 @@ function InlineOverlayPreview({
   const { vw: virtualW, vh: virtualH } = parseVirtualResolution(hardware?.resolution);
 
   useLayoutEffect(() => {
-    if (!enabled) return;
     const measure = () => {
       if (canvasRef.current) {
         setCanvasSize({
@@ -919,7 +850,7 @@ function InlineOverlayPreview({
     if (canvasRef.current) ro.observe(canvasRef.current);
     if (hudRef.current) ro.observe(hudRef.current);
     return () => ro.disconnect();
-  }, [enabled, config]);
+  }, [config]);
 
   const scaleX = canvasSize.w / virtualW;
   const scaleY = canvasSize.h / virtualH;
@@ -1028,33 +959,34 @@ function InlineOverlayPreview({
     .join(" ");
   const target60Y = (svgH - (16.67 / 24) * (svgH - 4) - 2).toFixed(1);
 
+  const activePosition = dragPos ? dragPos.position : config.position;
+  const activeOffsetX = dragPos ? dragPos.offsetX : config.offsetX;
+  const activeOffsetY = dragPos ? dragPos.offsetY : config.offsetY;
+  const cornerLabel = t(cornerLabelKey(activePosition));
+  const dragBadgePos =
+    activePosition === "bottom-right" ? "bottom-2.5 left-2.5" : "bottom-2.5 right-2.5";
+
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="igt-label">{t("overlay.inlinePreview")}</span>
-        <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--ink-secondary)]">
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(e) => onToggleEnabled(e.target.checked)}
-            className="h-3.5 w-3.5 accent-emerald-500"
-          />
-          {t("overlay.inlinePreviewShow")}
-        </label>
-      </div>
+      <div className="igt-label">{t("overlay.inlinePreview")}</div>
 
-      {enabled && (
-        <>
+      <div className="igt-well overflow-hidden">
           <div
             ref={canvasRef}
-            className="relative aspect-[16/9] min-h-[210px] w-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[#0b0f17] select-none"
+            className="relative aspect-[16/9] min-h-[210px] w-full overflow-hidden border-b border-[var(--border-subtle)] bg-[#090d14] select-none"
             style={{
               backgroundImage:
-                "linear-gradient(to right, rgba(148,163,184,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.06) 1px, transparent 1px)",
+                "linear-gradient(to right, rgba(148,163,184,0.055) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.055) 1px, transparent 1px)",
               backgroundSize: "25% 25%",
             }}
           >
-            {/* Subtle center crosshair guide while dragging */}
+            {/* Subtle safe-margin frame inside simulated 16:9 display */}
+            <div
+              className="pointer-events-none absolute inset-2.5 rounded border border-white/[0.05]"
+              aria-hidden="true"
+            />
+
+            {/* Center crosshair guide while dragging */}
             {dragPos && (
               <>
                 <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-emerald-400/25" />
@@ -1074,9 +1006,9 @@ function InlineOverlayPreview({
                 fontFamily,
                 fontSize: `${fontPx}px`,
               }}
-              className={`absolute max-w-[92%] cursor-grab rounded px-2.5 py-1.5 leading-tight transition-shadow active:cursor-grabbing ${
+              className={`absolute max-w-[92%] cursor-grab rounded-md px-2.5 py-1.5 leading-tight transition-shadow active:cursor-grabbing ${
                 config.showBackground
-                  ? "border border-white/15 bg-[#0d1117]/90 shadow-lg"
+                  ? "border border-white/15 bg-[#0d1117]/92 shadow-lg"
                   : "border border-dashed border-white/20 bg-transparent"
               } ${dragPos ? "ring-2 ring-emerald-400/70" : "hover:ring-1 hover:ring-white/30"}`}
             >
@@ -1088,8 +1020,8 @@ function InlineOverlayPreview({
                 <div className="space-y-0.5 tabular-nums">
                   {config.showCpu && (
                     <>
-                      <div className="flex flex-wrap items-baseline gap-x-1.5">
-                        <span className="min-w-[64px] font-semibold text-[#38bdf8]">
+                      <div className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="min-w-[54px] font-semibold text-[#38bdf8]">
                           {cpuLabel}
                         </span>
                         <span className="text-slate-100">
@@ -1104,8 +1036,8 @@ function InlineOverlayPreview({
                         </span>
                       </div>
                       {config.showCpuCores && (
-                        <div className="flex flex-wrap items-baseline gap-x-1.5 text-[0.88em]">
-                          <span className="min-w-[64px] text-[#38bdf8]/85">
+                        <div className="flex flex-wrap items-baseline gap-x-2 text-[0.88em]">
+                          <span className="min-w-[54px] text-[#38bdf8]/85">
                             Cores
                           </span>
                           <span className="text-slate-300">
@@ -1117,8 +1049,8 @@ function InlineOverlayPreview({
                   )}
 
                   {config.showGpu && (
-                    <div className="flex flex-wrap items-baseline gap-x-1.5">
-                      <span className="min-w-[64px] font-semibold text-[#f59e0b]">
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <span className="min-w-[54px] font-semibold text-[#f59e0b]">
                         {gpuLabel}
                       </span>
                       <span className="text-slate-100">
@@ -1136,8 +1068,8 @@ function InlineOverlayPreview({
                   )}
 
                   {config.showRam && (
-                    <div className="flex flex-wrap items-baseline gap-x-1.5">
-                      <span className="min-w-[64px] font-semibold text-[#a78bfa]">
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <span className="min-w-[54px] font-semibold text-[#a78bfa]">
                         RAM
                       </span>
                       <span className="text-slate-100">
@@ -1150,8 +1082,8 @@ function InlineOverlayPreview({
                   )}
 
                   {config.showFps && (
-                    <div className="flex flex-wrap items-baseline gap-x-1.5">
-                      <span className="min-w-[64px] font-semibold text-[#34d399]">
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <span className="min-w-[54px] font-semibold text-[#34d399]">
                         D3D12
                       </span>
                       <span className="font-bold text-[#34d399]">{curFps} FPS</span>
@@ -1174,8 +1106,8 @@ function InlineOverlayPreview({
                   )}
 
                   {config.playtimeMode !== "off" && (
-                    <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 border-t border-white/10 pt-0.5 text-[0.9em]">
-                      <span className="min-w-[64px] text-slate-400">
+                    <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 border-t border-white/10 pt-0.5 text-[0.9em]">
+                      <span className="min-w-[54px] text-slate-400">
                         {config.playtimeScope === "all" ? "All Games" : "Sample Game"}
                       </span>
                       <span className="text-slate-200">
@@ -1222,62 +1154,76 @@ function InlineOverlayPreview({
             </div>
 
             {dragPos && (
-              <div className="pointer-events-none absolute bottom-2 right-2 rounded bg-black/75 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-                {dragPos.position} · X {dragPos.offsetX}px · Y {dragPos.offsetY}px
+              <div
+                className={`pointer-events-none absolute ${dragBadgePos} rounded border border-emerald-400/35 bg-black/80 px-2 py-0.5 font-mono text-[10px] text-emerald-300`}
+              >
+                {cornerLabel} · X {dragPos.offsetX}px · Y {dragPos.offsetY}px
               </div>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
-            <span className="leading-relaxed">
+          <div className="space-y-2 px-3 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-2 py-1 text-[11px]">
+                <span className="font-medium text-[var(--ink-primary)]">{cornerLabel}</span>
+                <span className="text-[var(--ink-muted)]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono text-[10.5px] text-[var(--ink-secondary)]">
+                  {virtualW}×{virtualH}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-secondary)]">
+                <label className="flex items-center gap-1">
+                  <span className="font-mono text-[10.5px] font-semibold">X</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={virtualW}
+                    value={activeOffsetX}
+                    onChange={(e) =>
+                      onOffsetChange(
+                        Math.max(0, Math.round(Number(e.target.value) || 0)),
+                        config.offsetY,
+                      )
+                    }
+                    className="igt-input w-14 px-1.5 py-0.5 text-right font-mono text-[11px]"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  <span className="font-mono text-[10.5px] font-semibold">Y</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={virtualH}
+                    value={activeOffsetY}
+                    onChange={(e) =>
+                      onOffsetChange(
+                        config.offsetX,
+                        Math.max(0, Math.round(Number(e.target.value) || 0)),
+                      )
+                    }
+                    className="igt-input w-14 px-1.5 py-0.5 text-right font-mono text-[11px]"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => onOffsetChange(16, 16)}
+                  className="igt-btn-secondary !px-2 !py-1 text-[11px]"
+                  title={`${t("overlay.resetPosition")} (16, 16)`}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  {t("overlay.resetPosition")}
+                </button>
+              </div>
+            </div>
+
+            <div className="border-t border-[var(--border-subtle)] pt-2 text-[11px] leading-snug text-[var(--ink-secondary)]">
               <ShortcutText text={t("overlay.inlineDragHint")} />
-            </span>
-            <div className="flex items-center gap-1.5">
-              <label className="flex items-center gap-1">
-                <span>X</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={virtualW}
-                  value={dragPos ? dragPos.offsetX : config.offsetX}
-                  onChange={(e) =>
-                    onOffsetChange(
-                      Math.max(0, Math.round(Number(e.target.value) || 0)),
-                      config.offsetY,
-                    )
-                  }
-                  className="igt-input w-14 px-1.5 py-0.5 text-right font-mono text-[11px]"
-                />
-              </label>
-              <label className="flex items-center gap-1">
-                <span>Y</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={virtualH}
-                  value={dragPos ? dragPos.offsetY : config.offsetY}
-                  onChange={(e) =>
-                    onOffsetChange(
-                      config.offsetX,
-                      Math.max(0, Math.round(Number(e.target.value) || 0)),
-                    )
-                  }
-                  className="igt-input w-14 px-1.5 py-0.5 text-right font-mono text-[11px]"
-                />
-              </label>
-              <button
-                type="button"
-                onClick={() => onOffsetChange(16, 16)}
-                className="igt-btn-secondary !px-2 !py-0.5 text-[11px]"
-                title={`${t("overlay.resetPosition")} (16, 16)`}
-              >
-                <RotateCcw className="h-3 w-3" />
-                {t("overlay.resetPosition")}
-              </button>
             </div>
           </div>
-        </>
-      )}
+        </div>
     </div>
   );
 }
