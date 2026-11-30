@@ -5,6 +5,7 @@ Var IgtCpuHelperCheckbox
 Var IgtInstallCpuHelper
 
 !define IGT_REG_KEY "Software\igt\In Game Tracker"
+!define MUI_HEADERIMAGE_RIGHT
 
 ; Attach an explicit opt-in/opt-out checkbox (checked by default) onto the Welcome page
 ; so gamers playing strict kernel anti-cheat titles (e.g. Valorant / Riot Vanguard)
@@ -16,7 +17,9 @@ Function IgtWelcomeShow
   ${NSD_CreateCheckbox} 120u 138u 195u 44u "Install CPU Temperature Helper && PawnIO driver (uncheck if using strict kernel anti-cheat like Valorant)"
   Pop $IgtCpuHelperCheckbox
   ${NSD_AddStyle} $IgtCpuHelperCheckbox ${BS_MULTILINE}
-  SetCtlColors $IgtCpuHelperCheckbox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+  ; Explicit Welcome-page colors: hooks.nsh is included before MUI_PAGE_WELCOME defines MUI_TEXTCOLOR/MUI_BGCOLOR,
+  ; so referencing those macros here expands to undefined strings (parsed as 0x000000 black-on-black).
+  SetCtlColors $IgtCpuHelperCheckbox "000000" "FFFFFF"
 
   ; Respect previous choice on reinstall/upgrade; default to checked on fresh install
   ReadRegStr $0 HKLM "${IGT_REG_KEY}" "InstallCpuHelper"

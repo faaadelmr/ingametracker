@@ -36,3 +36,6 @@ Thumbs.db
 src-tauri/binaries/*.exe
 src-tauri/binaries/*.dll
 src-tauri/binaries/*.pdb
+
+# Generated NSIS bitmaps (rendered from src-tauri/nsis/*.svg during build)
+src-tauri/nsis/*.bmp

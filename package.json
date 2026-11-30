@@ -1,13 +1,14 @@
 {
   "name": "igt",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "In Game Tracker: Auto-detect game library stats & FPS/hardware telemetry",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "check:i18n": "node scripts/check-i18n.mjs",
-    "build": "tsc --noEmit && vite build",
+    "build:nsis": "node scripts/build-nsis-assets.mjs",
+    "build": "node scripts/build-nsis-assets.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },
@@ -24,6 +25,7 @@
     "react-i18next": "^15.5.0"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
     "@tailwindcss/vite": "^4.1.0",
     "@tauri-apps/cli": "^2.5.0",
     "@types/react": "^19.1.0",

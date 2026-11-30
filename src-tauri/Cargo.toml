@@ -1,6 +1,6 @@
 [package]
 name = "igt"
-version = "0.2.0"
+version = "0.2.1"
 description = "In Game Tracker"
 authors = ["IGT Contributors"]
 license = "GPL-3.0-only"
