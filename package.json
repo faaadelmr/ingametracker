@@ -1,7 +1,7 @@
 {
   "name": "igt",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "In Game Tracker: Auto-detect game library stats & FPS/hardware telemetry",
   "type": "module",
   "scripts": {
