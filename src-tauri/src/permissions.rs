@@ -231,16 +231,19 @@ pub fn enable_cpu_temp_service() -> Result<(), String> {
         let exe_str = escape_ps_single_quoted(exe_clean);
 
         let ps_script = format!(
-            "$ErrorActionPreference = 'Stop'; \
+            "$ErrorActionPreference = 'Continue'; \
              Get-Process -Name 'igt-sensor' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
              Start-Sleep -Milliseconds 150; \
-             $a = New-ScheduledTaskAction -Execute '{}' -Argument '--pipe'; \
-             $t = New-ScheduledTaskTrigger -AtLogOn; \
-             $p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; \
-             $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
-             Register-ScheduledTask -TaskName '{}' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null; \
-             Enable-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue | Out-Null; \
-             Start-ScheduledTask -TaskName '{}'",
+             $bs = [char]92; $q = [char]34; \
+             $tr = $bs + $q + '{}' + $bs + $q + ' --pipe'; \
+             $createOut = & schtasks.exe /Create /TN '{}' /TR $tr /SC ONSTART /RU SYSTEM /RL HIGHEST /F 2>&1; \
+             if ($LASTEXITCODE -ne 0) {{ throw (($createOut | Out-String).Trim()) }}; \
+             try {{ \
+               $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
+               Set-ScheduledTask -TaskName '{}' -Settings $s -ErrorAction SilentlyContinue | Out-Null \
+             }} catch {{}}; \
+             $runOut = & schtasks.exe /Run /TN '{}' 2>&1; \
+             if ($LASTEXITCODE -ne 0) {{ throw (($runOut | Out-String).Trim()) }}",
             exe_str, SENSOR_TASK_NAME, SENSOR_TASK_NAME, SENSOR_TASK_NAME
         );
 
@@ -258,8 +261,9 @@ pub fn disable_cpu_temp_service() -> Result<(), String> {
     #[cfg(windows)]
     {
         let ps_script = format!(
-            "Stop-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue; \
-             Unregister-ScheduledTask -TaskName '{}' -Confirm:$false -ErrorAction SilentlyContinue; \
+            "$ErrorActionPreference = 'Continue'; \
+             & schtasks.exe /End /TN '{}' 2>&1 | Out-Null; \
+             & schtasks.exe /Delete /TN '{}' /F 2>&1 | Out-Null; \
              Get-Process -Name 'igt-sensor' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
              Start-Sleep -Milliseconds 150; \
              exit 0",

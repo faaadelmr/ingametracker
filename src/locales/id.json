@@ -293,7 +293,10 @@
     "resetPosition": "Reset",
     "noMetricsSelected": "Tidak ada metrik yang dipilih",
     "background": "Latar gelap",
-    "miniGraph": "Grafik frametime"
+    "miniGraph": "Grafik frametime",
+    "cpuTempMissingService": "Suhu CPU belum aktif. Aktifkan Sensor Helper agar suhu CPU tampil di overlay tanpa Run as Administrator.",
+    "cpuTempMissingPortable": "Suhu CPU butuh instalasi di Program Files (dengan Sensor Helper) atau dijalankan sebagai Administrator.",
+    "sensorNotDetected": "Sensor tidak terdeteksi"
   },
   "benchmarks": {
     "title": "Log Benchmark (Rekaman Reviewer)",

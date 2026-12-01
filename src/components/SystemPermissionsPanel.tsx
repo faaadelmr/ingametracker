@@ -1,8 +1,7 @@
-import { Fragment, ReactNode, useCallback, useEffect, useState } from "react";
+import { Fragment, ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw } from "lucide-react";
 import {
-  checkPermissions,
   disableCpuTempService,
   enableCpuTempService,
   LatestReleaseInfo,
@@ -12,6 +11,9 @@ import {
 } from "../lib/tauri";
 
 export interface SystemPermissionsPanelProps {
+  perms: PermissionStatus | null;
+  onPermsChange: (next: PermissionStatus) => void;
+  onRefreshPerms: () => Promise<void>;
   currentVersion?: string;
   pendingUpdate: PendingAppUpdate | null;
   releaseInfo: LatestReleaseInfo | null;
@@ -25,6 +27,9 @@ export interface SystemPermissionsPanelProps {
 }
 
 export default function SystemPermissionsPanel({
+  perms,
+  onPermsChange,
+  onRefreshPerms,
   currentVersion,
   pendingUpdate,
   releaseInfo,
@@ -37,22 +42,12 @@ export default function SystemPermissionsPanel({
   onInstallUpdate,
 }: SystemPermissionsPanelProps) {
   const { t } = useTranslation();
-  const [perms, setPerms] = useState<PermissionStatus | null>(null);
   const [cpuBusy, setCpuBusy] = useState(false);
   const [permsBusy, setPermsBusy] = useState(false);
   const [cpuMessage, setCpuMessage] = useState<string | null>(null);
   const [cpuError, setCpuError] = useState<string | null>(null);
   const [permsMessage, setPermsMessage] = useState<string | null>(null);
   const [permsError, setPermsError] = useState<string | null>(null);
-
-  const refresh = useCallback(async () => {
-    const p = await checkPermissions();
-    setPerms(p);
-  }, []);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
 
   const needsPerfGroup = perms !== null && !perms.inPerfLogUsers && !perms.isElevated;
   const isRunning = Boolean(
@@ -83,11 +78,11 @@ export default function SystemPermissionsPanel({
     let count = 0;
     const timer = setInterval(() => {
       count += 1;
-      refresh();
+      void onRefreshPerms();
       if (count >= 5) clearInterval(timer);
     }, 1500);
     return () => clearInterval(timer);
-  }, [isStarting, refresh]);
+  }, [isStarting, onRefreshPerms]);
 
   async function handleEnablePerms() {
     setPermsBusy(true);
@@ -95,7 +90,7 @@ export default function SystemPermissionsPanel({
     setPermsMessage(null);
     try {
       await setupPermissions();
-      await refresh();
+      await onRefreshPerms();
       setPermsMessage(t("systemPerms.enableDone"));
     } catch (err) {
       setPermsError(String(err));
@@ -110,7 +105,7 @@ export default function SystemPermissionsPanel({
     setCpuMessage(null);
     try {
       const updated = await enableCpuTempService();
-      setPerms(updated);
+      onPermsChange(updated);
       setCpuMessage(t("systemPerms.cpuServiceEnabled"));
     } catch (err) {
       setCpuError(String(err));
@@ -125,7 +120,7 @@ export default function SystemPermissionsPanel({
     setCpuMessage(null);
     try {
       const updated = await disableCpuTempService();
-      setPerms(updated);
+      onPermsChange(updated);
       setCpuMessage(t("systemPerms.cpuServiceDisabled"));
     } catch (err) {
       setCpuError(String(err));

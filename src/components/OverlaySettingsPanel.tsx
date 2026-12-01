@@ -4,12 +4,15 @@ import { Eye, FolderOpen, RotateCcw, Trophy } from "lucide-react";
 import {
   DEFAULT_OVERLAY_CONFIG,
   detectHardware,
+  enableCpuTempService,
   getOverlayConfig,
   HardwareInfo,
   onOverlayConfigUpdated,
   OverlayConfig,
+  PermissionStatus,
   pickVideoSaveDir,
   saveOverlayConfig,
+  SensorReading,
   setCelebrationPreview,
   setOverlayPreview,
 } from "../lib/tauri";
@@ -24,7 +27,17 @@ const INLINE_WAVE_MS = [
   11.4, 11.0, 10.9, 11.2, 11.1, 10.8, 11.3, 11.0,
 ];
 
-export default function OverlaySettingsPanel() {
+export interface OverlaySettingsPanelProps {
+  perms: PermissionStatus | null;
+  liveSensors: SensorReading | null;
+  onPermsChange: (next: PermissionStatus) => void;
+}
+
+export default function OverlaySettingsPanel({
+  perms,
+  liveSensors,
+  onPermsChange,
+}: OverlaySettingsPanelProps) {
   const { t } = useTranslation();
   const [config, setConfig] = useState<OverlayConfig>(DEFAULT_OVERLAY_CONFIG);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
@@ -37,6 +50,8 @@ export default function OverlaySettingsPanel() {
   const [previewing, setPreviewing] = useState(false);
   const [celebrating, setCelebrating] = useState(false);
   const [waveTick, setWaveTick] = useState(0);
+  const [enablingCpu, setEnablingCpu] = useState(false);
+  const [cpuEnableError, setCpuEnableError] = useState<string | null>(null);
 
   useEffect(() => {
     getOverlayConfig().then((cfg) => {
@@ -113,6 +128,28 @@ export default function OverlaySettingsPanel() {
     const next = !celebrating;
     setCelebrating(next);
     await setCelebrationPreview(next);
+  }
+
+  const cpuHelperOff = Boolean(
+    perms !== null &&
+      (!perms.cpuSensorEnabled || (!perms.isElevated && !perms.sensorPipeActive)),
+  );
+  const cpuTempUnavailable = Boolean(
+    cpuHelperOff || (liveSensors !== null && liveSensors.cpuTemp == null),
+  );
+  const showCpuHelperBanner = Boolean(config.showCpu && config.showCpuTemp && cpuHelperOff);
+
+  async function handleEnableCpuTemp() {
+    setEnablingCpu(true);
+    setCpuEnableError(null);
+    try {
+      const updated = await enableCpuTempService();
+      onPermsChange(updated);
+    } catch (err) {
+      setCpuEnableError(String(err));
+    } finally {
+      setEnablingCpu(false);
+    }
   }
 
   return (
@@ -575,11 +612,39 @@ export default function OverlaySettingsPanel() {
                   enabled: config.showCpu,
                   onToggle: (v: boolean) => update({ showCpu: v }),
                   chips: [
-                    { label: "Usage %", checked: config.showCpuUsage, onChange: (v: boolean) => update({ showCpuUsage: v }) },
-                    { label: "Temp °C", checked: config.showCpuTemp, onChange: (v: boolean) => update({ showCpuTemp: v }) },
-                    { label: "Clock MHz", checked: config.showCpuClock, onChange: (v: boolean) => update({ showCpuClock: v }) },
-                    { label: "Power W", checked: config.showCpuPower, onChange: (v: boolean) => update({ showCpuPower: v }) },
-                    { label: "Cores / Threads", checked: config.showCpuCores, onChange: (v: boolean) => update({ showCpuCores: v }) },
+                    {
+                      label: "Usage %",
+                      checked: config.showCpuUsage,
+                      unavailable: liveSensors !== null && liveSensors.cpuUsage == null,
+                      onChange: (v: boolean) => update({ showCpuUsage: v }),
+                    },
+                    {
+                      label: "Temp °C",
+                      checked: config.showCpuTemp,
+                      unavailable: cpuTempUnavailable,
+                      title: cpuHelperOff ? t("overlay.cpuTempMissingService") : undefined,
+                      onChange: (v: boolean) => update({ showCpuTemp: v }),
+                    },
+                    {
+                      label: "Clock MHz",
+                      checked: config.showCpuClock,
+                      unavailable: liveSensors !== null && liveSensors.cpuClockMhz == null,
+                      onChange: (v: boolean) => update({ showCpuClock: v }),
+                    },
+                    {
+                      label: "Power W",
+                      checked: config.showCpuPower,
+                      unavailable: liveSensors !== null && liveSensors.cpuPowerW == null,
+                      onChange: (v: boolean) => update({ showCpuPower: v }),
+                    },
+                    {
+                      label: "Cores / Threads",
+                      checked: config.showCpuCores,
+                      unavailable:
+                        liveSensors !== null &&
+                        (!liveSensors.cpuPerCoreUsage || liveSensors.cpuPerCoreUsage.length === 0),
+                      onChange: (v: boolean) => update({ showCpuCores: v }),
+                    },
                   ],
                 },
                 {
@@ -589,11 +654,36 @@ export default function OverlaySettingsPanel() {
                   enabled: config.showGpu,
                   onToggle: (v: boolean) => update({ showGpu: v }),
                   chips: [
-                    { label: "Usage %", checked: config.showGpuUsage, onChange: (v: boolean) => update({ showGpuUsage: v }) },
-                    { label: "Temp °C", checked: config.showGpuTemp, onChange: (v: boolean) => update({ showGpuTemp: v }) },
-                    { label: "VRAM", checked: config.showGpuVram, onChange: (v: boolean) => update({ showGpuVram: v }) },
-                    { label: "Clock MHz", checked: config.showGpuClock, onChange: (v: boolean) => update({ showGpuClock: v }) },
-                    { label: "Power W", checked: config.showGpuPower, onChange: (v: boolean) => update({ showGpuPower: v }) },
+                    {
+                      label: "Usage %",
+                      checked: config.showGpuUsage,
+                      unavailable: liveSensors !== null && liveSensors.gpuUsage == null,
+                      onChange: (v: boolean) => update({ showGpuUsage: v }),
+                    },
+                    {
+                      label: "Temp °C",
+                      checked: config.showGpuTemp,
+                      unavailable: liveSensors !== null && liveSensors.gpuTemp == null,
+                      onChange: (v: boolean) => update({ showGpuTemp: v }),
+                    },
+                    {
+                      label: "VRAM",
+                      checked: config.showGpuVram,
+                      unavailable: liveSensors !== null && liveSensors.vramUsedMb == null,
+                      onChange: (v: boolean) => update({ showGpuVram: v }),
+                    },
+                    {
+                      label: "Clock MHz",
+                      checked: config.showGpuClock,
+                      unavailable: liveSensors !== null && liveSensors.gpuClockMhz == null,
+                      onChange: (v: boolean) => update({ showGpuClock: v }),
+                    },
+                    {
+                      label: "Power W",
+                      checked: config.showGpuPower,
+                      unavailable: liveSensors !== null && liveSensors.gpuPowerW == null,
+                      onChange: (v: boolean) => update({ showGpuPower: v }),
+                    },
                   ],
                 },
                 {
@@ -604,7 +694,12 @@ export default function OverlaySettingsPanel() {
                   onToggle: (v: boolean) => update({ showRam: v }),
                   chips: [
                     { label: "Game RAM", checked: config.showRamGame, onChange: (v: boolean) => update({ showRamGame: v }) },
-                    { label: "System RAM", checked: config.showRamSystem, onChange: (v: boolean) => update({ showRamSystem: v }) },
+                    {
+                      label: "System RAM",
+                      checked: config.showRamSystem,
+                      unavailable: liveSensors !== null && liveSensors.ramUsedMb == null,
+                      onChange: (v: boolean) => update({ showRamSystem: v }),
+                    },
                   ],
                 },
                 {
@@ -650,15 +745,22 @@ export default function OverlaySettingsPanel() {
                     !row.enabled ? "pointer-events-none opacity-40" : ""
                   }`}
                 >
-                  {row.chips.map((chip) => (
-                    <MetricChip
-                      key={chip.label}
-                      label={chip.label}
-                      checked={chip.checked}
-                      disabled={!row.enabled}
-                      onChange={chip.onChange}
-                    />
-                  ))}
+                  {row.chips.map((chip) => {
+                    const chipUnavailable = Boolean("unavailable" in chip && chip.unavailable);
+                    const chipTitle = "title" in chip ? chip.title : undefined;
+                    return (
+                      <MetricChip
+                        key={chip.label}
+                        label={chip.label}
+                        checked={chip.checked && !chipUnavailable}
+                        disabled={!row.enabled || chipUnavailable}
+                        title={
+                          chipUnavailable ? (chipTitle ?? t("overlay.sensorNotDetected")) : undefined
+                        }
+                        onChange={chip.onChange}
+                      />
+                    );
+                  })}
                 </div>
               </div>
             ))}
@@ -713,6 +815,33 @@ export default function OverlaySettingsPanel() {
               />
             </div>
           </div>
+
+          {showCpuHelperBanner && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="text-[var(--signal-gpu)]">
+                  {perms?.isElevated || perms?.canInstallSensorService
+                    ? t("overlay.cpuTempMissingService")
+                    : t("overlay.cpuTempMissingPortable")}
+                </p>
+                {cpuEnableError && (
+                  <p className="text-[11px] text-[var(--signal-danger)]">{cpuEnableError}</p>
+                )}
+              </div>
+              {(perms?.isElevated || perms?.canInstallSensorService) && (
+                <button
+                  type="button"
+                  disabled={enablingCpu}
+                  onClick={handleEnableCpuTemp}
+                  className="igt-btn-primary shrink-0"
+                >
+                  {perms?.isElevated
+                    ? t("systemPerms.enableCpuSimple")
+                    : t("systemPerms.enableCpuService")}
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Inline Live Preview & Drag Positioning */}
@@ -720,6 +849,7 @@ export default function OverlaySettingsPanel() {
           config={config}
           hardware={hardware}
           waveTick={waveTick}
+          cpuTempUnavailable={cpuTempUnavailable}
           onPositionCommit={(position, offsetX, offsetY) =>
             update({ position, offsetX, offsetY })
           }
@@ -775,16 +905,21 @@ function MetricChip({
   label,
   checked,
   disabled = false,
+  title,
   onChange,
 }: {
   label: string;
   checked: boolean;
   disabled?: boolean;
+  title?: string;
   onChange: (next: boolean) => void;
 }) {
   return (
     <label
-      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors select-none focus-within:ring-1 focus-within:ring-[var(--accent)] ${
+      title={title}
+      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors select-none focus-within:ring-1 focus-within:ring-[var(--accent)] ${
+        disabled ? "cursor-not-allowed opacity-45" : "cursor-pointer"
+      } ${
         checked
           ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--ink-primary)]"
           : "border-[var(--border-subtle)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
@@ -819,12 +954,14 @@ function InlineOverlayPreview({
   config,
   hardware,
   waveTick,
+  cpuTempUnavailable,
   onPositionCommit,
   onOffsetChange,
 }: {
   config: OverlayConfig;
   hardware: HardwareInfo | null;
   waveTick: number;
+  cpuTempUnavailable: boolean;
   onPositionCommit: (
     position: OverlayConfig["position"],
     offsetX: number,
@@ -1050,7 +1187,12 @@ function InlineOverlayPreview({
                         </span>
                         <span className="text-slate-100">
                           {config.showCpuUsage && "38% "}
-                          {config.showCpuTemp && "54°C "}
+                          {config.showCpuTemp &&
+                            (cpuTempUnavailable ? (
+                              <span className="text-slate-400">--°C </span>
+                            ) : (
+                              "54°C "
+                            ))}
                           {config.showCpuClock && (
                             <span className="text-slate-400">4250MHz </span>
                           )}

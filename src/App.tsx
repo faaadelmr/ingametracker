@@ -26,6 +26,7 @@ import {
   AppInfo,
   AppSettings,
   checkAppUpdate,
+  checkPermissions,
   DashboardStats,
   DEFAULT_SETTINGS,
   deleteGame,
@@ -50,6 +51,7 @@ import {
   onSessionUpdate,
   openExternalUrl,
   PendingAppUpdate,
+  PermissionStatus,
   saveSettings,
   scanLibraries,
   SensorReading,
@@ -125,6 +127,7 @@ export default function App() {
   const [activeSession, setActiveSession] = useState<ActiveSessionSnapshot | null>(null);
   const [hardware, setHardware] = useState<HardwareSnapshot | null>(null);
   const [liveSensors, setLiveSensors] = useState<SensorReading | null>(null);
+  const [perms, setPerms] = useState<PermissionStatus | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [mainVisible, setMainVisible] = useState<boolean>(() => !document.hidden);
@@ -304,6 +307,11 @@ export default function App() {
   useEffect(() => {
     if (!mainVisible) return;
     getActiveSession().then(setActiveSession);
+    if (activeTab === "settings") {
+      checkPermissions().then(setPerms).catch(() => {});
+      getLiveSensors().then(setLiveSensors).catch(() => {});
+      return;
+    }
     if (activeTab !== "system" && activeTab !== "dashboard") return;
     getLiveSensors().then(setLiveSensors);
     const id = setInterval(() => {
@@ -1344,9 +1352,29 @@ export default function App() {
               </div>
             </section>
 
-            <OverlaySettingsPanel />
+            <OverlaySettingsPanel
+              perms={perms}
+              liveSensors={liveSensors}
+              onPermsChange={(next) => {
+                setPerms(next);
+                setTimeout(() => {
+                  getLiveSensors().then(setLiveSensors).catch(() => {});
+                }, 600);
+              }}
+            />
             <SyncBackupPanel onDataChanged={() => refreshData(includeHidden)} />
             <SystemPermissionsPanel
+              perms={perms}
+              onPermsChange={(next) => {
+                setPerms(next);
+                setTimeout(() => {
+                  getLiveSensors().then(setLiveSensors).catch(() => {});
+                }, 600);
+              }}
+              onRefreshPerms={async () => {
+                const p = await checkPermissions();
+                setPerms(p);
+              }}
               currentVersion={appInfo?.version}
               pendingUpdate={pendingUpdate}
               releaseInfo={releaseInfo}

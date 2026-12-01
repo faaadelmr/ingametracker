@@ -293,7 +293,10 @@
     "resetPosition": "Reset",
     "noMetricsSelected": "No metrics selected",
     "background": "Dark background",
-    "miniGraph": "Frametime graph"
+    "miniGraph": "Frametime graph",
+    "cpuTempMissingService": "CPU temperature is not active yet. Enable the Sensor Helper so CPU temperatures appear in-game without Run as Administrator.",
+    "cpuTempMissingPortable": "CPU temperature requires installing to Program Files (with the Sensor Helper) or running as Administrator.",
+    "sensorNotDetected": "Sensor not detected"
   },
   "benchmarks": {
     "title": "Benchmark Logs (Reviewer Recorder)",
