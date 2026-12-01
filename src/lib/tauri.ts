@@ -693,6 +693,19 @@ export async function disableCpuTempService(): Promise<PermissionStatus> {
   return invoke<PermissionStatus>("disable_cpu_temp_service");
 }
 
+export interface LatestReleaseInfo {
+  tagName: string;
+  name: string;
+  body: string;
+  publishedAt?: string | null;
+  currentVersion: string;
+}
+
+export async function getLatestReleaseInfo(): Promise<LatestReleaseInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LatestReleaseInfo>("get_latest_release_info");
+}
+
 export interface PendingAppUpdate {
   currentVersion: string;
   version: string;

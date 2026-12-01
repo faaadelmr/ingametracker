@@ -69,6 +69,18 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Extract release notes from git tag
+        id: tag_notes
+        shell: pwsh
+        run: |
+          $notes = (git for-each-ref "refs/tags/${{ github.ref_name }}" --format="%(contents)" | Out-String).Trim()
+          $eof = "IGT_RELEASE_NOTES_EOF"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "notes<<$eof"
+          if ($notes) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value $notes
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value $eof
+
       - name: Build NSIS installer & updater artifacts
         uses: tauri-apps/tauri-action@v0
         env:
@@ -82,10 +94,12 @@ jobs:
           releaseBody: |
             ## In Game Tracker ${{ github.ref_name }}
 
+            ${{ steps.tag_notes.outputs.notes }}
+
             ### Notes
             - **Unsigned binary (Windows SmartScreen):** Click **More info → Run anyway** when installing, and verify the installer against `SHA256SUMS.txt` below.
             - **FPS tracking:** After enabling *Performance Log Users* in Settings, sign out and sign back in to Windows once.
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
 
       - name: Generate SHA-256 checksums
@@ -99,7 +113,7 @@ jobs:
             Get-Content SHA256SUMS.txt
           }
 
-      - name: Upload SHA256SUMS.txt to draft release
+      - name: Upload SHA256SUMS.txt to release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

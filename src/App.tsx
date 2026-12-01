@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BarChart3,
@@ -25,6 +25,7 @@ import {
   ActiveSessionSnapshot,
   AppInfo,
   AppSettings,
+  checkAppUpdate,
   DashboardStats,
   DEFAULT_SETTINGS,
   deleteGame,
@@ -37,15 +38,18 @@ import {
   getAutostartEnabled,
   getDashboardStats,
   getGlobalPlaytime,
+  getLatestReleaseInfo,
   getLiveSensors,
   getSettings,
   HardwareSnapshot,
+  LatestReleaseInfo,
   launchGame,
   listGames,
   listRecentSessions,
   onSessionEnded,
   onSessionUpdate,
   openExternalUrl,
+  PendingAppUpdate,
   saveSettings,
   scanLibraries,
   SensorReading,
@@ -57,6 +61,34 @@ import {
 } from "./lib/tauri";
 
 type Tab = "dashboard" | "statistics" | "library" | "system" | "settings";
+
+const UPDATE_CHECK_DAY_KEY = "igt_last_auto_update_check_day";
+const RELEASE_INFO_CACHE_KEY = "igt_cached_release_info";
+
+function getLocalDayKey(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function readCachedReleaseInfo(): LatestReleaseInfo | null {
+  try {
+    const raw = localStorage.getItem(RELEASE_INFO_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as LatestReleaseInfo) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedReleaseInfo(info: LatestReleaseInfo) {
+  try {
+    localStorage.setItem(RELEASE_INFO_CACHE_KEY, JSON.stringify(info));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function applyTheme(theme: AppSettings["theme"]): boolean {
   const root = document.documentElement;
@@ -99,6 +131,118 @@ export default function App() {
 
   const [searchQuery, setSearchQuery] = useState("");
   const [storeFilter, setStoreFilter] = useState("all");
+
+  const [pendingUpdate, setPendingUpdate] = useState<PendingAppUpdate | null>(null);
+  const [releaseInfo, setReleaseInfo] = useState<LatestReleaseInfo | null>(() =>
+    readCachedReleaseInfo(),
+  );
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [downloadPct, setDownloadPct] = useState<number | null>(null);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const pendingUpdateRef = useRef<PendingAppUpdate | null>(null);
+  pendingUpdateRef.current = pendingUpdate;
+
+  useEffect(() => {
+    return () => {
+      void pendingUpdateRef.current?.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    const today = getLocalDayKey();
+    try {
+      if (localStorage.getItem(UPDATE_CHECK_DAY_KEY) === today) return;
+    } catch {
+      // Ignore storage access errors
+    }
+
+    let cancelled = false;
+    Promise.allSettled([checkAppUpdate(), getLatestReleaseInfo()]).then(
+      ([updateRes, releaseRes]) => {
+        if (releaseRes.status === "fulfilled" && releaseRes.value) {
+          writeCachedReleaseInfo(releaseRes.value);
+          if (!cancelled) setReleaseInfo(releaseRes.value);
+        }
+        if (updateRes.status === "fulfilled") {
+          try {
+            localStorage.setItem(UPDATE_CHECK_DAY_KEY, today);
+          } catch {
+            // Ignore storage access errors
+          }
+          if (updateRes.value) {
+            if (cancelled) {
+              void updateRes.value.close();
+            } else {
+              setPendingUpdate(updateRes.value);
+            }
+          }
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleCheckUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    setUpdateMessage(null);
+    try {
+      await pendingUpdateRef.current?.close();
+      setPendingUpdate(null);
+      const [updateRes, releaseRes] = await Promise.allSettled([
+        checkAppUpdate(),
+        getLatestReleaseInfo(),
+      ]);
+      if (releaseRes.status === "fulfilled" && releaseRes.value) {
+        writeCachedReleaseInfo(releaseRes.value);
+        setReleaseInfo(releaseRes.value);
+      }
+      if (updateRes.status === "rejected") {
+        throw updateRes.reason;
+      }
+      try {
+        localStorage.setItem(UPDATE_CHECK_DAY_KEY, getLocalDayKey());
+      } catch {
+        // Ignore storage access errors
+      }
+      const found = updateRes.value;
+      if (found) {
+        setDownloadPct(null);
+        setPendingUpdate(found);
+      } else {
+        setUpdateMessage(t("systemPerms.upToDate"));
+      }
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [t]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    const target = pendingUpdateRef.current;
+    if (!target) return;
+    setInstallingUpdate(true);
+    setDownloadPct(0);
+    setUpdateError(null);
+    setUpdateMessage(null);
+    try {
+      await target.install((pct) => setDownloadPct(pct));
+      setPendingUpdate(null);
+      setUpdateMessage(t("systemPerms.updateInstalled", { version: target.version }));
+    } catch (err) {
+      setPendingUpdate(null);
+      await target.close();
+      setUpdateError(String(err));
+    } finally {
+      setInstallingUpdate(false);
+      setDownloadPct(null);
+    }
+  }, [t]);
 
   const refreshData = useCallback(async (hidden: boolean) => {
     const [dashStats, gameList, sessions, globalPt] = await Promise.all([
@@ -362,6 +506,9 @@ export default function App() {
                   <span className="hidden md:inline">{item.label}</span>
                 </span>
                 {item.id === "dashboard" && activeSession && (
+                  <span className="hidden h-2 w-2 rounded-full bg-[var(--accent)] md:inline-block" />
+                )}
+                {item.id === "settings" && pendingUpdate && (
                   <span className="hidden h-2 w-2 rounded-full bg-[var(--accent)] md:inline-block" />
                 )}
               </button>
@@ -1199,7 +1346,18 @@ export default function App() {
 
             <OverlaySettingsPanel />
             <SyncBackupPanel onDataChanged={() => refreshData(includeHidden)} />
-            <SystemPermissionsPanel />
+            <SystemPermissionsPanel
+              currentVersion={appInfo?.version}
+              pendingUpdate={pendingUpdate}
+              releaseInfo={releaseInfo}
+              checkingUpdate={checkingUpdate}
+              installingUpdate={installingUpdate}
+              downloadPct={downloadPct}
+              updateMessage={updateMessage}
+              updateError={updateError}
+              onCheckUpdate={handleCheckUpdate}
+              onInstallUpdate={handleInstallUpdate}
+            />
           </div>
         )}
       </main>

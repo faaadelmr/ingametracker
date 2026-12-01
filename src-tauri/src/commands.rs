@@ -366,6 +366,55 @@ pub fn disable_cpu_temp_service(
     Ok(permissions::check_permissions(false, false, false))
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestReleaseInfo {
+    pub tag_name: String,
+    pub name: String,
+    pub body: String,
+    pub published_at: Option<String>,
+    pub current_version: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GithubReleaseResponse {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    published_at: Option<String>,
+}
+
+/// Fetches the latest published GitHub release metadata (tag & full release notes) without downloading binaries.
+#[tauri::command]
+pub async fn get_latest_release_info() -> Result<LatestReleaseInfo, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client
+        .get("https://api.github.com/repos/faaadelmr/ingametracker/releases/latest")
+        .header("User-Agent", "ingametracker")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("GitHub API HTTP {}", res.status()));
+    }
+    let gh: GithubReleaseResponse = res.json().await.map_err(|e| e.to_string())?;
+    let name = gh
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| gh.tag_name.clone());
+    Ok(LatestReleaseInfo {
+        tag_name: gh.tag_name,
+        name,
+        body: gh.body.unwrap_or_default(),
+        published_at: gh.published_at,
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
 // --- Phase 7: Overlay FPS ---
 
 #[tauri::command]

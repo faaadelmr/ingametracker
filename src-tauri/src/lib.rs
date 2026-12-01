@@ -358,6 +358,7 @@ pub fn run() {
             commands::setup_permissions,
             commands::enable_cpu_temp_service,
             commands::disable_cpu_temp_service,
+            commands::get_latest_release_info,
             commands::get_overlay_config,
             commands::save_overlay_config,
             commands::set_overlay_preview,

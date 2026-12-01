@@ -1,36 +1,49 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, ReactNode, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw } from "lucide-react";
 import {
-  checkAppUpdate,
   checkPermissions,
   disableCpuTempService,
   enableCpuTempService,
+  LatestReleaseInfo,
   PendingAppUpdate,
   PermissionStatus,
   setupPermissions,
 } from "../lib/tauri";
-import ConfirmDialog from "./ConfirmDialog";
 
-export default function SystemPermissionsPanel() {
+export interface SystemPermissionsPanelProps {
+  currentVersion?: string;
+  pendingUpdate: PendingAppUpdate | null;
+  releaseInfo: LatestReleaseInfo | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  downloadPct: number | null;
+  updateMessage: string | null;
+  updateError: string | null;
+  onCheckUpdate: () => void | Promise<void>;
+  onInstallUpdate: () => void | Promise<void>;
+}
+
+export default function SystemPermissionsPanel({
+  currentVersion,
+  pendingUpdate,
+  releaseInfo,
+  checkingUpdate,
+  installingUpdate,
+  downloadPct,
+  updateMessage,
+  updateError,
+  onCheckUpdate,
+  onInstallUpdate,
+}: SystemPermissionsPanelProps) {
   const { t } = useTranslation();
   const [perms, setPerms] = useState<PermissionStatus | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [cpuBusy, setCpuBusy] = useState(false);
+  const [permsBusy, setPermsBusy] = useState(false);
   const [cpuMessage, setCpuMessage] = useState<string | null>(null);
   const [cpuError, setCpuError] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [pendingUpdate, setPendingUpdate] = useState<PendingAppUpdate | null>(null);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [downloadPct, setDownloadPct] = useState<number | null>(null);
-  const pendingUpdateRef = useRef<PendingAppUpdate | null>(null);
-  pendingUpdateRef.current = pendingUpdate;
-
-  useEffect(() => {
-    return () => {
-      void pendingUpdateRef.current?.close();
-    };
-  }, []);
+  const [permsMessage, setPermsMessage] = useState<string | null>(null);
+  const [permsError, setPermsError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     const p = await checkPermissions();
@@ -77,22 +90,22 @@ export default function SystemPermissionsPanel() {
   }, [isStarting, refresh]);
 
   async function handleEnablePerms() {
-    setBusy(true);
-    setError(null);
-    setMessage(null);
+    setPermsBusy(true);
+    setPermsError(null);
+    setPermsMessage(null);
     try {
       await setupPermissions();
       await refresh();
-      setMessage(t("systemPerms.enableDone"));
+      setPermsMessage(t("systemPerms.enableDone"));
     } catch (err) {
-      setError(String(err));
+      setPermsError(String(err));
     } finally {
-      setBusy(false);
+      setPermsBusy(false);
     }
   }
 
   async function handleEnableCpuSensor() {
-    setBusy(true);
+    setCpuBusy(true);
     setCpuError(null);
     setCpuMessage(null);
     try {
@@ -102,12 +115,12 @@ export default function SystemPermissionsPanel() {
     } catch (err) {
       setCpuError(String(err));
     } finally {
-      setBusy(false);
+      setCpuBusy(false);
     }
   }
 
   async function handleDisableCpuSensor() {
-    setBusy(true);
+    setCpuBusy(true);
     setCpuError(null);
     setCpuMessage(null);
     try {
@@ -117,58 +130,7 @@ export default function SystemPermissionsPanel() {
     } catch (err) {
       setCpuError(String(err));
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleCheckUpdate() {
-    setBusy(true);
-    setError(null);
-    setMessage(null);
-    try {
-      await pendingUpdate?.close();
-      setPendingUpdate(null);
-      const found = await checkAppUpdate();
-      if (found) {
-        setDownloadPct(null);
-        setPendingUpdate(found);
-      } else {
-        setMessage(t("systemPerms.upToDate"));
-      }
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleConfirmInstallUpdate() {
-    if (!pendingUpdate) return;
-    const target = pendingUpdate;
-    setInstallingUpdate(true);
-    setDownloadPct(0);
-    setError(null);
-    setMessage(null);
-    try {
-      await target.install((pct) => setDownloadPct(pct));
-      setPendingUpdate(null);
-      setMessage(t("systemPerms.updateInstalled", { version: target.version }));
-    } catch (err) {
-      setPendingUpdate(null);
-      await target.close();
-      setError(String(err));
-    } finally {
-      setInstallingUpdate(false);
-      setDownloadPct(null);
-    }
-  }
-
-  async function handleCancelUpdate() {
-    if (installingUpdate) return;
-    const target = pendingUpdate;
-    setPendingUpdate(null);
-    if (target) {
-      await target.close();
+      setCpuBusy(false);
     }
   }
 
@@ -208,7 +170,7 @@ export default function SystemPermissionsPanel() {
               <>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={cpuBusy}
                   onClick={handleEnableCpuSensor}
                   className="igt-btn-primary"
                 >
@@ -216,7 +178,7 @@ export default function SystemPermissionsPanel() {
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={cpuBusy}
                   onClick={handleDisableCpuSensor}
                   className="igt-btn-danger"
                 >
@@ -226,7 +188,7 @@ export default function SystemPermissionsPanel() {
             ) : isRunning || perms?.cpuSensorEnabled ? (
               <button
                 type="button"
-                disabled={busy}
+                disabled={cpuBusy}
                 onClick={handleDisableCpuSensor}
                 className="igt-btn-danger"
               >
@@ -237,7 +199,7 @@ export default function SystemPermissionsPanel() {
             ) : (
               <button
                 type="button"
-                disabled={busy}
+                disabled={cpuBusy}
                 onClick={handleEnableCpuSensor}
                 className="igt-btn-primary"
               >
@@ -273,7 +235,14 @@ export default function SystemPermissionsPanel() {
       <section className="igt-panel space-y-3 p-5">
         <div className="flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold">{t("systemPerms.title")}</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold">{t("systemPerms.title")}</h2>
+              {currentVersion && (
+                <span className="rounded bg-[var(--surface-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
+                  {t("systemPerms.installedVersion", { version: currentVersion })}
+                </span>
+              )}
+            </div>
             <p className="mt-1 text-xs text-[var(--ink-secondary)]">
               {t("systemPerms.subtitle")}
             </p>
@@ -281,21 +250,96 @@ export default function SystemPermissionsPanel() {
 
           <button
             type="button"
-            disabled={busy}
-            onClick={handleCheckUpdate}
+            disabled={checkingUpdate || installingUpdate}
+            onClick={() => void onCheckUpdate()}
             className="igt-btn-secondary shrink-0"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
             {t("systemPerms.checkUpdate")}
           </button>
         </div>
+
+        {pendingUpdate && (
+          <div className="space-y-2.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[var(--accent-ink)]">
+                  {t("systemPerms.updateAvailableTitle")}
+                </p>
+                <p className="mt-0.5 text-xs text-[var(--ink-primary)]">
+                  {t("systemPerms.updateAvailableBody", {
+                    current: pendingUpdate.currentVersion,
+                    version: pendingUpdate.version,
+                  })}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={installingUpdate}
+                onClick={() => void onInstallUpdate()}
+                className="igt-btn-primary shrink-0"
+              >
+                {installingUpdate
+                  ? downloadPct !== null
+                    ? t("systemPerms.updateDownloading", { pct: downloadPct })
+                    : t("systemPerms.updateInstalling")
+                  : t("systemPerms.updateNowBtn", { version: pendingUpdate.version })}
+              </button>
+            </div>
+            {installingUpdate && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-well)]">
+                <div
+                  className={`h-full rounded-full bg-[var(--accent)] transition-all duration-200 ${
+                    downloadPct === null ? "w-full animate-pulse" : ""
+                  }`}
+                  style={downloadPct !== null ? { width: `${downloadPct}%` } : undefined}
+                />
+              </div>
+            )}
+            {(pendingUpdate.body?.trim() || releaseInfo?.body?.trim()) && (
+              <div className="max-h-52 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--surface-well)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                <ReleaseNotesBody
+                  text={(pendingUpdate.body?.trim() || releaseInfo?.body?.trim()) ?? ""}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {!pendingUpdate && releaseInfo && (
+          <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-well)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-[var(--ink-muted)]">
+                  {t("systemPerms.latestReleaseLabel")}:
+                </span>
+                <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-ink)]">
+                  {releaseInfo.tagName}
+                </span>
+              </div>
+              {releaseInfo.publishedAt && (
+                <span className="text-[11px] text-[var(--ink-muted)]">
+                  {new Date(releaseInfo.publishedAt).toLocaleDateString()}
+                </span>
+              )}
+            </div>
+            {releaseInfo.body.trim() && (
+              <div className="max-h-52 overflow-y-auto rounded border border-[var(--border-subtle)] bg-[var(--surface-base)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                <ReleaseNotesBody text={releaseInfo.body.trim()} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {updateMessage && <p className="text-xs text-[var(--accent-ink)]">{updateMessage}</p>}
+        {updateError && <p className="text-xs text-[var(--signal-danger)]">{updateError}</p>}
 
         {needsPerfGroup && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs">
             <span className="text-[var(--signal-gpu)]">{t("systemPerms.perfMissingHint")}</span>
             <button
               type="button"
-              disabled={busy}
+              disabled={permsBusy}
               onClick={handleEnablePerms}
               className="igt-btn-primary"
             >
@@ -304,39 +348,246 @@ export default function SystemPermissionsPanel() {
           </div>
         )}
 
-        {message && <p className="text-xs text-[var(--accent-ink)]">{message}</p>}
-        {error && <p className="text-xs text-[var(--signal-danger)]">{error}</p>}
+        {permsMessage && <p className="text-xs text-[var(--accent-ink)]">{permsMessage}</p>}
+        {permsError && <p className="text-xs text-[var(--signal-danger)]">{permsError}</p>}
       </section>
-
-      <ConfirmDialog
-        open={pendingUpdate !== null}
-        title={t("systemPerms.updateConfirmTitle", {
-          version: pendingUpdate?.version ?? "",
-        })}
-        message={t("systemPerms.updateConfirmBody", {
-          current: pendingUpdate?.currentVersion ?? "",
-          version: pendingUpdate?.version ?? "",
-        })}
-        detail={
-          pendingUpdate
-            ? pendingUpdate.body?.trim()
-              ? `v${pendingUpdate.currentVersion} → v${pendingUpdate.version}\n\n${pendingUpdate.body.trim().slice(0, 500)}`
-              : `v${pendingUpdate.currentVersion} → v${pendingUpdate.version}`
-            : undefined
-        }
-        confirmLabel={
-          installingUpdate
-            ? downloadPct !== null
-              ? t("systemPerms.updateDownloading", { pct: downloadPct })
-              : t("systemPerms.updateInstalling")
-            : t("systemPerms.updateInstallBtn")
-        }
-        cancelLabel={t("library.cancel")}
-        tone="primary"
-        busy={installingUpdate}
-        onConfirm={handleConfirmInstallUpdate}
-        onCancel={() => void handleCancelUpdate()}
-      />
     </div>
   );
+}
+
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const tokens = text.split(
+    /(\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|`[^`]+`)/g,
+  );
+  return tokens.map((tok, i) => {
+    const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(tok);
+    if (linkMatch) {
+      return (
+        <a
+          key={i}
+          href={linkMatch[2]}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[var(--accent-ink)] underline underline-offset-2 hover:opacity-80"
+        >
+          {linkMatch[1]}
+        </a>
+      );
+    }
+    if (
+      ((tok.startsWith("**") && tok.endsWith("**")) ||
+        (tok.startsWith("__") && tok.endsWith("__"))) &&
+      tok.length > 4
+    ) {
+      return (
+        <strong key={i} className="font-semibold text-[var(--ink-primary)]">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (tok.startsWith("~~") && tok.endsWith("~~") && tok.length > 4) {
+      return (
+        <del key={i} className="line-through opacity-75">
+          {tok.slice(2, -2)}
+        </del>
+      );
+    }
+    if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+      return (
+        <em key={i} className="italic">
+          {tok.slice(1, -1)}
+        </em>
+      );
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return (
+        <code
+          key={i}
+          className="rounded bg-[var(--surface-elevated)] px-1 py-0.5 font-mono text-[10px] text-[var(--ink-primary)]"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={i}>{tok}</Fragment>;
+  });
+}
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  return splitTableRow(trimmed).every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
+function ReleaseNotesBody({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/);
+  const blocks: ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const line = raw.trimEnd();
+
+    if (!line.trim()) {
+      blocks.push(<div key={i} className="h-1" />);
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (/^\s*```/.test(line)) {
+      const startIdx = i;
+      i += 1;
+      const codeLines: string[] = [];
+      while (i < lines.length && !/^\s*```/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push(
+        <pre
+          key={startIdx}
+          className="overflow-x-auto rounded border border-[var(--border-subtle)] bg-[var(--surface-well)] px-2.5 py-2 font-mono text-[10px] leading-relaxed text-[var(--ink-primary)]"
+        >
+          <code>{codeLines.join("\n")}</code>
+        </pre>,
+      );
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+      blocks.push(<hr key={i} className="my-1.5 border-[var(--border-subtle)]" />);
+      i += 1;
+      continue;
+    }
+
+    // Markdown table
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const startIdx = i;
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      blocks.push(
+        <div key={startIdx} className="overflow-x-auto rounded border border-[var(--border-subtle)]">
+          <table className="w-full border-collapse text-left text-[10px]">
+            <thead className="bg-[var(--surface-elevated)] text-[var(--ink-primary)]">
+              <tr>
+                {headers.map((h, hi) => (
+                  <th
+                    key={hi}
+                    className="border-b border-[var(--border-subtle)] px-2 py-1 font-semibold"
+                  >
+                    {renderInlineMarkdown(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, ri) => (
+                <tr key={ri} className="border-b border-[var(--border-subtle)] last:border-b-0">
+                  {headers.map((_, ci) => (
+                    <td key={ci} className="px-2 py-1">
+                      {renderInlineMarkdown(row[ci] ?? "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    // Blockquote (group consecutive lines)
+    if (/^\s*>\s?/.test(line)) {
+      const startIdx = i;
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <blockquote
+          key={startIdx}
+          className="space-y-0.5 border-l-2 border-[var(--accent-border)] pl-2.5 italic text-[var(--ink-muted)]"
+        >
+          {quoteLines.map((q, qi) => (
+            <p key={qi}>{renderInlineMarkdown(q)}</p>
+          ))}
+        </blockquote>,
+      );
+      continue;
+    }
+
+    // Headings (# to ######)
+    const hMatch = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      blocks.push(
+        <p
+          key={i}
+          className={`font-semibold text-[var(--ink-primary)] ${
+            level <= 2 ? "pt-0.5 text-xs" : "text-[11px]"
+          }`}
+        >
+          {renderInlineMarkdown(hMatch[2])}
+        </p>,
+      );
+      i += 1;
+      continue;
+    }
+
+    // Task list or unordered list (supports nested indentation)
+    const ulMatch = /^(\s*)[-*+]\s+(?:\[([ xX])\]\s+)?(.+)$/.exec(line);
+    if (ulMatch) {
+      const indent = Math.min(3, Math.floor(ulMatch[1].length / 2));
+      const checked = ulMatch[2];
+      blocks.push(
+        <div key={i} className="flex gap-1.5" style={{ paddingLeft: `${indent * 12 + 4}px` }}>
+          <span className="shrink-0 text-[var(--ink-muted)]">
+            {checked !== undefined ? (checked.toLowerCase() === "x" ? "☑" : "☐") : "•"}
+          </span>
+          <span className="min-w-0 flex-1">{renderInlineMarkdown(ulMatch[3])}</span>
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+
+    // Ordered list
+    const olMatch = /^(\s*)(\d+)\.\s+(.+)$/.exec(line);
+    if (olMatch) {
+      const indent = Math.min(3, Math.floor(olMatch[1].length / 2));
+      blocks.push(
+        <div key={i} className="flex gap-1.5" style={{ paddingLeft: `${indent * 12 + 4}px` }}>
+          <span className="shrink-0 font-mono text-[10px] text-[var(--ink-muted)]">
+            {olMatch[2]}.
+          </span>
+          <span className="min-w-0 flex-1">{renderInlineMarkdown(olMatch[3])}</span>
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+
+    blocks.push(<p key={i}>{renderInlineMarkdown(line)}</p>);
+    i += 1;
+  }
+
+  return <div className="space-y-1">{blocks}</div>;
 }
