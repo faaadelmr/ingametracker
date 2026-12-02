@@ -293,9 +293,9 @@ pub fn enable_cpu_temp_service(
         .unwrap_or(false);
     let cur = permissions::check_permissions(pipe_already, false, true);
 
-    // If running from Program Files and the Scheduled Task is missing or its pipe isn't active yet,
-    // (re-)register and start it (via UAC if non-elevated, or directly if elevated).
-    let expect_pipe = cur.can_install_sensor_service;
+    // If running non-elevated from Program Files and the Scheduled Task is missing or its pipe isn't active yet,
+    // (re-)register and start it via UAC. When already elevated (requireAdministrator), run the local sidecar directly.
+    let expect_pipe = !cur.is_elevated && cur.can_install_sensor_service;
     if expect_pipe && (!cur.sensor_task_installed || !pipe_already) {
         permissions::enable_cpu_temp_service()?;
     }

@@ -59,7 +59,11 @@ export default function SystemPermissionsPanel({
       (perms.sensorPipeActive || (perms.isElevated && perms.sensorSidecarActive)),
   );
   const isStarting = Boolean(
-    perms && perms.cpuSensorEnabled && perms.sensorTaskInstalled && !perms.sensorPipeActive,
+    perms &&
+      perms.cpuSensorEnabled &&
+      perms.sensorTaskInstalled &&
+      !perms.sensorPipeActive &&
+      !perms.isElevated,
   );
   const isLimitedNonAdmin = Boolean(
     perms &&
