@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BarChart3,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Cpu,
   Layers,
@@ -66,6 +68,7 @@ type Tab = "dashboard" | "statistics" | "library" | "system" | "settings";
 
 const UPDATE_CHECK_DAY_KEY = "igt_last_auto_update_check_day";
 const RELEASE_INFO_CACHE_KEY = "igt_cached_release_info";
+const RECENT_SESSIONS_PAGE_SIZE = 10;
 
 function getLocalDayKey(): string {
   const d = new Date();
@@ -122,6 +125,7 @@ export default function App() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [games, setGames] = useState<GameRecord[]>([]);
   const [recentSessions, setRecentSessions] = useState<SessionRecord[]>([]);
+  const [recentSessionsPage, setRecentSessionsPage] = useState(1);
   const [globalPlaytime, setGlobalPlaytime] = useState<[number, number]>([0, 0]);
   const [overlayPreviewOn, setOverlayPreviewOn] = useState(false);
   const [activeSession, setActiveSession] = useState<ActiveSessionSnapshot | null>(null);
@@ -251,7 +255,7 @@ export default function App() {
     const [dashStats, gameList, sessions, globalPt] = await Promise.all([
       getDashboardStats(hidden),
       listGames(hidden),
-      listRecentSessions(15),
+      listRecentSessions(100),
       getGlobalPlaytime(),
     ]);
     setStats(dashStats);
@@ -437,6 +441,18 @@ export default function App() {
   const lastFpsSession = useMemo(
     () => recentSessions.find((s) => s.fpsAvg != null) ?? null,
     [recentSessions],
+  );
+
+  const totalRecentPages = Math.max(
+    1,
+    Math.ceil(recentSessions.length / RECENT_SESSIONS_PAGE_SIZE),
+  );
+  const safeRecentPage = Math.min(recentSessionsPage, totalRecentPages);
+  const recentStartIdx = (safeRecentPage - 1) * RECENT_SESSIONS_PAGE_SIZE;
+  const pagedRecentSessions = useMemo(
+    () =>
+      recentSessions.slice(recentStartIdx, recentStartIdx + RECENT_SESSIONS_PAGE_SIZE),
+    [recentSessions, recentStartIdx],
   );
 
   async function handleQuickOverlayToggle() {
@@ -922,6 +938,7 @@ export default function App() {
                   {t("dashboard.noSessionsYet")}
                 </p>
               ) : (
+                <>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
@@ -933,7 +950,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--border-subtle)]">
-                      {recentSessions.map((s) => (
+                      {pagedRecentSessions.map((s) => (
                         <tr
                           key={s.id}
                           onClick={() => setSelectedGameId(s.gameId)}
@@ -982,6 +999,47 @@ export default function App() {
                     </tbody>
                   </table>
                 </div>
+
+                {totalRecentPages > 1 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-5 py-3 text-xs text-[var(--ink-secondary)]">
+                    <span className="font-mono">
+                      {t("common.showingRange", {
+                        from: recentStartIdx + 1,
+                        to: Math.min(
+                          recentStartIdx + RECENT_SESSIONS_PAGE_SIZE,
+                          recentSessions.length,
+                        ),
+                        total: recentSessions.length,
+                      })}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeRecentPage <= 1}
+                        onClick={() => setRecentSessionsPage((p) => Math.max(1, p - 1))}
+                        className="igt-btn-secondary !px-2.5 !py-1"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        {t("common.prev")}
+                      </button>
+                      <span className="px-2 font-mono text-[11px] font-semibold">
+                        {t("common.pageOf", { page: safeRecentPage, total: totalRecentPages })}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeRecentPage >= totalRecentPages}
+                        onClick={() =>
+                          setRecentSessionsPage((p) => Math.min(totalRecentPages, p + 1))
+                        }
+                        className="igt-btn-secondary !px-2.5 !py-1"
+                      >
+                        {t("common.next")}
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
               )}
             </section>
           </div>
@@ -1276,78 +1334,112 @@ export default function App() {
             <section className="igt-panel space-y-4 p-5">
               <h2 className="text-sm font-semibold">{t("settings.behavior")}</h2>
               <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold">{t("settings.autostart")}</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                      {t("settings.autostartHint")}
+                {/* Left group: Startup & Storage Retention */}
+                <div className="igt-well grid grid-rows-2 divide-y divide-[var(--border-subtle)] overflow-hidden">
+                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-[var(--surface-elevated)]/35">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold">{t("settings.autostart")}</div>
+                      <div className="mt-0.5 text-[11px] leading-snug text-[var(--ink-secondary)]">
+                        {t("settings.autostartHint")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autostart}
+                      onChange={(e) => toggleAutostart(e.target.checked)}
+                      className="h-4 w-4 shrink-0 accent-emerald-500"
+                    />
+                  </label>
+
+                  <div className="flex items-center justify-between gap-4 px-4 py-3">
+                    <div className="min-w-0">
+                      <label
+                        htmlFor="setting-sample-retention"
+                        className="block text-xs font-semibold"
+                      >
+                        {t("settings.sampleRetention")}
+                      </label>
+                      <div className="mt-0.5 text-[11px] leading-snug text-[var(--ink-secondary)]">
+                        {t("settings.sampleRetentionHint")}
+                      </div>
+                    </div>
+                    <div className="relative w-24 shrink-0">
+                      <input
+                        id="setting-sample-retention"
+                        type="number"
+                        min={1}
+                        max={90}
+                        value={settings.sampleRetentionDays}
+                        onChange={(e) =>
+                          updateSettings({
+                            sampleRetentionDays: Math.min(
+                              90,
+                              Math.max(1, Number(e.target.value) || 14),
+                            ),
+                          })
+                        }
+                        className="igt-input w-full py-1.5 pl-2.5 pr-10 text-right font-mono text-xs"
+                      />
+                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--ink-muted)]">
+                        {t("settings.unitDays")}
+                      </span>
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={autostart}
-                    onChange={(e) => toggleAutostart(e.target.checked)}
-                    className="h-4 w-4 shrink-0 accent-emerald-500"
-                  />
                 </div>
 
-                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold">
-                      {t("settings.activePlaytimePrimary")}
+                {/* Right group: Active Playtime & AFK Timeout (paired) */}
+                <div className="igt-well grid grid-rows-2 divide-y divide-[var(--border-subtle)] overflow-hidden">
+                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-[var(--surface-elevated)]/35">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold">
+                        {t("settings.activePlaytimePrimary")}
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-snug text-[var(--ink-secondary)]">
+                        {t("settings.activePlaytimeHint")}
+                      </div>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                      {t("settings.activePlaytimeHint")}
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.activePlaytimePrimary}
-                    onChange={(e) => updateSettings({ activePlaytimePrimary: e.target.checked })}
-                    className="h-4 w-4 shrink-0 accent-emerald-500"
-                  />
-                </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.activePlaytimePrimary}
+                      onChange={(e) => updateSettings({ activePlaytimePrimary: e.target.checked })}
+                      className="h-4 w-4 shrink-0 accent-emerald-500"
+                    />
+                  </label>
 
-                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold">{t("settings.afkThreshold")}</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                      {t("settings.afkHint")}
+                  <div className="flex items-center justify-between gap-4 px-4 py-3">
+                    <div className="min-w-0">
+                      <label
+                        htmlFor="setting-afk-threshold"
+                        className="block text-xs font-semibold"
+                      >
+                        {t("settings.afkThreshold")}
+                      </label>
+                      <div className="mt-0.5 text-[11px] leading-snug text-[var(--ink-secondary)]">
+                        {t("settings.afkHint")}
+                      </div>
+                    </div>
+                    <div className="relative w-24 shrink-0">
+                      <input
+                        id="setting-afk-threshold"
+                        type="number"
+                        min={1}
+                        max={60}
+                        value={settings.afkThresholdMinutes}
+                        onChange={(e) =>
+                          updateSettings({
+                            afkThresholdMinutes: Math.min(
+                              60,
+                              Math.max(1, Number(e.target.value) || 5),
+                            ),
+                          })
+                        }
+                        className="igt-input w-full py-1.5 pl-2.5 pr-10 text-right font-mono text-xs"
+                      />
+                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--ink-muted)]">
+                        {t("settings.unitMin")}
+                      </span>
                     </div>
                   </div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={60}
-                    value={settings.afkThresholdMinutes}
-                    onChange={(e) =>
-                      updateSettings({
-                        afkThresholdMinutes: Math.max(1, Number(e.target.value) || 5),
-                      })
-                    }
-                    className="igt-input w-20 shrink-0 px-2.5 py-1.5 text-right font-mono text-xs"
-                  />
-                </div>
-
-                <div className="igt-well flex items-center justify-between gap-4 px-3.5 py-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold">{t("settings.sampleRetention")}</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                      {t("settings.sampleRetentionHint")}
-                    </div>
-                  </div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={90}
-                    value={settings.sampleRetentionDays}
-                    onChange={(e) =>
-                      updateSettings({
-                        sampleRetentionDays: Math.max(1, Number(e.target.value) || 14),
-                      })
-                    }
-                    className="igt-input w-20 shrink-0 px-2.5 py-1.5 text-right font-mono text-xs"
-                  />
                 </div>
               </div>
             </section>

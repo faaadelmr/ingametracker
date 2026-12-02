@@ -1,5 +1,5 @@
 const SHORTCUT_RE =
-  /((?:Ctrl|Alt)\s*\+\s*Shift\s*\+\s*(?:Drag|[A-Z])(?=\b|$))/g;
+  /((?:Ctrl|Alt)\s*\+\s*Shift\s*\+\s*(?:Drag|Scroll|[A-Z])(?=\b|$))/g;
 
 /** Highlights keyboard/mouse shortcuts (e.g. `Ctrl + Shift + F`, `Ctrl + Shift + Drag`) with orange `<kbd>` pills. */
 export default function ShortcutText({ text }: { text: string }) {

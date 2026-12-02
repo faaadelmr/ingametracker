@@ -261,26 +261,109 @@ export default function SystemView({ hardware, liveSensors, onRefresh }: SystemV
 
           {/* Hardware Profile History */}
           <section className="igt-panel overflow-hidden">
-            <div className="border-b border-[var(--border-subtle)] px-5 py-3.5">
-              <div className="igt-label">{t("system.profileHistory")}</div>
-              <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
-                {t("system.profileHistoryHint")}
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3.5">
+              <div>
+                <div className="igt-label">{t("system.profileHistory")}</div>
+                <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
+                  {t("system.profileHistoryHint")}
+                </p>
+              </div>
+              <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                #{hardware.live.fingerprint.slice(0, 8)}
+              </span>
             </div>
             <div className="divide-y divide-[var(--border-subtle)]">
-              {hardware.profiles.map((p) => (
-                <div
-                  key={p.id}
-                  className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs"
-                >
-                  <div className="font-medium">
-                    {p.gpuName} · {p.cpuName}
+              {hardware.profiles.map((p, idx) => {
+                const prev = hardware.profiles[idx + 1];
+                const isActive =
+                  p.fingerprint === hardware.live.fingerprint ||
+                  p.id === hardware.activeProfile.id;
+                const ramGb =
+                  p.ramTotalMb != null && p.ramTotalMb > 0
+                    ? `${(p.ramTotalMb / 1024).toFixed(p.ramTotalMb % 1024 === 0 ? 0 : 1)} GB`
+                    : null;
+                const vramLabel =
+                  p.gpuVramMb != null && p.gpuVramMb > 0
+                    ? `${p.gpuVramMb} MB`
+                    : null;
+
+                const cpuChanged = Boolean(
+                  prev &&
+                    (prev.cpuName !== p.cpuName ||
+                      prev.cpuCores !== p.cpuCores ||
+                      prev.cpuThreads !== p.cpuThreads),
+                );
+                const gpuChanged = Boolean(prev && prev.gpuName !== p.gpuName);
+                const vramChanged = Boolean(prev && prev.gpuVramMb !== p.gpuVramMb);
+                const ramChanged = Boolean(
+                  prev &&
+                    (prev.ramTotalMb !== p.ramTotalMb ||
+                      prev.ramSpeedMhz !== p.ramSpeedMhz),
+                );
+                const driverChanged = Boolean(prev && prev.gpuDriver !== p.gpuDriver);
+                const osChanged = Boolean(prev && prev.osBuild !== p.osBuild);
+
+                const chipCls = (changed: boolean) =>
+                  changed
+                    ? "rounded border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 font-mono text-[11px] text-[var(--signal-gpu)]"
+                    : "rounded border border-[var(--border-subtle)] bg-[var(--surface-well)] px-2 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]";
+
+                return (
+                  <div key={p.id} className="space-y-2 px-5 py-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 font-medium">
+                        <span className={gpuChanged ? "text-[var(--signal-gpu)]" : ""}>
+                          {p.gpuName}
+                        </span>
+                        <span className="text-[var(--ink-muted)]">·</span>
+                        <span className={cpuChanged ? "text-[var(--signal-gpu)]" : ""}>
+                          {p.cpuName}
+                        </span>
+                        {isActive && (
+                          <span className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--accent-ink)]">
+                            {t("system.activeProfile")}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--ink-muted)]">
+                        <span>#{p.fingerprint.slice(0, 8)}</span>
+                        <span>·</span>
+                        <span>
+                          {t("system.firstSeen")}: {new Date(p.firstSeen).toLocaleDateString()}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {p.cpuCores != null && p.cpuThreads != null && (
+                        <span className={chipCls(cpuChanged)}>
+                          {p.cpuCores}C/{p.cpuThreads}T
+                        </span>
+                      )}
+                      {ramGb && (
+                        <span className={chipCls(ramChanged)}>
+                          RAM {ramGb}
+                          {p.ramTotalMb != null ? ` (${p.ramTotalMb} MB)` : ""}
+                          {p.ramSpeedMhz ? ` @ ${p.ramSpeedMhz} MHz` : ""}
+                        </span>
+                      )}
+                      {vramLabel && (
+                        <span className={chipCls(vramChanged)}>
+                          {t("system.vram")} {vramLabel}
+                        </span>
+                      )}
+                      {p.gpuDriver && (
+                        <span className={chipCls(driverChanged)}>
+                          {t("system.driver")} {p.gpuDriver}
+                        </span>
+                      )}
+                      {p.osBuild && (
+                        <span className={chipCls(osChanged)}>{p.osBuild}</span>
+                      )}
+                    </div>
                   </div>
-                  <div className="font-mono text-[var(--ink-muted)]">
-                    {t("system.firstSeen")}: {new Date(p.firstSeen).toLocaleDateString()}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         </>

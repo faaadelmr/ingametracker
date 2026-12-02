@@ -244,6 +244,16 @@ pub fn run() {
                 },
             );
 
+            let app_handle_fs = app.handle().clone();
+            app.state::<OverlayState>().host.set_on_font_size_changed(
+                move |font_size| {
+                    let db = app_handle_fs.state::<Database>();
+                    let mut cfg = overlay::load_config(&db);
+                    cfg.font_size = font_size;
+                    persist_overlay_cfg(&app_handle_fs, &cfg);
+                },
+            );
+
             // Register global hotkeys:
             //   Ctrl+Shift+F -> toggle native FPS overlay
             //   Ctrl+Shift+H -> toggle in-game overlay opacity slider bar

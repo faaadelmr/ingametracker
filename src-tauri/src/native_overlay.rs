@@ -35,6 +35,19 @@ pub struct OverlayFrame {
 
 pub type PositionChangedCallback = Arc<dyn Fn(String, i32, i32) + Send + Sync>;
 pub type OpacityChangedCallback = Arc<dyn Fn(u8) + Send + Sync>;
+pub type FontSizeChangedCallback = Arc<dyn Fn(u32) + Send + Sync>;
+
+pub(crate) fn step_hud_font_size(cur: u32, wheel_delta: i16) -> u32 {
+    let base = cur.clamp(10, 24) as i32;
+    let dir = if wheel_delta > 0 {
+        1
+    } else if wheel_delta < 0 {
+        -1
+    } else {
+        0
+    };
+    (base + dir).clamp(10, 24) as u32
+}
 
 pub(crate) fn scale_premultiplied_alpha(buf: &mut [u32], opacity_pct: u8) {
     let pct = u32::from(opacity_pct.clamp(15, 100));
@@ -155,9 +168,9 @@ mod win32_impl {
         CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG,
         SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED,
-        WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR,
-        WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_APP_RENDER: u32 = WM_APP + 1;
@@ -188,6 +201,9 @@ mod win32_impl {
         opacity_track_rect: (i32, i32, i32, i32),
         opacity_bar_rect: (i32, i32, i32, i32),
         on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>>,
+        font_size_override_until: Option<(u32, Instant)>,
+        pending_font_size_save: Option<(u32, Instant)>,
+        on_font_size_changed: Arc<Mutex<Option<FontSizeChangedCallback>>>,
     }
 
     thread_local! {
@@ -200,6 +216,7 @@ mod win32_impl {
         visible: Arc<std::sync::atomic::AtomicBool>,
         on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
         on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>>,
+        on_font_size_changed: Arc<Mutex<Option<FontSizeChangedCallback>>>,
     }
 
     impl NativeOverlayHost {
@@ -211,17 +228,27 @@ mod win32_impl {
                 Arc::new(Mutex::new(None));
             let on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>> =
                 Arc::new(Mutex::new(None));
+            let on_font_size_changed: Arc<Mutex<Option<FontSizeChangedCallback>>> =
+                Arc::new(Mutex::new(None));
 
             let hwnd_clone = Arc::clone(&hwnd_raw);
             let pending_clone = Arc::clone(&pending);
             let visible_clone = Arc::clone(&visible);
             let cb_clone = Arc::clone(&on_position_changed);
             let op_cb_clone = Arc::clone(&on_opacity_changed);
+            let fs_cb_clone = Arc::clone(&on_font_size_changed);
 
             let _ = std::thread::Builder::new()
                 .name("igt-native-overlay".to_string())
                 .spawn(move || {
-                    run_overlay_loop(hwnd_clone, pending_clone, visible_clone, cb_clone, op_cb_clone);
+                    run_overlay_loop(
+                        hwnd_clone,
+                        pending_clone,
+                        visible_clone,
+                        cb_clone,
+                        op_cb_clone,
+                        fs_cb_clone,
+                    );
                 });
 
             Self {
@@ -230,6 +257,16 @@ mod win32_impl {
                 visible,
                 on_position_changed,
                 on_opacity_changed,
+                on_font_size_changed,
+            }
+        }
+
+        pub fn set_on_font_size_changed<F>(&self, cb: F)
+        where
+            F: Fn(u32) + Send + Sync + 'static,
+        {
+            if let Ok(mut guard) = self.on_font_size_changed.lock() {
+                *guard = Some(Arc::new(cb));
             }
         }
 
@@ -363,6 +400,11 @@ mod win32_impl {
                     frame.config.opacity = ov;
                 }
             }
+            if let Some((ov_fs, until)) = st.font_size_override_until {
+                if Instant::now() < until {
+                    frame.config.font_size = ov_fs;
+                }
+            }
             let drag_ov = if st.dragging {
                 Some(st.drag_current_tl)
             } else {
@@ -419,6 +461,26 @@ mod win32_impl {
         if let Some((pct, Some(cb))) = committed {
             std::thread::spawn(move || {
                 cb(pct);
+            });
+        }
+    }
+
+    unsafe fn flush_pending_font_size(force: bool) {
+        let ready = LOOP_STATE.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let st = opt.as_mut()?;
+            let (sz, touched) = st.pending_font_size_save?;
+            if !force && touched.elapsed() < Duration::from_millis(220) {
+                return None;
+            }
+            st.pending_font_size_save = None;
+            let cb = st.on_font_size_changed.lock().ok().and_then(|g| g.clone());
+            Some((sz, cb))
+        });
+
+        if let Some((sz, Some(cb))) = ready {
+            std::thread::spawn(move || {
+                cb(sz);
             });
         }
     }
@@ -746,6 +808,38 @@ mod win32_impl {
                 }
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL => {
+                if is_ctrl_shift_down() {
+                    let delta = (wparam.0 >> 16) as i16;
+                    let changed = LOOP_STATE.with(|cell| {
+                        let mut opt = cell.borrow_mut();
+                        let Some(st) = opt.as_mut() else {
+                            return false;
+                        };
+                        let cur = st
+                            .last_frame
+                            .as_ref()
+                            .map(|f| f.config.font_size.clamp(10, 24))
+                            .unwrap_or(13);
+                        let next = step_hud_font_size(cur, delta);
+                        if next == cur {
+                            return false;
+                        }
+                        st.font_size_override_until =
+                            Some((next, Instant::now() + Duration::from_millis(900)));
+                        st.pending_font_size_save = Some((next, Instant::now()));
+                        if let Some(ref mut f) = st.last_frame {
+                            f.config.font_size = next;
+                        }
+                        true
+                    });
+                    if changed {
+                        repaint_loop_state(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_DESTROY => LRESULT(0),
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -757,6 +851,7 @@ mod win32_impl {
         visible: Arc<std::sync::atomic::AtomicBool>,
         on_position_changed: Arc<Mutex<Option<PositionChangedCallback>>>,
         on_opacity_changed: Arc<Mutex<Option<OpacityChangedCallback>>>,
+        on_font_size_changed: Arc<Mutex<Option<FontSizeChangedCallback>>>,
     ) {
         unsafe {
             let hmodule = match GetModuleHandleW(None) {
@@ -827,6 +922,9 @@ mod win32_impl {
                     opacity_track_rect: (0, 0, 0, 0),
                     opacity_bar_rect: (0, 0, 0, 0),
                     on_opacity_changed,
+                    font_size_override_until: None,
+                    pending_font_size_save: None,
+                    on_font_size_changed,
                 });
             });
 
@@ -878,10 +976,16 @@ mod win32_impl {
                         let frame_opt = pending.lock().ok().and_then(|mut g| g.take());
                         if let Some(mut frame) = frame_opt {
                             if frame.visible {
-                                let (drag_override, cur_highlight, bar_opt, eff_opacity) = LOOP_STATE.with(|cell| {
+                                let (drag_override, cur_highlight, bar_opt, eff_opacity, eff_font_size) = LOOP_STATE.with(|cell| {
                                     let mut opt = cell.borrow_mut();
                                     let Some(st) = opt.as_mut() else {
-                                        return (None, false, None, frame.config.opacity.clamp(15, 100));
+                                        return (
+                                            None,
+                                            false,
+                                            None,
+                                            frame.config.opacity.clamp(15, 100),
+                                            frame.config.font_size.clamp(10, 24),
+                                        );
                                     };
                                     let incoming_op = frame.config.opacity.clamp(15, 100);
                                     if st.opacity_dragging {
@@ -896,6 +1000,17 @@ mod win32_impl {
                                         st.opacity_pct = incoming_op;
                                         st.last_synced_opacity = incoming_op;
                                     }
+                                    let incoming_fs = frame.config.font_size.clamp(10, 24);
+                                    let eff_fs = if let Some((ov_fs, until)) = st.font_size_override_until {
+                                        if incoming_fs == ov_fs || Instant::now() >= until {
+                                            st.font_size_override_until = None;
+                                            incoming_fs
+                                        } else {
+                                            ov_fs
+                                        }
+                                    } else {
+                                        incoming_fs
+                                    };
                                     let eff_op = st.opacity_pct;
                                     (
                                         if st.dragging {
@@ -910,9 +1025,11 @@ mod win32_impl {
                                             None
                                         },
                                         eff_op,
+                                        eff_fs,
                                     )
                                 });
                                 frame.config.opacity = eff_opacity;
+                                frame.config.font_size = eff_font_size;
                                 let (w, h, rect_used, track_r, bar_r) =
                                     paint_frame(hwnd, &frame, drag_override, cur_highlight, bar_opt);
                                 let next_tracked = frame.target_hwnd.unwrap_or(0);
@@ -1145,12 +1262,14 @@ mod win32_impl {
                             }
 
                             let want_drag = is_ctrl_shift_down() && cursor_in_win;
+                            flush_pending_font_size(!want_drag);
                             if want_drag != cur_draggable {
                                 sync_drag_highlight(hwnd, want_drag);
                             }
                         }
                     }
                     WM_APP_HIDE => {
+                        flush_pending_font_size(true);
                         let (was_capture, had_timer, was_interactive) = LOOP_STATE.with(|cell| {
                             let mut opt = cell.borrow_mut();
                             let Some(st) = opt.as_mut() else {
@@ -1181,6 +1300,7 @@ mod win32_impl {
                         visible.store(false, Ordering::Release);
                     }
                     WM_APP_SHUTDOWN => {
+                        flush_pending_font_size(true);
                         let had_timer = LOOP_STATE.with(|cell| {
                             cell.borrow_mut()
                                 .take()
@@ -2582,6 +2702,11 @@ mod win32_impl {
             F: Fn(u8) + Send + Sync + 'static,
         {
         }
+        pub fn set_on_font_size_changed<F>(&self, _cb: F)
+        where
+            F: Fn(u32) + Send + Sync + 'static,
+        {
+        }
         pub fn toggle_opacity_slider(&self) {}
         pub fn render(&self, _frame: OverlayFrame) {}
         pub fn hide(&self) {}
@@ -2870,5 +2995,10 @@ mod position_tests {
         let a = (buf[0] >> 24) & 0xFF;
         let r = (buf[0] >> 16) & 0xFF;
         assert!(a == 127 && r == 127, "expected ~50% scaled pixel, got a={a}, r={r}");
+
+        assert_eq!(step_hud_font_size(13, 120), 14);
+        assert_eq!(step_hud_font_size(13, -120), 12);
+        assert_eq!(step_hud_font_size(24, 120), 24);
+        assert_eq!(step_hud_font_size(10, -120), 10);
     }
 }
