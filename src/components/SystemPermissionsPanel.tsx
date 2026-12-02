@@ -295,13 +295,21 @@ export default function SystemPermissionsPanel({
                 />
               </div>
             )}
-            {(pendingUpdate.body?.trim() || releaseInfo?.body?.trim()) && (
-              <div className="max-h-52 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--surface-well)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
-                <ReleaseNotesBody
-                  text={(pendingUpdate.body?.trim() || releaseInfo?.body?.trim()) ?? ""}
-                />
-              </div>
-            )}
+            {(() => {
+              const releaseMatchesPending =
+                releaseInfo?.tagName.replace(/^v/i, "") === pendingUpdate.version.replace(/^v/i, "");
+              const notesText = (
+                (releaseMatchesPending ? releaseInfo?.body?.trim() : "") ||
+                pendingUpdate.body?.trim() ||
+                releaseInfo?.body?.trim()
+              )?.trim();
+              if (!notesText) return null;
+              return (
+                <div className="max-h-52 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--surface-well)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                  <ReleaseNotesBody text={notesText} />
+                </div>
+              );
+            })()}
           </div>
         )}
 

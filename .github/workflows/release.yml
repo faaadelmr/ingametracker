@@ -95,10 +95,6 @@ jobs:
             ## In Game Tracker ${{ github.ref_name }}
 
             ${{ steps.tag_notes.outputs.notes }}
-
-            ### Notes
-            - **Unsigned binary (Windows SmartScreen):** Click **More info → Run anyway** when installing, and verify the installer against `SHA256SUMS.txt` below.
-            - **FPS tracking:** After enabling *Performance Log Users* in Settings, sign out and sign back in to Windows once.
           releaseDraft: false
           prerelease: false
 
