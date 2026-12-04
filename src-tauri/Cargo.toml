@@ -1,6 +1,6 @@
 [package]
 name = "igt"
-version = "0.3.4"
+version = "0.4.0"
 description = "In Game Tracker"
 authors = ["IGT Contributors"]
 license = "GPL-3.0-only"
@@ -47,8 +47,11 @@ windows = { version = "0.61", features = [
     "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_Diagnostics_ToolHelp",

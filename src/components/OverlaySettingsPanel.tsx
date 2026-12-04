@@ -1,14 +1,26 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Eye, FolderOpen, RotateCcw, Trophy } from "lucide-react";
+import { Eye, FolderOpen, GripVertical, RotateCcw, Trophy } from "lucide-react";
 import {
   DEFAULT_OVERLAY_CONFIG,
+  DEFAULT_OVERLAY_METRIC_ORDERS,
+  DEFAULT_OVERLAY_ROW_ORDER,
+  DEFAULT_OVERLAY_VERTICAL_GROUPS,
   detectHardware,
   enableCpuTempService,
   getOverlayConfig,
   HardwareInfo,
+  MAX_VERTICAL_ROW_ITEMS,
+  normalizeOverlayLayout,
+  normalizeOverlayMetricOrders,
+  normalizeOverlayRowOrder,
+  normalizeOverlayVerticalGroups,
   onOverlayConfigUpdated,
   OverlayConfig,
+  OverlayLayout,
+  OverlayMetricOrders,
+  OverlayRowKey,
+  OverlayVerticalGroups,
   PermissionStatus,
   pickVideoSaveDir,
   saveOverlayConfig,
@@ -52,6 +64,602 @@ export default function OverlaySettingsPanel({
   const [waveTick, setWaveTick] = useState(0);
   const [enablingCpu, setEnablingCpu] = useState(false);
   const [cpuEnableError, setCpuEnableError] = useState<string | null>(null);
+  const [draggedRow, setDraggedRow] = useState<OverlayRowKey | null>(null);
+  const [draggedChip, setDraggedChip] = useState<{
+    group: keyof OverlayMetricOrders;
+    key: string;
+  } | null>(null);
+  type VDropTargetSpec =
+    | { kind: "into"; rowIdx: number }
+    | { kind: "between"; insertRowIdx: number };
+
+  const [vDropTarget, setVDropTarget] = useState<{
+    group: keyof OverlayVerticalGroups;
+    spec: VDropTargetSpec;
+  } | null>(null);
+  const metricRowRefs = useRef<Partial<Record<OverlayRowKey, HTMLDivElement | null>>>({});
+  const chipRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const subRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const suppressChipClickRef = useRef(false);
+  const vChipDragSessionRef = useRef<{
+    group: keyof OverlayVerticalGroups;
+    chipKey: string;
+    fromRowIdx: number;
+    rows: string[][];
+    startClientX: number;
+    startClientY: number;
+    activated: boolean;
+    target: VDropTargetSpec;
+    rowRects: { idx: number; top: number; bottom: number }[];
+    newZoneRect: { top: number; bottom: number } | null;
+    chipMidXByRow: Record<number, { key: string; midX: number }[]>;
+  } | null>(null);
+  const chipDragSessionRef = useRef<{
+    group: keyof OverlayMetricOrders;
+    chipKey: string;
+    order: string[];
+    fromIdx: number;
+    toIdx: number;
+    startClientX: number;
+    activated: boolean;
+    minDx: number;
+    maxDx: number;
+    shiftW: number;
+    rects: { left: number; width: number; midX: number }[];
+  } | null>(null);
+  const rowDragSessionRef = useRef<{
+    rowKey: OverlayRowKey;
+    order: OverlayRowKey[];
+    fromIdx: number;
+    toIdx: number;
+    startClientY: number;
+    minDy: number;
+    maxDy: number;
+    draggedH: number;
+    rects: { top: number; height: number; midY: number }[];
+  } | null>(null);
+
+  const orderedRows = normalizeOverlayRowOrder(config.rowOrder);
+  const activeLayout: OverlayLayout = normalizeOverlayLayout(config.layout);
+  const metricOrders = normalizeOverlayMetricOrders(config.metricOrders);
+  const verticalGroups = normalizeOverlayVerticalGroups(config.verticalGroups);
+  const isCustomRowOrder =
+    orderedRows.some((key, idx) => key !== DEFAULT_OVERLAY_ROW_ORDER[idx]) ||
+    (Object.keys(DEFAULT_OVERLAY_METRIC_ORDERS) as (keyof OverlayMetricOrders)[]).some((grp) =>
+      metricOrders[grp].some((k, idx) => k !== DEFAULT_OVERLAY_METRIC_ORDERS[grp][idx]),
+    ) ||
+    (Object.keys(DEFAULT_OVERLAY_VERTICAL_GROUPS) as (keyof OverlayVerticalGroups)[]).some(
+      (grp) =>
+        JSON.stringify(verticalGroups[grp]) !==
+        JSON.stringify(DEFAULT_OVERLAY_VERTICAL_GROUPS[grp]),
+    );
+
+  const handleVChipPointerDown = (
+    group: keyof OverlayVerticalGroups,
+    chipKey: string,
+    fromRowIdx: number,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (e.button !== 0) return;
+    const rows = verticalGroups[group].map((r) => [...r]);
+    vChipDragSessionRef.current = {
+      group,
+      chipKey,
+      fromRowIdx,
+      rows,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      activated: false,
+      target: { kind: "into", rowIdx: fromRowIdx },
+      rowRects: [],
+      newZoneRect: null,
+      chipMidXByRow: {},
+    };
+  };
+
+  const handleVChipPointerMove = (
+    group: keyof OverlayVerticalGroups,
+    chipKey: string,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const sess = vChipDragSessionRef.current;
+    if (!sess || sess.group !== group || sess.chipKey !== chipKey) return;
+    const dx = e.clientX - sess.startClientX;
+    const dy = e.clientY - sess.startClientY;
+
+    if (!sess.activated) {
+      if (Math.hypot(dx, dy) < 5) return;
+      const rowRects: { idx: number; top: number; bottom: number }[] = [];
+      const chipMidXByRow: Record<number, { key: string; midX: number }[]> = {};
+      for (let rIdx = 0; rIdx < sess.rows.length; rIdx += 1) {
+        const rel = subRowRefs.current[`${group}:${rIdx}`];
+        if (rel) {
+          const r = rel.getBoundingClientRect();
+          rowRects.push({ idx: rIdx, top: r.top, bottom: r.bottom });
+        }
+        chipMidXByRow[rIdx] = [];
+        for (const k of sess.rows[rIdx]) {
+          const cel = chipRefs.current[`v:${group}:${k}`];
+          if (!cel) continue;
+          const cr = cel.getBoundingClientRect();
+          chipMidXByRow[rIdx].push({ key: k, midX: cr.left + cr.width / 2 });
+        }
+      }
+      const newEl = subRowRefs.current[`${group}:new`];
+      const newZoneRect = newEl
+        ? (() => {
+            const nr = newEl.getBoundingClientRect();
+            return { top: nr.top, bottom: nr.bottom };
+          })()
+        : null;
+
+      sess.rowRects = rowRects;
+      sess.newZoneRect = newZoneRect;
+      sess.chipMidXByRow = chipMidXByRow;
+      sess.activated = true;
+
+      const dragEl = chipRefs.current[`v:${group}:${chipKey}`];
+      if (dragEl) {
+        dragEl.style.willChange = "transform";
+        dragEl.style.transition = "none";
+      }
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDraggedChip({ group, key: chipKey });
+      setVDropTarget({ group, spec: { kind: "into", rowIdx: sess.fromRowIdx } });
+    }
+
+    const dragEl = chipRefs.current[`v:${group}:${chipKey}`];
+    if (dragEl) {
+      dragEl.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+    }
+
+    // 3-zone hit-test per sub-row:
+    // - top 26% edge (or above first row) => insert new row BEFORE that sub-row
+    // - middle 48% => merge INTO that sub-row
+    // - bottom 26% edge (or gap between rows / below last row) => insert new row AFTER that sub-row
+    let nextTarget: VDropTargetSpec = { kind: "into", rowIdx: sess.fromRowIdx };
+    const rects = sess.rowRects;
+    if (rects.length > 0) {
+      const first = rects[0];
+      const last = rects[rects.length - 1];
+      if (e.clientY <= first.top + (first.bottom - first.top) * 0.26) {
+        nextTarget = { kind: "between", insertRowIdx: 0 };
+      } else if (
+        (sess.newZoneRect && e.clientY >= sess.newZoneRect.top - 4) ||
+        e.clientY >= last.bottom - (last.bottom - last.top) * 0.26
+      ) {
+        nextTarget = { kind: "between", insertRowIdx: rects.length };
+      } else {
+        for (let i = 0; i < rects.length; i += 1) {
+          const rr = rects[i];
+          const h = Math.max(1, rr.bottom - rr.top);
+          const edge = h * 0.26;
+          if (e.clientY < rr.top) {
+            nextTarget = { kind: "between", insertRowIdx: rr.idx };
+            break;
+          }
+          if (e.clientY <= rr.bottom) {
+            const isSoloDragged = group === "cpu" && chipKey === "cores";
+            const targetIsSoloRow =
+              group === "cpu" && (sess.rows[rr.idx]?.includes("cores") ?? false);
+            const targetRowFull =
+              rr.idx !== sess.fromRowIdx &&
+              (sess.rows[rr.idx]?.length ?? 0) >= MAX_VERTICAL_ROW_ITEMS;
+            if (isSoloDragged || targetIsSoloRow || targetRowFull) {
+              nextTarget =
+                e.clientY < rr.top + h / 2
+                  ? { kind: "between", insertRowIdx: rr.idx }
+                  : { kind: "between", insertRowIdx: rr.idx + 1 };
+            } else if (e.clientY <= rr.top + edge) {
+              nextTarget = { kind: "between", insertRowIdx: rr.idx };
+            } else if (e.clientY >= rr.bottom - edge) {
+              nextTarget = { kind: "between", insertRowIdx: rr.idx + 1 };
+            } else {
+              nextTarget = { kind: "into", rowIdx: rr.idx };
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const sameTarget =
+      sess.target.kind === nextTarget.kind &&
+      (sess.target.kind === "into" && nextTarget.kind === "into"
+        ? sess.target.rowIdx === nextTarget.rowIdx
+        : sess.target.kind === "between" && nextTarget.kind === "between"
+          ? sess.target.insertRowIdx === nextTarget.insertRowIdx
+          : false);
+    if (!sameTarget) {
+      sess.target = nextTarget;
+      setVDropTarget({ group, spec: nextTarget });
+    }
+  };
+
+  const handleVChipPointerEnd = (
+    group: keyof OverlayVerticalGroups,
+    chipKey: string,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const sess = vChipDragSessionRef.current;
+    if (!sess || sess.group !== group || sess.chipKey !== chipKey) return;
+    vChipDragSessionRef.current = null;
+    if (!sess.activated) return;
+
+    suppressChipClickRef.current = true;
+    queueMicrotask(() => {
+      suppressChipClickRef.current = false;
+    });
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore if pointer capture already released
+    }
+
+    const dragEl = chipRefs.current[`v:${group}:${chipKey}`];
+    if (dragEl) {
+      dragEl.style.transform = "";
+      dragEl.style.transition = "";
+      dragEl.style.willChange = "";
+    }
+    setDraggedChip(null);
+    setVDropTarget(null);
+
+    const nextRows = sess.rows.map((r) => [...r]);
+    const srcRow = nextRows[sess.fromRowIdx];
+    const srcPos = srcRow.indexOf(chipKey);
+    if (srcPos === -1) return;
+
+    if (sess.target.kind === "between") {
+      const insertRowIdx = sess.target.insertRowIdx;
+      srcRow.splice(srcPos, 1);
+      nextRows.splice(insertRowIdx, 0, [chipKey]);
+    } else {
+      const targetRowIdx = sess.target.rowIdx;
+      const peers = (sess.chipMidXByRow[targetRowIdx] ?? []).filter((p) => p.key !== chipKey);
+      let insertAt = peers.length;
+      for (let i = 0; i < peers.length; i += 1) {
+        if (e.clientX < peers[i].midX) {
+          insertAt = i;
+          break;
+        }
+      }
+      srcRow.splice(srcPos, 1);
+      nextRows[targetRowIdx].splice(insertAt, 0, chipKey);
+    }
+
+    const compacted = nextRows.filter((r) => r.length > 0);
+    if (JSON.stringify(compacted) !== JSON.stringify(sess.rows)) {
+      update({
+        verticalGroups: {
+          ...verticalGroups,
+          [group]: compacted,
+        } as OverlayVerticalGroups,
+      });
+    }
+  };
+
+  const clearChipDragTransforms = (group: keyof OverlayMetricOrders, keys: string[]) => {
+    for (const key of keys) {
+      const el = chipRefs.current[`${group}:${key}`];
+      if (!el) continue;
+      el.style.transform = "";
+      el.style.transition = "";
+      el.style.willChange = "";
+    }
+  };
+
+  const applySiblingChipTransforms = (
+    group: keyof OverlayMetricOrders,
+    order: string[],
+    fromIdx: number,
+    toIdx: number,
+    shiftW: number,
+  ) => {
+    for (let i = 0; i < order.length; i += 1) {
+      if (i === fromIdx) continue;
+      const el = chipRefs.current[`${group}:${order[i]}`];
+      if (!el) continue;
+      let shiftX = 0;
+      if (toIdx > fromIdx && i > fromIdx && i <= toIdx) {
+        shiftX = -shiftW;
+      } else if (toIdx < fromIdx && i >= toIdx && i < fromIdx) {
+        shiftX = shiftW;
+      }
+      el.style.transform =
+        shiftX === 0 ? "translate3d(0, 0, 0)" : `translate3d(${shiftX}px, 0, 0)`;
+    }
+  };
+
+  const handleChipPointerDown = (
+    group: keyof OverlayMetricOrders,
+    chipKey: string,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (e.button !== 0) return;
+    if (group === "cpu" && chipKey === "cores") return;
+    const order: string[] = metricOrders[group].filter(
+      (k) => !(group === "cpu" && k === "cores"),
+    );
+    const fromIdx = order.indexOf(chipKey);
+    if (fromIdx === -1 || order.length < 2) return;
+    chipDragSessionRef.current = {
+      group,
+      chipKey,
+      order,
+      fromIdx,
+      toIdx: fromIdx,
+      startClientX: e.clientX,
+      activated: false,
+      minDx: 0,
+      maxDx: 0,
+      shiftW: 0,
+      rects: [],
+    };
+  };
+
+  const handleChipPointerMove = (
+    group: keyof OverlayMetricOrders,
+    chipKey: string,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const sess = chipDragSessionRef.current;
+    if (!sess || sess.group !== group || sess.chipKey !== chipKey) return;
+    const rawDx = e.clientX - sess.startClientX;
+
+    if (!sess.activated) {
+      if (Math.abs(rawDx) < 5) return;
+      const rects: { left: number; width: number; midX: number }[] = [];
+      for (const k of sess.order) {
+        const el = chipRefs.current[`${group}:${k}`];
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        rects.push({ left: r.left, width: r.width, midX: r.left + r.width / 2 });
+      }
+      const draggedRect = rects[sess.fromIdx];
+      const firstRect = rects[0];
+      const lastRect = rects[rects.length - 1];
+      sess.rects = rects;
+      sess.minDx = firstRect.left - draggedRect.left;
+      sess.maxDx = lastRect.left + lastRect.width - (draggedRect.left + draggedRect.width);
+      sess.shiftW = draggedRect.width + 6; // gap-1.5 = 6px
+      sess.activated = true;
+
+      for (let i = 0; i < sess.order.length; i += 1) {
+        const el = chipRefs.current[`${group}:${sess.order[i]}`];
+        if (!el) continue;
+        el.style.willChange = "transform";
+        el.style.transition =
+          i === sess.fromIdx ? "none" : "transform 140ms cubic-bezier(0.2, 0, 0, 1)";
+        el.style.transform = "translate3d(0, 0, 0)";
+      }
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDraggedChip({ group, key: chipKey });
+    }
+
+    const clampedDx = Math.max(sess.minDx, Math.min(sess.maxDx, rawDx));
+    const draggedEl = chipRefs.current[`${group}:${chipKey}`];
+    if (draggedEl) {
+      draggedEl.style.transform = `translate3d(${clampedDx}px, 0, 0)`;
+    }
+
+    const dragMidX = sess.rects[sess.fromIdx].midX + clampedDx;
+    let nextToIdx = sess.fromIdx;
+    if (clampedDx > 0) {
+      for (let i = sess.fromIdx + 1; i < sess.rects.length; i += 1) {
+        if (dragMidX > sess.rects[i].midX) {
+          nextToIdx = i;
+        } else {
+          break;
+        }
+      }
+    } else if (clampedDx < 0) {
+      for (let i = sess.fromIdx - 1; i >= 0; i -= 1) {
+        if (dragMidX < sess.rects[i].midX) {
+          nextToIdx = i;
+        } else {
+          break;
+        }
+      }
+    }
+
+    if (nextToIdx !== sess.toIdx) {
+      sess.toIdx = nextToIdx;
+      applySiblingChipTransforms(group, sess.order, sess.fromIdx, nextToIdx, sess.shiftW);
+    }
+  };
+
+  const handleChipPointerEnd = (
+    group: keyof OverlayMetricOrders,
+    chipKey: string,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const sess = chipDragSessionRef.current;
+    if (!sess || sess.group !== group || sess.chipKey !== chipKey) return;
+    chipDragSessionRef.current = null;
+    if (!sess.activated) return;
+
+    suppressChipClickRef.current = true;
+    queueMicrotask(() => {
+      suppressChipClickRef.current = false;
+    });
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore if capture already released
+    }
+    clearChipDragTransforms(group, sess.order);
+    setDraggedChip(null);
+
+    if (sess.toIdx !== sess.fromIdx) {
+      const next = [...sess.order];
+      next.splice(sess.fromIdx, 1);
+      next.splice(sess.toIdx, 0, sess.chipKey);
+      if (group === "cpu" && !next.includes("cores")) {
+        next.push("cores");
+      }
+      update({
+        metricOrders: {
+          ...metricOrders,
+          [group]: next,
+        } as OverlayMetricOrders,
+      });
+    }
+  };
+
+  const clearRowDragTransforms = (keys: OverlayRowKey[]) => {
+    for (const key of keys) {
+      const el = metricRowRefs.current[key];
+      if (!el) continue;
+      el.style.transform = "";
+      el.style.transition = "";
+      el.style.willChange = "";
+    }
+  };
+
+  const applySiblingRowTransforms = (
+    order: OverlayRowKey[],
+    fromIdx: number,
+    toIdx: number,
+    draggedH: number,
+  ) => {
+    for (let i = 0; i < order.length; i += 1) {
+      if (i === fromIdx) continue;
+      const el = metricRowRefs.current[order[i]];
+      if (!el) continue;
+      let shiftY = 0;
+      if (toIdx > fromIdx && i > fromIdx && i <= toIdx) {
+        shiftY = -draggedH;
+      } else if (toIdx < fromIdx && i >= toIdx && i < fromIdx) {
+        shiftY = draggedH;
+      }
+      el.style.transform = shiftY === 0 ? "translate3d(0, 0, 0)" : `translate3d(0, ${shiftY}px, 0)`;
+    }
+  };
+
+  const handleGripPointerDown = (
+    rowKey: OverlayRowKey,
+    e: React.PointerEvent<HTMLSpanElement>,
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const order = [...orderedRows];
+    const fromIdx = order.indexOf(rowKey);
+    if (fromIdx === -1) return;
+
+    const rects: { top: number; height: number; midY: number }[] = [];
+    for (const key of order) {
+      const el = metricRowRefs.current[key];
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      rects.push({ top: r.top, height: r.height, midY: r.top + r.height / 2 });
+    }
+
+    const draggedRect = rects[fromIdx];
+    const firstRect = rects[0];
+    const lastRect = rects[rects.length - 1];
+    const minDy = firstRect.top - draggedRect.top;
+    const maxDy = lastRect.top + lastRect.height - (draggedRect.top + draggedRect.height);
+
+    // Prepare GPU-composited transforms once at drag start (0 layout reads during pointermove)
+    for (let i = 0; i < order.length; i += 1) {
+      const el = metricRowRefs.current[order[i]];
+      if (!el) continue;
+      el.style.willChange = "transform";
+      if (i === fromIdx) {
+        el.style.transition = "none";
+        el.style.transform = "translate3d(0, 0, 0)";
+      } else {
+        el.style.transition = "transform 150ms cubic-bezier(0.2, 0, 0, 1)";
+        el.style.transform = "translate3d(0, 0, 0)";
+      }
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    rowDragSessionRef.current = {
+      rowKey,
+      order,
+      fromIdx,
+      toIdx: fromIdx,
+      startClientY: e.clientY,
+      minDy,
+      maxDy,
+      draggedH: draggedRect.height,
+      rects,
+    };
+    setDraggedRow(rowKey);
+  };
+
+  const handleGripPointerMove = (
+    rowKey: OverlayRowKey,
+    e: React.PointerEvent<HTMLSpanElement>,
+  ) => {
+    const sess = rowDragSessionRef.current;
+    if (!sess || sess.rowKey !== rowKey) return;
+
+    const rawDy = e.clientY - sess.startClientY;
+    const clampedDy = Math.max(sess.minDy, Math.min(sess.maxDy, rawDy));
+    const draggedEl = metricRowRefs.current[rowKey];
+    if (draggedEl) {
+      draggedEl.style.transform = `translate3d(0, ${clampedDy}px, 0)`;
+    }
+
+    const dragMidY = sess.rects[sess.fromIdx].midY + clampedDy;
+    let nextToIdx = sess.fromIdx;
+    if (clampedDy > 0) {
+      for (let i = sess.fromIdx + 1; i < sess.rects.length; i += 1) {
+        if (dragMidY > sess.rects[i].midY) {
+          nextToIdx = i;
+        } else {
+          break;
+        }
+      }
+    } else if (clampedDy < 0) {
+      for (let i = sess.fromIdx - 1; i >= 0; i -= 1) {
+        if (dragMidY < sess.rects[i].midY) {
+          nextToIdx = i;
+        } else {
+          break;
+        }
+      }
+    }
+
+    if (nextToIdx !== sess.toIdx) {
+      sess.toIdx = nextToIdx;
+      applySiblingRowTransforms(sess.order, sess.fromIdx, nextToIdx, sess.draggedH);
+    }
+  };
+
+  const handleGripPointerEnd = (
+    rowKey: OverlayRowKey,
+    e: React.PointerEvent<HTMLSpanElement>,
+  ) => {
+    const sess = rowDragSessionRef.current;
+    if (!sess || sess.rowKey !== rowKey) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore if pointer capture already released
+    }
+    rowDragSessionRef.current = null;
+    clearRowDragTransforms(sess.order);
+    setDraggedRow(null);
+
+    if (sess.toIdx !== sess.fromIdx) {
+      const next = [...sess.order];
+      next.splice(sess.fromIdx, 1);
+      next.splice(sess.toIdx, 0, sess.rowKey);
+      update({ rowOrder: next });
+    }
+  };
 
   useEffect(() => {
     getOverlayConfig().then((cfg) => {
@@ -79,6 +687,13 @@ export default function OverlaySettingsPanel({
 
   useEffect(() => {
     const timer = setInterval(() => {
+      if (
+        rowDragSessionRef.current ||
+        chipDragSessionRef.current?.activated ||
+        vChipDragSessionRef.current?.activated
+      ) {
+        return;
+      }
       setWaveTick((n) => (n + 1) % INLINE_WAVE_MS.length);
     }, 800);
     return () => clearInterval(timer);
@@ -232,6 +847,10 @@ export default function OverlaySettingsPanel({
                   showRam: true,
                   showRamGame: true,
                   showRamSystem: true,
+                  showDisk: false,
+                  showDiskSpeed: true,
+                  showDiskActive: true,
+                  showDiskResponse: false,
                   showFps: true,
                   showFpsLow1: true,
                   showFpsLow01: false,
@@ -266,6 +885,10 @@ export default function OverlaySettingsPanel({
                   showRam: true,
                   showRamGame: true,
                   showRamSystem: true,
+                  showDisk: true,
+                  showDiskSpeed: true,
+                  showDiskActive: true,
+                  showDiskResponse: true,
                   showFps: true,
                   showFpsLow1: true,
                   showFpsLow01: true,
@@ -526,8 +1149,64 @@ export default function OverlaySettingsPanel({
       <div className="space-y-5 border-t border-[var(--border-subtle)] pt-4">
         <div className="flex flex-col gap-2 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="igt-label">{t("overlay.metricsTitle")}</span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="igt-label">{t("overlay.metricsTitle")}</span>
+              {isCustomRowOrder && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    update({
+                      rowOrder: [...DEFAULT_OVERLAY_ROW_ORDER],
+                      metricOrders: {
+                        cpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.cpu],
+                        gpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.gpu],
+                        ram: [...DEFAULT_OVERLAY_METRIC_ORDERS.ram],
+                        disk: [...DEFAULT_OVERLAY_METRIC_ORDERS.disk],
+                        fps: [...DEFAULT_OVERLAY_METRIC_ORDERS.fps],
+                      },
+                      verticalGroups: {
+                        cpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.cpu.map((r) => [...r]),
+                        gpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.gpu.map((r) => [...r]),
+                        ram: DEFAULT_OVERLAY_VERTICAL_GROUPS.ram.map((r) => [...r]),
+                        disk: DEFAULT_OVERLAY_VERTICAL_GROUPS.disk.map((r) => [...r]),
+                        fps: DEFAULT_OVERLAY_VERTICAL_GROUPS.fps.map((r) => [...r]),
+                      },
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  {t("overlay.resetOrder")}
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                  {t("overlay.layoutLabel")}
+                </span>
+                <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] p-0.5">
+                  {(["horizontal", "vertical"] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => update({ layout: mode })}
+                      className={`rounded px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                        activeLayout === mode
+                          ? "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                          : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      {t(
+                        mode === "horizontal"
+                          ? "overlay.layoutHorizontal"
+                          : "overlay.layoutVertical",
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
               <label
                 htmlFor="overlay-opacity-slider"
                 className="text-[11px] font-medium text-[var(--ink-secondary)]"
@@ -547,45 +1226,45 @@ export default function OverlaySettingsPanel({
               <span className="w-8 text-right font-mono text-[11px] font-semibold tabular-nums text-[var(--ink-primary)]">
                 {Math.min(100, Math.max(15, config.opacity ?? 100))}%
               </span>
+              </div>
             </div>
           </div>
 
           <div className="igt-well divide-y divide-[var(--border-subtle)] overflow-hidden">
-            {(
-              [
-                {
-                  id: "cpu",
+            {(() => {
+              const metricRowMap = {
+                cpu: {
                   label: "CPU",
                   color: "var(--signal-cpu)",
                   enabled: config.showCpu,
                   onToggle: (v: boolean) => update({ showCpu: v }),
-                  chips: [
-                    {
+                  chips: {
+                    usage: {
                       label: "Usage %",
                       checked: config.showCpuUsage,
                       unavailable: liveSensors !== null && liveSensors.cpuUsage == null,
                       onChange: (v: boolean) => update({ showCpuUsage: v }),
                     },
-                    {
+                    temp: {
                       label: "Temp °C",
                       checked: config.showCpuTemp,
                       unavailable: cpuTempUnavailable,
                       title: cpuHelperOff ? t("overlay.cpuTempMissingService") : undefined,
                       onChange: (v: boolean) => update({ showCpuTemp: v }),
                     },
-                    {
+                    clock: {
                       label: "Clock MHz",
                       checked: config.showCpuClock,
                       unavailable: liveSensors !== null && liveSensors.cpuClockMhz == null,
                       onChange: (v: boolean) => update({ showCpuClock: v }),
                     },
-                    {
+                    power: {
                       label: "Power W",
                       checked: config.showCpuPower,
                       unavailable: liveSensors !== null && liveSensors.cpuPowerW == null,
                       onChange: (v: boolean) => update({ showCpuPower: v }),
                     },
-                    {
+                    cores: {
                       label: "Cores / Threads",
                       checked: config.showCpuCores,
                       unavailable:
@@ -593,175 +1272,507 @@ export default function OverlaySettingsPanel({
                         (!liveSensors.cpuPerCoreUsage || liveSensors.cpuPerCoreUsage.length === 0),
                       onChange: (v: boolean) => update({ showCpuCores: v }),
                     },
-                  ],
+                  },
                 },
-                {
-                  id: "gpu",
+                gpu: {
                   label: "GPU",
                   color: "var(--signal-gpu)",
                   enabled: config.showGpu,
                   onToggle: (v: boolean) => update({ showGpu: v }),
-                  chips: [
-                    {
+                  chips: {
+                    usage: {
                       label: "Usage %",
                       checked: config.showGpuUsage,
                       unavailable: liveSensors !== null && liveSensors.gpuUsage == null,
                       onChange: (v: boolean) => update({ showGpuUsage: v }),
                     },
-                    {
+                    temp: {
                       label: "Temp °C",
                       checked: config.showGpuTemp,
                       unavailable: liveSensors !== null && liveSensors.gpuTemp == null,
                       onChange: (v: boolean) => update({ showGpuTemp: v }),
                     },
-                    {
+                    vram: {
                       label: "VRAM",
                       checked: config.showGpuVram,
                       unavailable: liveSensors !== null && liveSensors.vramUsedMb == null,
                       onChange: (v: boolean) => update({ showGpuVram: v }),
                     },
-                    {
+                    clock: {
                       label: "Clock MHz",
                       checked: config.showGpuClock,
                       unavailable: liveSensors !== null && liveSensors.gpuClockMhz == null,
                       onChange: (v: boolean) => update({ showGpuClock: v }),
                     },
-                    {
+                    power: {
                       label: "Power W",
                       checked: config.showGpuPower,
                       unavailable: liveSensors !== null && liveSensors.gpuPowerW == null,
                       onChange: (v: boolean) => update({ showGpuPower: v }),
                     },
-                  ],
+                  },
                 },
-                {
-                  id: "ram",
+                ram: {
                   label: "RAM",
                   color: "var(--signal-ram)",
                   enabled: config.showRam,
                   onToggle: (v: boolean) => update({ showRam: v }),
-                  chips: [
-                    { label: "Game RAM", checked: config.showRamGame, onChange: (v: boolean) => update({ showRamGame: v }) },
-                    {
+                  chips: {
+                    game: {
+                      label: "Game RAM",
+                      checked: config.showRamGame,
+                      onChange: (v: boolean) => update({ showRamGame: v }),
+                    },
+                    system: {
                       label: "System RAM",
                       checked: config.showRamSystem,
                       unavailable: liveSensors !== null && liveSensors.ramUsedMb == null,
                       onChange: (v: boolean) => update({ showRamSystem: v }),
                     },
-                  ],
+                  },
                 },
-                {
-                  id: "fps",
+                disk: {
+                  label: "DISK",
+                  color: "var(--signal-disk)",
+                  enabled: config.showDisk,
+                  onToggle: (v: boolean) => update({ showDisk: v }),
+                  chips: {
+                    speed: {
+                      label: "Read / Write",
+                      checked: config.showDiskSpeed,
+                      unavailable: liveSensors !== null && liveSensors.diskReadMbS == null,
+                      onChange: (v: boolean) => update({ showDiskSpeed: v }),
+                    },
+                    active: {
+                      label: "Active %",
+                      checked: config.showDiskActive,
+                      unavailable: liveSensors !== null && liveSensors.diskActivePct == null,
+                      onChange: (v: boolean) => update({ showDiskActive: v }),
+                    },
+                    response: {
+                      label: "Response ms",
+                      checked: config.showDiskResponse,
+                      unavailable: liveSensors !== null && liveSensors.diskResponseMs == null,
+                      onChange: (v: boolean) => update({ showDiskResponse: v }),
+                    },
+                  },
+                },
+                fps: {
                   label: "FPS",
                   color: "var(--accent-ink)",
                   enabled: config.showFps,
                   onToggle: (v: boolean) => update({ showFps: v }),
-                  chips: [
-                    { label: "1% Low", checked: config.showFpsLow1, onChange: (v: boolean) => update({ showFpsLow1: v }) },
-                    { label: "0.1% Low", checked: config.showFpsLow01, onChange: (v: boolean) => update({ showFpsLow01: v }) },
-                    { label: "Frametime ms", checked: config.showFpsFrametime, onChange: (v: boolean) => update({ showFpsFrametime: v }) },
-                  ],
+                  chips: {
+                    fps: {
+                      label: "FPS",
+                      checked: true,
+                      locked: true,
+                      onChange: () => {},
+                    },
+                    low1: {
+                      label: "1% Low",
+                      checked: config.showFpsLow1,
+                      onChange: (v: boolean) => update({ showFpsLow1: v }),
+                    },
+                    low01: {
+                      label: "0.1% Low",
+                      checked: config.showFpsLow01,
+                      onChange: (v: boolean) => update({ showFpsLow01: v }),
+                    },
+                    frametime: {
+                      label: "Frametime ms",
+                      checked: config.showFpsFrametime,
+                      onChange: (v: boolean) => update({ showFpsFrametime: v }),
+                    },
+                  },
                 },
-              ] as const
-            ).map((row) => (
-              <div
-                key={row.id}
-                className="grid grid-cols-1 gap-1.5 px-3 py-1.5 sm:grid-cols-[72px_minmax(0,1fr)] sm:items-center"
-              >
-                <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold select-none">
-                  <input
-                    type="checkbox"
-                    checked={row.enabled}
-                    onChange={(e) => row.onToggle(e.target.checked)}
-                    className="h-3.5 w-3.5 shrink-0 accent-emerald-500"
-                  />
+              } as const;
+
+              return orderedRows.map((rowKey) => {
+                const isDragging = draggedRow === rowKey;
+                const setRowRef = (el: HTMLDivElement | null) => {
+                  metricRowRefs.current[rowKey] = el;
+                };
+
+                const rowClassName = `grid grid-cols-1 gap-1.5 px-2.5 py-1.5 sm:grid-cols-[106px_minmax(0,1fr)] sm:items-center ${
+                  isDragging
+                    ? "relative z-20 bg-[var(--surface-panel)] ring-1 ring-inset ring-emerald-400/80 shadow-md"
+                    : "relative z-0"
+                }`;
+
+                const gripHandle = (
                   <span
-                    className="inline-flex items-center gap-1.5"
-                    style={{ color: row.color }}
+                    role="button"
+                    aria-label={t("overlay.dragToReorder")}
+                    title={t("overlay.dragToReorder")}
+                    onPointerDown={(e) => handleGripPointerDown(rowKey, e)}
+                    onPointerMove={(e) => handleGripPointerMove(rowKey, e)}
+                    onPointerUp={(e) => handleGripPointerEnd(rowKey, e)}
+                    onPointerCancel={(e) => handleGripPointerEnd(rowKey, e)}
+                    className="inline-flex shrink-0 touch-none cursor-grab items-center rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] active:cursor-grabbing"
                   >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: row.color }}
-                      aria-hidden="true"
-                    />
-                    {row.label}
+                    <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
                   </span>
-                </label>
+                );
 
-                <div
-                  className={`flex flex-wrap gap-1.5 transition-opacity ${!row.enabled ? "pointer-events-none opacity-40" : ""
-                    }`}
-                >
-                  {row.chips.map((chip) => {
-                    const chipUnavailable = Boolean("unavailable" in chip && chip.unavailable);
-                    const chipTitle = "title" in chip ? chip.title : undefined;
-                    return (
-                      <MetricChip
-                        key={chip.label}
-                        label={chip.label}
-                        checked={chip.checked && !chipUnavailable}
-                        disabled={!row.enabled || chipUnavailable}
-                        title={
-                          chipUnavailable ? (chipTitle ?? t("overlay.sensorNotDetected")) : undefined
-                        }
-                        onChange={chip.onChange}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
+                if (rowKey === "playtime") {
+                  return (
+                    <div key={rowKey} ref={setRowRef} className={rowClassName}>
+                      <div className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink-secondary)] select-none">
+                        {gripHandle}
+                        <span>{t("overlay.playtimeRow")}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <select
+                          aria-label={t("overlay.playtimeMode")}
+                          value={config.playtimeMode}
+                          onChange={(e) =>
+                            update({
+                              playtimeMode: e.target.value as OverlayConfig["playtimeMode"],
+                            })
+                          }
+                          className="igt-select px-2 py-0.5 text-[11px]"
+                        >
+                          <option value="both">{t("overlay.ptBoth")}</option>
+                          <option value="today">{t("overlay.ptToday")}</option>
+                          <option value="all_time">{t("overlay.ptAllTime")}</option>
+                          <option value="off">{t("overlay.ptOff")}</option>
+                        </select>
+                        <select
+                          aria-label={t("overlay.playtimeScope")}
+                          value={config.playtimeScope}
+                          disabled={config.playtimeMode === "off"}
+                          onChange={(e) =>
+                            update({
+                              playtimeScope: e.target.value as OverlayConfig["playtimeScope"],
+                            })
+                          }
+                          className={`igt-select px-2 py-0.5 text-[11px] ${
+                            config.playtimeMode === "off"
+                              ? "pointer-events-none opacity-40"
+                              : ""
+                          }`}
+                        >
+                          <option value="game">{t("overlay.scopeGame")}</option>
+                          <option value="all">{t("overlay.scopeAll")}</option>
+                        </select>
+                      </div>
+                    </div>
+                  );
+                }
 
-            {/* Playtime display & Visual extras compactly in bottom row */}
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--surface-elevated)]/25 px-3 py-1.5">
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[72px_minmax(0,1fr)] sm:items-center">
-                <span className="font-semibold text-[var(--ink-secondary)]">
-                  {t("overlay.playtimeRow")}
-                </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <select
-                    aria-label={t("overlay.playtimeMode")}
-                    value={config.playtimeMode}
-                    onChange={(e) =>
-                      update({ playtimeMode: e.target.value as OverlayConfig["playtimeMode"] })
-                    }
-                    className="igt-select px-2 py-0.5 text-[11px]"
-                  >
-                    <option value="both">{t("overlay.ptBoth")}</option>
-                    <option value="today">{t("overlay.ptToday")}</option>
-                    <option value="all_time">{t("overlay.ptAllTime")}</option>
-                    <option value="off">{t("overlay.ptOff")}</option>
-                  </select>
-                  <select
-                    aria-label={t("overlay.playtimeScope")}
-                    value={config.playtimeScope}
-                    disabled={config.playtimeMode === "off"}
-                    onChange={(e) =>
-                      update({ playtimeScope: e.target.value as OverlayConfig["playtimeScope"] })
-                    }
-                    className={`igt-select px-2 py-0.5 text-[11px] ${
-                      config.playtimeMode === "off" ? "pointer-events-none opacity-40" : ""
-                    }`}
-                  >
-                    <option value="game">{t("overlay.scopeGame")}</option>
-                    <option value="all">{t("overlay.scopeAll")}</option>
-                  </select>
-                </div>
-              </div>
+                if (rowKey === "graph") {
+                  return (
+                    <div key={rowKey} ref={setRowRef} className={rowClassName}>
+                      <div className="inline-flex items-center gap-1.5 font-semibold select-none">
+                        {gripHandle}
+                        <label className="inline-flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={config.showFrametimeGraph}
+                            onChange={(e) => update({ showFrametimeGraph: e.target.checked })}
+                            className="h-3.5 w-3.5 shrink-0 accent-emerald-500"
+                          />
+                          <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-[var(--accent-ink)]"
+                              aria-hidden="true"
+                            />
+                            {t("overlay.graphRow")}
+                          </span>
+                        </label>
+                      </div>
+                      <span
+                        className={`text-[11px] text-[var(--ink-muted)] transition-opacity ${
+                          !config.showFrametimeGraph ? "opacity-40" : ""
+                        }`}
+                      >
+                        {t("overlay.miniGraph")}
+                      </span>
+                    </div>
+                  );
+                }
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <MetricChip
-                  label={t("overlay.background")}
-                  checked={config.showBackground}
-                  onChange={(v) => update({ showBackground: v })}
-                />
-                <MetricChip
-                  label={t("overlay.miniGraph")}
-                  checked={config.showFrametimeGraph}
-                  onChange={(v) => update({ showFrametimeGraph: v })}
-                />
-              </div>
-            </div>
+                const row = metricRowMap[rowKey];
+                const chipMap = row.chips as Record<
+                  string,
+                  {
+                    label: string;
+                    checked: boolean;
+                    locked?: boolean;
+                    unavailable?: boolean;
+                    title?: string;
+                    onChange: (v: boolean) => void;
+                  }
+                >;
+
+                const verticalShortLabel = (
+                  grp: keyof OverlayVerticalGroups,
+                  firstKey: string,
+                ) => {
+                  const map: Record<string, string> = {
+                    "cpu:usage": "C.USAGE",
+                    "cpu:temp": "C.TEMP",
+                    "cpu:clock": "C.CLK",
+                    "cpu:power": "C.PWR",
+                    "cpu:cores": "CORES",
+                    "gpu:usage": "G.USAGE",
+                    "gpu:temp": "G.TEMP",
+                    "gpu:vram": "VRAM",
+                    "gpu:clock": "G.CLK",
+                    "gpu:power": "G.PWR",
+                    "ram:game": "RAM",
+                    "ram:system": "SYS RAM",
+                    "disk:speed": "D.IO",
+                    "disk:active": "D.ACT",
+                    "disk:response": "D.LAT",
+                    "fps:fps": "FPS",
+                    "fps:low1": "LOW 1%",
+                    "fps:low01": "LOW 0.1%",
+                    "fps:frametime": "FRAMETIME",
+                  };
+                  return map[`${grp}:${firstKey}`] ?? row.label;
+                };
+
+                return (
+                  <div key={rowKey} ref={setRowRef} className={rowClassName}>
+                    <div
+                      className={`inline-flex items-center gap-1.5 font-semibold select-none ${
+                        activeLayout === "vertical" ? "self-start pt-0.5" : ""
+                      }`}
+                    >
+                      {gripHandle}
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={row.enabled}
+                          onChange={(e) => row.onToggle(e.target.checked)}
+                          className="h-3.5 w-3.5 shrink-0 accent-emerald-500"
+                        />
+                        <span
+                          className="inline-flex items-center gap-1.5"
+                          style={{ color: row.color }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: row.color }}
+                            aria-hidden="true"
+                          />
+                          {row.label}
+                        </span>
+                      </label>
+                    </div>
+
+                    {activeLayout === "vertical" ? (
+                      <div
+                        className={`flex flex-col gap-1 transition-opacity ${
+                          !row.enabled ? "pointer-events-none opacity-40" : ""
+                        }`}
+                      >
+                        {verticalGroups[rowKey].map((subRow, subIdx) => {
+                          const isTargetInto =
+                            vDropTarget?.group === rowKey &&
+                            vDropTarget.spec.kind === "into" &&
+                            vDropTarget.spec.rowIdx === subIdx;
+                          const showInsertBefore =
+                            vDropTarget?.group === rowKey &&
+                            vDropTarget.spec.kind === "between" &&
+                            vDropTarget.spec.insertRowIdx === subIdx;
+                          const showInsertAfterLast =
+                            subIdx === verticalGroups[rowKey].length - 1 &&
+                            vDropTarget?.group === rowKey &&
+                            vDropTarget.spec.kind === "between" &&
+                            vDropTarget.spec.insertRowIdx === verticalGroups[rowKey].length;
+                          const autoLbl = verticalShortLabel(rowKey, subRow[0] ?? "");
+                          return (
+                            <Fragment key={`${rowKey}-sub-${subIdx}`}>
+                              {showInsertBefore && (
+                                <div
+                                  className="mx-1 h-0.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <div
+                                ref={(el) => {
+                                  subRowRefs.current[`${rowKey}:${subIdx}`] = el;
+                                }}
+                                className={`flex flex-wrap items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors ${
+                                  isTargetInto
+                                    ? "bg-[var(--accent-soft)]/55 ring-1 ring-emerald-400/75"
+                                    : "bg-[var(--surface-panel)]/55"
+                                }`}
+                              >
+                                <span
+                                  className="w-[68px] shrink-0 font-mono text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] select-none"
+                                  title={t("overlay.verticalSubRowHint")}
+                                >
+                                  {autoLbl} :
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {subRow.map((chipKey) => {
+                                    const chip = chipMap[chipKey];
+                                    if (!chip) return null;
+                                    const chipUnavailable = Boolean(chip.unavailable);
+                                    const isDraggingThisChip =
+                                      draggedChip?.group === rowKey && draggedChip?.key === chipKey;
+                                    return (
+                                      <div
+                                        key={chipKey}
+                                        ref={(el) => {
+                                          chipRefs.current[`v:${rowKey}:${chipKey}`] = el;
+                                        }}
+                                        onPointerDown={(e) =>
+                                          handleVChipPointerDown(rowKey, chipKey, subIdx, e)
+                                        }
+                                        onPointerMove={(e) =>
+                                          handleVChipPointerMove(rowKey, chipKey, e)
+                                        }
+                                        onPointerUp={(e) =>
+                                          handleVChipPointerEnd(rowKey, chipKey, e)
+                                        }
+                                        onPointerCancel={(e) =>
+                                          handleVChipPointerEnd(rowKey, chipKey, e)
+                                        }
+                                        onClickCapture={(e) => {
+                                          if (suppressChipClickRef.current || chip.locked) {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                          }
+                                        }}
+                                        className={`touch-none ${
+                                          isDraggingThisChip
+                                            ? "relative z-30 rounded-md ring-1 ring-emerald-400/85 shadow-lg"
+                                            : "relative z-0"
+                                        }`}
+                                      >
+                                        <MetricChip
+                                          label={chip.label}
+                                          checked={chip.checked && !chipUnavailable}
+                                          disabled={!row.enabled || chipUnavailable}
+                                          neutral={rowKey === "cpu" && chipKey === "cores"}
+                                          title={
+                                            chipUnavailable
+                                              ? (chip.title ?? t("overlay.sensorNotDetected"))
+                                              : t("overlay.dragChipVerticalHint")
+                                          }
+                                          onChange={chip.onChange}
+                                        />
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                                {subRow.length >= MAX_VERTICAL_ROW_ITEMS && (
+                                  <span
+                                    title={t("overlay.verticalRowFullHint")}
+                                    className="ml-auto shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-amber-400 select-none"
+                                  >
+                                    {t("overlay.verticalRowFull", {
+                                      max: MAX_VERTICAL_ROW_ITEMS,
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                              {showInsertAfterLast && (
+                                <div
+                                  className="mx-1 h-0.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </Fragment>
+                          );
+                        })}
+
+                        <div
+                          ref={(el) => {
+                            subRowRefs.current[`${rowKey}:new`] = el;
+                          }}
+                          className={`rounded-md border border-dashed px-2 text-[10px] font-medium transition-all ${
+                            draggedChip?.group === rowKey
+                              ? vDropTarget?.group === rowKey &&
+                                vDropTarget.spec.kind === "between" &&
+                                vDropTarget.spec.insertRowIdx === verticalGroups[rowKey].length
+                                ? "border-emerald-400 bg-[var(--accent-soft)]/70 py-1 text-[var(--accent-ink)]"
+                                : "border-[var(--border-strong)] bg-[var(--surface-panel)]/40 py-1 text-[var(--ink-secondary)]"
+                              : "h-0 overflow-hidden border-transparent py-0 opacity-0"
+                          }`}
+                        >
+                          + {t("overlay.dropNewRow")}
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className={`flex flex-wrap gap-1.5 transition-opacity ${
+                          !row.enabled ? "pointer-events-none opacity-40" : ""
+                        }`}
+                      >
+                        {metricOrders[rowKey].map((chipKey) => {
+                          const chip = chipMap[chipKey];
+                          if (!chip) return null;
+                          const chipUnavailable = Boolean(chip.unavailable);
+                          const isPinnedChip = rowKey === "cpu" && chipKey === "cores";
+                          const isDraggingThisChip =
+                            draggedChip?.group === rowKey && draggedChip?.key === chipKey;
+                          return (
+                            <div
+                              key={chipKey}
+                              ref={(el) => {
+                                chipRefs.current[`${rowKey}:${chipKey}`] = el;
+                              }}
+                              onPointerDown={
+                                isPinnedChip
+                                  ? undefined
+                                  : (e) => handleChipPointerDown(rowKey, chipKey, e)
+                              }
+                              onPointerMove={
+                                isPinnedChip
+                                  ? undefined
+                                  : (e) => handleChipPointerMove(rowKey, chipKey, e)
+                              }
+                              onPointerUp={
+                                isPinnedChip
+                                  ? undefined
+                                  : (e) => handleChipPointerEnd(rowKey, chipKey, e)
+                              }
+                              onPointerCancel={
+                                isPinnedChip
+                                  ? undefined
+                                  : (e) => handleChipPointerEnd(rowKey, chipKey, e)
+                              }
+                              onClickCapture={(e) => {
+                                if (suppressChipClickRef.current) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                }
+                              }}
+                              className={`${isPinnedChip ? "" : "touch-none"} ${
+                                isDraggingThisChip
+                                  ? "relative z-20 rounded-md ring-1 ring-emerald-400/80 shadow-md"
+                                  : "relative z-0"
+                              }`}
+                            >
+                              <MetricChip
+                                label={chip.label}
+                                checked={chip.checked && !chipUnavailable}
+                                disabled={!row.enabled || chipUnavailable}
+                                neutral={isPinnedChip}
+                                title={
+                                  chipUnavailable
+                                    ? (chip.title ?? t("overlay.sensorNotDetected"))
+                                    : isPinnedChip
+                                      ? undefined
+                                      : t("overlay.dragChipHint")
+                                }
+                                onChange={chip.onChange}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              });
+            })()}
           </div>
 
           {showCpuHelperBanner && (
@@ -798,6 +1809,7 @@ export default function OverlaySettingsPanel({
           hardware={hardware}
           waveTick={waveTick}
           cpuTempUnavailable={cpuTempUnavailable}
+          onShowBackgroundChange={(showBackground) => update({ showBackground })}
           onFontFamilyChange={(fontFamily) => update({ fontFamily })}
           onHudSizeChange={(fontSize) => update({ fontSize })}
           onPositionCommit={(position, offsetX, offsetY) =>
@@ -866,23 +1878,25 @@ function MetricChip({
   label,
   checked,
   disabled = false,
+  neutral = false,
   title,
   onChange,
 }: {
   label: string;
   checked: boolean;
   disabled?: boolean;
+  neutral?: boolean;
   title?: string;
   onChange: (next: boolean) => void;
 }) {
   return (
     <label
       title={title}
-      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors select-none focus-within:ring-1 focus-within:ring-[var(--accent)] ${
-        disabled ? "cursor-not-allowed opacity-45" : "cursor-pointer"
-      } ${
-        checked
-          ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--ink-primary)]"
+      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors select-none focus-within:ring-1 focus-within:ring-[var(--accent)] ${disabled ? "cursor-not-allowed opacity-45" : "cursor-pointer"
+        } ${checked
+          ? neutral
+            ? "border-[var(--border-strong)] bg-[var(--surface-elevated)]/70 text-[var(--ink-primary)]"
+            : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--ink-primary)]"
           : "border-[var(--border-subtle)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
         }`}
     >
@@ -916,6 +1930,7 @@ function InlineOverlayPreview({
   hardware,
   waveTick,
   cpuTempUnavailable,
+  onShowBackgroundChange,
   onFontFamilyChange,
   onHudSizeChange,
   onPositionCommit,
@@ -925,6 +1940,7 @@ function InlineOverlayPreview({
   hardware: HardwareInfo | null;
   waveTick: number;
   cpuTempUnavailable: boolean;
+  onShowBackgroundChange: (showBackground: boolean) => void;
   onFontFamilyChange: (fontFamily: string) => void;
   onHudSizeChange: (fontSize: number) => void;
   onPositionCommit: (
@@ -1081,16 +2097,23 @@ function InlineOverlayPreview({
   // font_px = clamp(10, 24) + 2, line_h = font_px * 1.42, span_gap = max(7, font_px / 2),
   // min_content_w = char_w * 40, plus 13px horizontal padding each side.
   const activeFontName = config.fontFamily || "Segoe UI";
+  const isVertical = normalizeOverlayLayout(config.layout) === "vertical";
+  const orders = normalizeOverlayMetricOrders(config.metricOrders);
+  const vgroups = normalizeOverlayVerticalGroups(config.verticalGroups);
   const nativeFontPx = Math.min(24, Math.max(10, Math.round(config.fontSize || 13))) + 2;
   const nativeLineH = Math.round(nativeFontPx * 1.42);
   const spanGapPx = Math.max(7, Math.floor(nativeFontPx / 2));
   const charW = measureCharWidthPx(activeFontName, nativeFontPx);
-  const minCardWidthPx = Math.max(268, charW * 40 + 26);
+  const minCardWidthPx = isVertical
+    ? Math.max(196, charW * 22 + 26)
+    : Math.max(268, charW * 40 + 26);
   const fontFamily = `"${activeFontName}", "Segoe UI", sans-serif`;
 
   const showTodayRow = config.playtimeMode === "both" || config.playtimeMode === "today";
   const showAllRow = config.playtimeMode === "both" || config.playtimeMode === "all_time";
-  const hasHwRows = config.showCpu || config.showGpu || config.showRam;
+  const showDiskRow =
+    config.showDisk && (config.showDiskSpeed || config.showDiskActive || config.showDiskResponse);
+  const hasHwRows = config.showCpu || config.showGpu || config.showRam || showDiskRow;
 
   const hasAnyRow =
     hasHwRows ||
@@ -1139,6 +2162,11 @@ function InlineOverlayPreview({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="igt-label">{t("overlay.inlinePreview")}</span>
         <div className="flex flex-wrap items-center gap-3">
+          <MetricChip
+            label={t("overlay.background")}
+            checked={config.showBackground}
+            onChange={onShowBackgroundChange}
+          />
           <div className="flex items-center gap-1.5">
             <label
               htmlFor="overlay-font-family"
@@ -1236,156 +2264,424 @@ function InlineOverlayPreview({
                   {t("overlay.noMetricsSelected")}
                 </span>
               ) : (
-                <div className="grid grid-cols-[minmax(70px,auto)_1fr] items-baseline gap-x-[15px] tabular-nums">
-                  {config.showCpu && (
-                    <>
-                      <span className="font-bold text-[#38bdf8]">{cpuLabel}</span>
-                      <span
-                        className="inline-flex items-baseline font-semibold text-slate-100"
-                        style={{ columnGap: `${spanGapPx}px` }}
-                      >
-                        {config.showCpuUsage && <span>38%</span>}
-                        {config.showCpuTemp &&
-                          (cpuTempUnavailable ? (
-                            <span className="text-slate-400">--°C</span>
-                          ) : (
-                            <span>54°C</span>
-                          ))}
-                        {config.showCpuClock && (
-                          <span className="text-slate-400">4250MHz</span>
-                        )}
-                        {config.showCpuPower && (
-                          <span className="text-[#fbbf24]">58W</span>
-                        )}
-                      </span>
-                      {config.showCpuCores && (
-                        <>
-                          <span className="font-bold text-[#38bdf8]/85">
-                            {cpuCoresLabel}
-                          </span>
-                          <span
-                            className="inline-flex items-baseline font-semibold text-slate-300"
-                            style={{ columnGap: `${spanGapPx}px` }}
-                          >
-                            <span>C1:42/36%</span>
-                            <span>C2:51/44%</span>
-                            <span>C3:39/33%</span>
-                          </span>
-                        </>
-                      )}
-                    </>
-                  )}
+                <div
+                  className={
+                    isVertical
+                      ? "grid grid-cols-[minmax(58px,auto)_auto_1fr] items-baseline gap-x-[8px] tabular-nums"
+                      : "grid grid-cols-[minmax(70px,auto)_1fr] items-baseline gap-x-[15px] tabular-nums"
+                  }
+                >
+                  {(() => {
+                    type PreviewEntry = {
+                      key: string;
+                      shortLabel: string;
+                      node: ReactNode;
+                      soloNode?: ReactNode;
+                      wide?: boolean;
+                    };
 
-                  {config.showGpu && (
-                    <>
-                      <span className="font-bold text-[#f59e0b]">{gpuLabel}</span>
-                      <span
-                        className="inline-flex items-baseline font-semibold text-slate-100"
-                        style={{ columnGap: `${spanGapPx}px` }}
-                      >
-                        {config.showGpuUsage && <span>96%</span>}
-                        {config.showGpuTemp && <span>66°C</span>}
-                        {config.showGpuVram && <span>{gpuVramText}</span>}
-                        {config.showGpuClock && (
-                          <span className="text-slate-400">1890MHz</span>
-                        )}
-                        {config.showGpuPower && (
-                          <span className="text-[#fbbf24]">114W</span>
-                        )}
-                      </span>
-                    </>
-                  )}
-
-                  {config.showRam && (
-                    <>
-                      <span className="font-bold text-[#a78bfa]">{ramLabel}</span>
-                      <span
-                        className="inline-flex items-baseline font-semibold text-slate-100"
-                        style={{ columnGap: `${spanGapPx}px` }}
-                      >
-                        {config.showRamGame && <span>1086MB</span>}
-                        {config.showRamSystem && (
-                          <span className="text-slate-400">
-                            {config.showRamGame
-                              ? `(11.8/${ramTotalGb}GB)`
-                              : `11.8/${ramTotalGb}GB`}
+                    const renderRow = (
+                      rowId: string,
+                      label: string,
+                      labelClass: string,
+                      nodes: ReactNode[],
+                    ) => (
+                      <Fragment key={rowId}>
+                        <span className={`font-bold ${labelClass}`}>{label}</span>
+                        {isVertical && (
+                          <span className="font-bold text-slate-400" aria-hidden="true">
+                            :
                           </span>
                         )}
-                      </span>
-                    </>
-                  )}
+                        <span
+                          className="inline-flex items-baseline font-semibold text-slate-100"
+                          style={{ columnGap: `${spanGapPx}px` }}
+                        >
+                          {nodes}
+                        </span>
+                      </Fragment>
+                    );
 
-                  {hasHwRows && (config.showFps || showTodayRow || showAllRow) && (
-                    <div className="col-span-2 my-[4px] h-px bg-white/10" aria-hidden="true" />
-                  )}
+                    const renderVerticalSubRows = (
+                      groupKey: string,
+                      primaryLabel: string,
+                      primaryKey: string | null,
+                      labelClass: string,
+                      subRows: PreviewEntry[][],
+                    ): ReactNode => {
+                      const hasPrimaryKeyRow =
+                        primaryKey !== null &&
+                        subRows.some((g) => g.length > 0 && g[0].key === primaryKey);
+                      const out: ReactNode[] = [];
+                      let rowIdx = 0;
+                      for (const entries of subRows) {
+                        if (entries.length === 0) continue;
+                        const first = entries[0];
+                        const isPrimary =
+                          primaryKey && hasPrimaryKeyRow ? first.key === primaryKey : rowIdx === 0;
+                        const rowLabel = isPrimary ? primaryLabel : first.shortLabel;
+                        const lineNodes: ReactNode[] = [
+                          <Fragment key={first.key}>
+                            {isPrimary ? first.node : (first.soloNode ?? first.node)}
+                          </Fragment>,
+                        ];
+                        for (let i = 1; i < entries.length; i += 1) {
+                          lineNodes.push(<Fragment key={entries[i].key}>{entries[i].node}</Fragment>);
+                        }
+                        out.push(renderRow(`${groupKey}-${rowIdx}`, rowLabel, labelClass, lineNodes));
+                        rowIdx += 1;
+                      }
+                      return <Fragment key={groupKey}>{out}</Fragment>;
+                    };
 
-                  {config.showFps && (
-                    <>
-                      <span className="font-bold text-slate-100">
-                        {config.playtimeScope === "all" ? "All Games" : "Sample Game"}
-                      </span>
-                      <span
-                        className="inline-flex items-baseline"
-                        style={{ columnGap: `${spanGapPx}px` }}
-                      >
-                        <span className="font-bold text-[#38bdf8]">D3D12</span>
-                        <span className="font-bold text-[#34d399]">{curFps} FPS</span>
-                        {config.showFpsLow1 && (
-                          <span className="font-semibold text-[#fbbf24]">{low1}(1%)</span>
-                        )}
-                        {config.showFpsLow01 && (
-                          <span className="font-semibold text-[#fb923c]">{low01}(0.1%)</span>
-                        )}
-                        {config.showFpsFrametime && (
-                          <span className="font-semibold text-slate-400">
-                            {curFt.toFixed(1)}ms
-                          </span>
-                        )}
-                      </span>
-                    </>
-                  )}
+                    const renderGroup = (
+                      groupKey: string,
+                      primaryLabel: string,
+                      labelClass: string,
+                      entries: PreviewEntry[],
+                    ): ReactNode => {
+                      if (entries.length === 0) return null;
+                      return renderRow(
+                        groupKey,
+                        primaryLabel,
+                        labelClass,
+                        entries.map((e) => <Fragment key={e.key}>{e.node}</Fragment>),
+                      );
+                    };
 
-                  {showTodayRow && (
-                    <>
-                      <span className="font-bold text-slate-400">Today</span>
-                      <span className="font-semibold text-slate-100">10M 41S</span>
-                    </>
-                  )}
-
-                  {showAllRow && (
-                    <>
-                      <span className="font-bold text-slate-400">All Time</span>
-                      <span className="font-semibold text-slate-100">1H 39M 53S</span>
-                    </>
-                  )}
-
-                  {config.showFrametimeGraph && (
-                    <div className="col-span-2 pt-[8px]">
-                      <svg
-                        viewBox={`0 0 ${svgW} ${svgH}`}
-                        className="h-[34px] w-full rounded border border-white/10 bg-[#070a10]/80"
-                        preserveAspectRatio="none"
-                        aria-hidden="true"
-                      >
-                        <line
-                          x1="0"
-                          y1={target60Y}
-                          x2={svgW}
-                          y2={target60Y}
-                          stroke="rgba(148,163,184,0.28)"
-                          strokeDasharray="4 4"
-                          strokeWidth="1"
-                        />
-                        <polyline
-                          fill="none"
-                          stroke="#34d399"
-                          strokeWidth="1.5"
-                          strokeLinejoin="round"
-                          points={pts}
-                        />
-                      </svg>
-                    </div>
-                  )}
+                    return normalizeOverlayRowOrder(config.rowOrder).map((rowKey) => {
+                      switch (rowKey) {
+                        case "cpu": {
+                          if (!config.showCpu) return null;
+                          const makeCpuEntry = (k: string): PreviewEntry | null => {
+                            if (k === "usage" && config.showCpuUsage) {
+                              return { key: k, shortLabel: "C.USAGE", node: <span>38%</span> };
+                            }
+                            if (k === "temp" && config.showCpuTemp) {
+                              return {
+                                key: k,
+                                shortLabel: "C.TEMP",
+                                node: cpuTempUnavailable ? (
+                                  <span className="text-slate-400">--°C</span>
+                                ) : (
+                                  <span>54°C</span>
+                                ),
+                              };
+                            }
+                            if (k === "clock" && config.showCpuClock) {
+                              return {
+                                key: k,
+                                shortLabel: "C.CLK",
+                                node: <span className="text-slate-400">4250MHz</span>,
+                              };
+                            }
+                            if (k === "power" && config.showCpuPower) {
+                              return {
+                                key: k,
+                                shortLabel: "C.PWR",
+                                node: <span className="text-[#fbbf24]">58W</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          return (
+                            <Fragment key="cpu">
+                              {isVertical
+                                ? renderVerticalSubRows(
+                                    "cpu",
+                                    cpuLabel,
+                                    "usage",
+                                    "text-[#38bdf8]",
+                                    vgroups.cpu.map((r) =>
+                                      r
+                                        .map(makeCpuEntry)
+                                        .filter((x): x is PreviewEntry => x !== null),
+                                    ),
+                                  )
+                                : renderGroup(
+                                    "cpu",
+                                    cpuLabel,
+                                    "text-[#38bdf8]",
+                                    orders.cpu
+                                      .map(makeCpuEntry)
+                                      .filter((x): x is PreviewEntry => x !== null),
+                                  )}
+                              {config.showCpuCores &&
+                                renderRow(
+                                  "cpu-cores",
+                                  isVertical ? "CORES" : cpuCoresLabel,
+                                  "text-[#38bdf8]/85",
+                                  [
+                                    <span
+                                      key="cores-grid"
+                                      className={`grid text-slate-300 ${
+                                        isVertical ? "grid-cols-2" : "grid-cols-3"
+                                      }`}
+                                      style={{ columnGap: `${spanGapPx + 4}px` }}
+                                    >
+                                      <span>C1: 42/36%</span>
+                                      <span>C2: 51/44%</span>
+                                      {!isVertical && <span>C3: 39/33%</span>}
+                                    </span>,
+                                  ],
+                                )}
+                            </Fragment>
+                          );
+                        }
+                        case "gpu": {
+                          if (!config.showGpu) return null;
+                          const makeGpuEntry = (k: string): PreviewEntry | null => {
+                            if (k === "usage" && config.showGpuUsage) {
+                              return { key: k, shortLabel: "G.USAGE", node: <span>96%</span> };
+                            }
+                            if (k === "temp" && config.showGpuTemp) {
+                              return { key: k, shortLabel: "G.TEMP", node: <span>66°C</span> };
+                            }
+                            if (k === "vram" && config.showGpuVram) {
+                              return { key: k, shortLabel: "VRAM", node: <span>{gpuVramText}</span> };
+                            }
+                            if (k === "clock" && config.showGpuClock) {
+                              return {
+                                key: k,
+                                shortLabel: "G.CLK",
+                                node: <span className="text-slate-400">1890MHz</span>,
+                              };
+                            }
+                            if (k === "power" && config.showGpuPower) {
+                              return {
+                                key: k,
+                                shortLabel: "G.PWR",
+                                node: <span className="text-[#fbbf24]">114W</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          return isVertical
+                            ? renderVerticalSubRows(
+                                "gpu",
+                                gpuLabel,
+                                "usage",
+                                "text-[#f59e0b]",
+                                vgroups.gpu.map((r) =>
+                                  r
+                                    .map(makeGpuEntry)
+                                    .filter((x): x is PreviewEntry => x !== null),
+                                ),
+                              )
+                            : renderGroup(
+                                "gpu",
+                                gpuLabel,
+                                "text-[#f59e0b]",
+                                orders.gpu
+                                  .map(makeGpuEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              );
+                        }
+                        case "ram": {
+                          if (!config.showRam) return null;
+                          const makeRamEntry = (k: string): PreviewEntry | null => {
+                            if (k === "game" && config.showRamGame) {
+                              return { key: k, shortLabel: "RAM", node: <span>1086MB</span> };
+                            }
+                            if (k === "system" && config.showRamSystem) {
+                              return {
+                                key: k,
+                                shortLabel: "SYS RAM",
+                                node: (
+                                  <span className="text-slate-400">
+                                    {config.showRamGame
+                                      ? `(11.8/${ramTotalGb}GB)`
+                                      : `11.8/${ramTotalGb}GB`}
+                                  </span>
+                                ),
+                                soloNode: <span>{`11.8/${ramTotalGb}GB`}</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          return isVertical
+                            ? renderVerticalSubRows(
+                                "ram",
+                                "RAM",
+                                null,
+                                "text-[#a78bfa]",
+                                vgroups.ram.map((r) =>
+                                  r
+                                    .map(makeRamEntry)
+                                    .filter((x): x is PreviewEntry => x !== null),
+                                ),
+                              )
+                            : renderGroup(
+                                "ram",
+                                ramLabel,
+                                "text-[#a78bfa]",
+                                orders.ram
+                                  .map(makeRamEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              );
+                        }
+                        case "disk": {
+                          if (!showDiskRow) return null;
+                          const makeDiskEntry = (k: string): PreviewEntry | null => {
+                            if (k === "speed" && config.showDiskSpeed) {
+                              return {
+                                key: k,
+                                shortLabel: "D.IO",
+                                node: (
+                                  <>
+                                    <span>R 45.2MB/s</span>
+                                    <span>W 10.9MB/s</span>
+                                  </>
+                                ),
+                              };
+                            }
+                            if (k === "active" && config.showDiskActive) {
+                              return {
+                                key: k,
+                                shortLabel: "D.ACT",
+                                node: <span className="text-slate-400">29%</span>,
+                              };
+                            }
+                            if (k === "response" && config.showDiskResponse) {
+                              return {
+                                key: k,
+                                shortLabel: "D.LAT",
+                                node: <span className="text-slate-400">12ms</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          return isVertical
+                            ? renderVerticalSubRows(
+                                "disk",
+                                "SSD D:",
+                                null,
+                                "text-[#2dd4bf]",
+                                vgroups.disk.map((r) =>
+                                  r
+                                    .map(makeDiskEntry)
+                                    .filter((x): x is PreviewEntry => x !== null),
+                                ),
+                              )
+                            : renderGroup(
+                                "disk",
+                                "SSD D:",
+                                "text-[#2dd4bf]",
+                                orders.disk
+                                  .map(makeDiskEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              );
+                        }
+                        case "fps": {
+                          if (!config.showFps) return null;
+                          const makeFpsEntry = (k: string): PreviewEntry | null => {
+                            if (k === "fps") {
+                              return {
+                                key: "fps",
+                                shortLabel: "FPS",
+                                node: (
+                                  <>
+                                    <span className="font-bold text-[#38bdf8]">D3D12</span>
+                                    <span className="font-bold text-[#34d399]">{curFps} FPS</span>
+                                  </>
+                                ),
+                              };
+                            }
+                            if (k === "low1" && config.showFpsLow1) {
+                              return {
+                                key: k,
+                                shortLabel: "LOW 1%",
+                                node: <span className="text-[#fbbf24]">{low1}(1%)</span>,
+                                soloNode: <span className="text-[#fbbf24]">{low1} FPS</span>,
+                              };
+                            }
+                            if (k === "low01" && config.showFpsLow01) {
+                              return {
+                                key: k,
+                                shortLabel: "LOW 0.1%",
+                                node: <span className="text-[#fb923c]">{low01}(0.1%)</span>,
+                                soloNode: <span className="text-[#fb923c]">{low01} FPS</span>,
+                              };
+                            }
+                            if (k === "frametime" && config.showFpsFrametime) {
+                              return {
+                                key: k,
+                                shortLabel: "FRAMETIME",
+                                node: <span className="text-slate-400">{curFt.toFixed(1)}ms</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          const gameLbl =
+                            config.playtimeScope === "all" ? "All Games" : "Sample Game";
+                          return isVertical
+                            ? renderVerticalSubRows(
+                                "fps",
+                                gameLbl,
+                                "fps",
+                                "text-slate-100",
+                                vgroups.fps.map((r) =>
+                                  r
+                                    .map(makeFpsEntry)
+                                    .filter((x): x is PreviewEntry => x !== null),
+                                ),
+                              )
+                            : renderGroup(
+                                "fps",
+                                gameLbl,
+                                "text-slate-100",
+                                (["fps", ...orders.fps] as string[])
+                                  .map(makeFpsEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              );
+                        }
+                        case "playtime":
+                          return showTodayRow || showAllRow ? (
+                            <Fragment key="playtime">
+                              {showTodayRow &&
+                                renderRow("pt-today", "Today", "text-slate-400", [
+                                  <span key="v">10M 41S</span>,
+                                ])}
+                              {showAllRow &&
+                                renderRow("pt-all", "All Time", "text-slate-400", [
+                                  <span key="v">1H 39M 53S</span>,
+                                ])}
+                            </Fragment>
+                          ) : null;
+                        case "graph":
+                          return config.showFrametimeGraph ? (
+                            <div
+                              key="graph"
+                              className={isVertical ? "col-span-3 py-[4px]" : "col-span-2 py-[4px]"}
+                            >
+                              <svg
+                                viewBox={`0 0 ${svgW} ${svgH}`}
+                                className="h-[34px] w-full rounded border border-white/10 bg-[#070a10]/80"
+                                preserveAspectRatio="none"
+                                aria-hidden="true"
+                              >
+                                <line
+                                  x1="0"
+                                  y1={target60Y}
+                                  x2={svgW}
+                                  y2={target60Y}
+                                  stroke="rgba(148,163,184,0.28)"
+                                  strokeDasharray="4 4"
+                                  strokeWidth="1"
+                                />
+                                <polyline
+                                  fill="none"
+                                  stroke="#34d399"
+                                  strokeWidth="1.5"
+                                  strokeLinejoin="round"
+                                  points={pts}
+                                />
+                              </svg>
+                            </div>
+                          ) : null;
+                      }
+                    });
+                  })()}
                 </div>
               )}
             </div>

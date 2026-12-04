@@ -1357,8 +1357,10 @@ mod win32_impl {
     pub(super) enum RowKind {
         BenchmarkRec,
         Hardware,
+        CoreGrid,
         FpsHero,
         Playtime,
+        FrametimeGraph,
     }
 
     pub(super) struct HudRow {
@@ -1398,6 +1400,120 @@ mod win32_impl {
         }
     }
 
+    pub(super) fn format_disk_speed(mb_s: f64) -> String {
+        let mb = mb_s.max(0.0);
+        if mb >= 100.0 {
+            format!("{}MB/s", mb.round() as i64)
+        } else if mb >= 1.0 {
+            format!("{:.1}MB/s", mb)
+        } else {
+            let kb = (mb * 1024.0).round() as i64;
+            format!("{}KB/s", kb)
+        }
+    }
+
+    struct MetricEntry {
+        key: &'static str,
+        short_label: &'static str,
+        spans: Vec<TextSpan>,
+        solo_spans: Option<Vec<TextSpan>>,
+    }
+
+    impl MetricEntry {
+        fn single(key: &'static str, short_label: &'static str, sp: TextSpan) -> Self {
+            Self {
+                key,
+                short_label,
+                spans: vec![sp],
+                solo_spans: None,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_horizontal_row(
+        rows: &mut Vec<HudRow>,
+        primary_label: String,
+        label_rgb: (u8, u8, u8),
+        kind: RowKind,
+        primary_dot: Option<(u8, u8, u8)>,
+        entries: Vec<MetricEntry>,
+        take_bench_sep: &mut impl FnMut() -> bool,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut spans = Vec::new();
+        for e in entries {
+            spans.extend(e.spans);
+        }
+        rows.push(HudRow {
+            label: primary_label,
+            label_rgb,
+            spans,
+            kind,
+            separator_before: take_bench_sep(),
+            dot_rgb: primary_dot,
+        });
+    }
+
+    /// Renders user-defined vertical sub-rows (1..N values per line, no artificial 2-item cap).
+    /// When `primary_key` is `Some(k)`, the sub-row starting with `k` gets `primary_label`;
+    /// otherwise the first non-empty sub-row gets `primary_label`, and subsequent sub-rows
+    /// inherit the `short_label` of their first metric.
+    #[allow(clippy::too_many_arguments)]
+    fn push_vertical_subrows(
+        rows: &mut Vec<HudRow>,
+        primary_label: String,
+        primary_key: Option<&'static str>,
+        label_rgb: (u8, u8, u8),
+        kind: RowKind,
+        primary_dot: Option<(u8, u8, u8)>,
+        sub_rows: Vec<Vec<MetricEntry>>,
+        take_bench_sep: &mut impl FnMut() -> bool,
+    ) {
+        let has_primary_key_row = primary_key.is_some_and(|pk| {
+            sub_rows
+                .iter()
+                .any(|g| g.first().is_some_and(|e| e.key == pk))
+        });
+        let mut row_idx = 0usize;
+        for group_entries in sub_rows {
+            if group_entries.is_empty() {
+                continue;
+            }
+            let first = &group_entries[0];
+            let is_primary_row = match primary_key {
+                Some(pk) if has_primary_key_row => first.key == pk,
+                _ => row_idx == 0,
+            };
+            let mut line_spans = Vec::new();
+            let row_label = if is_primary_row {
+                line_spans.extend(first.spans.iter().cloned());
+                primary_label.clone()
+            } else {
+                if let Some(ref solo) = first.solo_spans {
+                    line_spans.extend(solo.iter().cloned());
+                } else {
+                    line_spans.extend(first.spans.iter().cloned());
+                }
+                first.short_label.to_string()
+            };
+            for entry in group_entries.iter().skip(1) {
+                line_spans.extend(entry.spans.iter().cloned());
+            }
+            rows.push(HudRow {
+                label: row_label,
+                label_rgb,
+                spans: line_spans,
+                kind,
+                separator_before: take_bench_sep(),
+                dot_rgb: if is_primary_row { primary_dot } else { None },
+            });
+            row_idx += 1;
+        }
+    }
+
     pub(super) fn build_rows(frame: &OverlayFrame) -> Vec<HudRow> {
         let cfg = &frame.config;
         let hw = &frame.hw;
@@ -1409,6 +1525,7 @@ mod win32_impl {
         const AMBER: (u8, u8, u8) = (245, 158, 11);     // GPU channel & 1% Low
         const AMBER_SOFT: (u8, u8, u8) = (251, 191, 36);// Power Watts
         const VIOLET: (u8, u8, u8) = (167, 139, 250);   // RAM channel
+        const TEAL: (u8, u8, u8) = (45, 212, 191);      // DISK channel
         const EMERALD: (u8, u8, u8) = (52, 211, 153);   // Primary FPS hero signal
         const INK_PRIMARY: (u8, u8, u8) = (241, 245, 249);
         const INK_MUTED: (u8, u8, u8) = (148, 163, 184);
@@ -1430,270 +1547,571 @@ mod win32_impl {
             });
         }
 
-        let mut has_hw_rows = false;
-        let had_bench = !rows.is_empty();
+        let mut pending_bench_sep = !rows.is_empty();
+        let mut take_bench_sep = || std::mem::take(&mut pending_bench_sep);
+        let is_vertical = cfg.layout.eq_ignore_ascii_case("vertical");
+        let orders = cfg.metric_orders.normalized();
+        let vgroups = cfg.vertical_groups.normalized();
 
-        // 1. CPU row
-        if cfg.show_cpu {
-            let label = if !cfg.custom_cpu_label.trim().is_empty() {
-                cfg.custom_cpu_label.trim().to_string()
-            } else {
-                hw.cpu_short_name.clone()
-            };
-            let mut spans = Vec::new();
-            if cfg.show_cpu_usage {
-                let txt = s
-                    .cpu_usage
-                    .map(|v| format!("{}%", v.round() as i64))
-                    .unwrap_or_else(|| "--%".to_string());
-                spans.push(span(txt, INK_PRIMARY));
-            }
-            if cfg.show_cpu_temp {
-                if let Some(t) = s.cpu_temp {
-                    let rgb = if t >= 85.0 {
-                        RED
-                    } else if t >= 75.0 {
-                        ORANGE
-                    } else {
-                        INK_PRIMARY
+        for section in crate::overlay::normalize_row_order(&cfg.row_order) {
+            match section.as_str() {
+                "cpu" => {
+                    let cpu_entry = |key: &str| -> Option<MetricEntry> {
+                        match key {
+                            "usage" if cfg.show_cpu_usage => {
+                                let txt = s
+                                    .cpu_usage
+                                    .map(|v| format!("{}%", v.round() as i64))
+                                    .unwrap_or_else(|| "--%".to_string());
+                                Some(MetricEntry::single("usage", "C.USAGE", span(txt, INK_PRIMARY)))
+                            }
+                            "temp" if cfg.show_cpu_temp => s.cpu_temp.map(|t| {
+                                let rgb = if t >= 85.0 {
+                                    RED
+                                } else if t >= 75.0 {
+                                    ORANGE
+                                } else {
+                                    INK_PRIMARY
+                                };
+                                MetricEntry::single(
+                                    "temp",
+                                    "C.TEMP",
+                                    span(format!("{}°C", t.round() as i64), rgb),
+                                )
+                            }),
+                            "clock" if cfg.show_cpu_clock => s.cpu_clock_mhz.map(|clk| {
+                                MetricEntry::single(
+                                    "clock",
+                                    "C.CLK",
+                                    span(format!("{}MHz", clk.round() as i64), INK_MUTED),
+                                )
+                            }),
+                            "power" if cfg.show_cpu_power => {
+                                s.cpu_power_w.filter(|&w| w >= 0.5).map(|w| {
+                                    MetricEntry::single(
+                                        "power",
+                                        "C.PWR",
+                                        span(format!("{}W", w.round() as i64), AMBER_SOFT),
+                                    )
+                                })
+                            }
+                            _ => None,
+                        }
                     };
-                    spans.push(span(format!("{}°C", t.round() as i64), rgb));
-                }
-            }
-            if cfg.show_cpu_clock {
-                if let Some(clk) = s.cpu_clock_mhz {
-                    spans.push(span(format!("{}MHz", clk.round() as i64), INK_MUTED));
-                }
-            }
-            if cfg.show_cpu_power {
-                if let Some(w) = s.cpu_power_w {
-                    if w >= 0.5 {
-                        spans.push(span(format!("{}W", w.round() as i64), AMBER_SOFT));
+
+                    let push_core_rows = |rows: &mut Vec<HudRow>,
+                                          take_sep: &mut dyn FnMut() -> bool| {
+                        if !(cfg.show_cpu && cfg.show_cpu_cores && !s.cpu_per_core_usage.is_empty())
+                        {
+                            return;
+                        }
+                        let cores_label = if is_vertical {
+                            "CORES".to_string()
+                        } else {
+                            format!("Cores ({}C/{}T)", hw.cpu_cores, hw.cpu_threads)
+                        };
+                        let entries = format_physical_core_entries(
+                            &s.cpu_per_core_usage,
+                            &hw.cpu_core_topology,
+                            hw.cpu_cores,
+                        );
+                        let has_smt = entries.iter().any(|(txt, _)| txt.contains('/'));
+                        let per_row = if is_vertical {
+                            2
+                        } else if has_smt && entries.len() > 4 {
+                            3
+                        } else {
+                            4
+                        };
+                        for (chunk_idx, chunk) in entries.chunks(per_row).enumerate() {
+                            let mut spans = Vec::new();
+                            for (text, max_pct) in chunk {
+                                let rgb = if *max_pct >= 90 {
+                                    RED
+                                } else if *max_pct >= 70 {
+                                    AMBER_SOFT
+                                } else {
+                                    INK_PRIMARY
+                                };
+                                spans.push(span(text.clone(), rgb));
+                            }
+                            rows.push(HudRow {
+                                label: if chunk_idx == 0 {
+                                    cores_label.clone()
+                                } else {
+                                    String::new()
+                                },
+                                label_rgb: SKY,
+                                spans,
+                                kind: RowKind::CoreGrid,
+                                separator_before: chunk_idx == 0 && take_sep(),
+                                dot_rgb: None,
+                            });
+                        }
+                    };
+
+                    if cfg.show_cpu {
+                        let label = if !cfg.custom_cpu_label.trim().is_empty() {
+                            cfg.custom_cpu_label.trim().to_string()
+                        } else {
+                            hw.cpu_short_name.clone()
+                        };
+                        if is_vertical {
+                            let has_usage_row = cfg.show_cpu_usage
+                                && vgroups.cpu.iter().any(|r| {
+                                    r.iter()
+                                        .find(|k| k.as_str() != "cores" && cpu_entry(k).is_some())
+                                        .is_some_and(|k| k == "usage")
+                                });
+                            let mut cpu_row_idx = 0usize;
+                            for r in &vgroups.cpu {
+                                let has_cores = r.iter().any(|k| k == "cores");
+                                let group_entries: Vec<MetricEntry> =
+                                    r.iter().filter_map(|k| cpu_entry(k)).collect();
+                                if !group_entries.is_empty() {
+                                    let first = &group_entries[0];
+                                    let is_primary = if has_usage_row {
+                                        first.key == "usage"
+                                    } else {
+                                        cpu_row_idx == 0
+                                    };
+                                    let row_label = if is_primary {
+                                        label.clone()
+                                    } else {
+                                        first.short_label.to_string()
+                                    };
+                                    let mut line_spans = Vec::new();
+                                    for e in &group_entries {
+                                        line_spans.extend(e.spans.iter().cloned());
+                                    }
+                                    rows.push(HudRow {
+                                        label: row_label,
+                                        label_rgb: SKY,
+                                        spans: line_spans,
+                                        kind: RowKind::Hardware,
+                                        separator_before: take_bench_sep(),
+                                        dot_rgb: None,
+                                    });
+                                    cpu_row_idx += 1;
+                                }
+                                if has_cores {
+                                    push_core_rows(&mut rows, &mut take_bench_sep);
+                                }
+                            }
+                        } else {
+                            let entries: Vec<MetricEntry> =
+                                orders.cpu.iter().filter_map(|k| cpu_entry(k)).collect();
+                            push_horizontal_row(
+                                &mut rows,
+                                label,
+                                SKY,
+                                RowKind::Hardware,
+                                None,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                            push_core_rows(&mut rows, &mut take_bench_sep);
+                        }
                     }
                 }
-            }
-            if !spans.is_empty() {
-                rows.push(HudRow {
-                    label,
-                    label_rgb: SKY,
-                    spans,
-                    kind: RowKind::Hardware,
-                    separator_before: had_bench && !has_hw_rows,
-                    dot_rgb: None,
-                });
-                has_hw_rows = true;
-            }
-        }
-
-        // 1b. Optional CPU Per-Core rows grouped by physical core topology
-        if cfg.show_cpu && cfg.show_cpu_cores && !s.cpu_per_core_usage.is_empty() {
-            let cores_label = format!("Cores ({}C/{}T)", hw.cpu_cores, hw.cpu_threads);
-            let entries = format_physical_core_entries(
-                &s.cpu_per_core_usage,
-                &hw.cpu_core_topology,
-                hw.cpu_cores,
-            );
-            let has_smt = entries.iter().any(|(txt, _)| txt.contains('/'));
-            let per_row = if has_smt && entries.len() > 4 { 3 } else { 4 };
-            for (chunk_idx, chunk) in entries.chunks(per_row).enumerate() {
-                let mut spans = Vec::new();
-                for (text, max_pct) in chunk {
-                    let rgb = if *max_pct >= 90 {
-                        RED
-                    } else if *max_pct >= 70 {
-                        AMBER_SOFT
-                    } else {
-                        INK_PRIMARY
-                    };
-                    spans.push(span(text.clone(), rgb));
+                "gpu" => {
+                    if cfg.show_gpu {
+                        let gpu_entry = |key: &str| -> Option<MetricEntry> {
+                            match key {
+                                "usage" if cfg.show_gpu_usage => {
+                                    let txt = s
+                                        .gpu_usage
+                                        .map(|v| format!("{}%", v.round() as i64))
+                                        .unwrap_or_else(|| "--%".to_string());
+                                    Some(MetricEntry::single(
+                                        "usage",
+                                        "G.USAGE",
+                                        span(txt, INK_PRIMARY),
+                                    ))
+                                }
+                                "temp" if cfg.show_gpu_temp => s.gpu_temp.map(|t| {
+                                    let rgb = if t >= 83.0 {
+                                        RED
+                                    } else if t >= 74.0 {
+                                        ORANGE
+                                    } else {
+                                        INK_PRIMARY
+                                    };
+                                    MetricEntry::single(
+                                        "temp",
+                                        "G.TEMP",
+                                        span(format!("{}°C", t.round() as i64), rgb),
+                                    )
+                                }),
+                                "vram" if cfg.show_gpu_vram => s.vram_used_mb.map(|vram| {
+                                    let used = vram.round() as i64;
+                                    let vram_txt = if hw.primary_gpu_vram_mb >= 512
+                                        && (used as f64) <= (hw.primary_gpu_vram_mb as f64) * 1.15
+                                    {
+                                        format!("{}/{}MB", used, hw.primary_gpu_vram_mb)
+                                    } else {
+                                        format!("{}MB", used)
+                                    };
+                                    MetricEntry::single("vram", "VRAM", span(vram_txt, INK_PRIMARY))
+                                }),
+                                "clock" if cfg.show_gpu_clock => s.gpu_clock_mhz.map(|clk| {
+                                    MetricEntry::single(
+                                        "clock",
+                                        "G.CLK",
+                                        span(format!("{}MHz", clk.round() as i64), INK_MUTED),
+                                    )
+                                }),
+                                "power" if cfg.show_gpu_power => {
+                                    s.gpu_power_w.filter(|&w| w >= 0.5).map(|w| {
+                                        MetricEntry::single(
+                                            "power",
+                                            "G.PWR",
+                                            span(format!("{}W", w.round() as i64), AMBER_SOFT),
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
+                        let label = if !cfg.custom_gpu_label.trim().is_empty() {
+                            cfg.custom_gpu_label.trim().to_string()
+                        } else {
+                            hw.primary_gpu_short_name.clone()
+                        };
+                        if is_vertical {
+                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
+                                .gpu
+                                .iter()
+                                .map(|r| r.iter().filter_map(|k| gpu_entry(k)).collect())
+                                .collect();
+                            push_vertical_subrows(
+                                &mut rows,
+                                label,
+                                Some("usage"),
+                                AMBER,
+                                RowKind::Hardware,
+                                None,
+                                sub_rows,
+                                &mut take_bench_sep,
+                            );
+                        } else {
+                            let entries: Vec<MetricEntry> =
+                                orders.gpu.iter().filter_map(|k| gpu_entry(k)).collect();
+                            push_horizontal_row(
+                                &mut rows,
+                                label,
+                                AMBER,
+                                RowKind::Hardware,
+                                None,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                        }
+                    }
                 }
-                rows.push(HudRow {
-                    label: if chunk_idx == 0 {
-                        cores_label.clone()
-                    } else {
-                        String::new()
-                    },
-                    label_rgb: SKY,
-                    spans,
-                    kind: RowKind::Hardware,
-                    separator_before: had_bench && !has_hw_rows && chunk_idx == 0,
-                    dot_rgb: None,
-                });
-                has_hw_rows = true;
-            }
-        }
-
-        // 2. GPU row
-        if cfg.show_gpu {
-            let label = if !cfg.custom_gpu_label.trim().is_empty() {
-                cfg.custom_gpu_label.trim().to_string()
-            } else {
-                hw.primary_gpu_short_name.clone()
-            };
-            let mut spans = Vec::new();
-            if cfg.show_gpu_usage {
-                let txt = s
-                    .gpu_usage
-                    .map(|v| format!("{}%", v.round() as i64))
-                    .unwrap_or_else(|| "--%".to_string());
-                spans.push(span(txt, INK_PRIMARY));
-            }
-            if cfg.show_gpu_temp {
-                if let Some(t) = s.gpu_temp {
-                    let rgb = if t >= 83.0 {
-                        RED
-                    } else if t >= 74.0 {
-                        ORANGE
-                    } else {
-                        INK_PRIMARY
-                    };
-                    spans.push(span(format!("{}°C", t.round() as i64), rgb));
+                "ram" => {
+                    if cfg.show_ram && (cfg.show_ram_game || cfg.show_ram_system) {
+                        let total_gb = (hw.ram_total_mb as f64 / 1024.0).round() as i64;
+                        let has_game = cfg.show_ram_game && s.game_ram_used_mb.is_some();
+                        let ram_entry = |key: &str| -> Option<MetricEntry> {
+                            match key {
+                                "game" if cfg.show_ram_game => s.game_ram_used_mb.map(|g_mb| {
+                                    MetricEntry::single(
+                                        "game",
+                                        "RAM",
+                                        span(format!("{}MB", g_mb.round() as i64), INK_PRIMARY),
+                                    )
+                                }),
+                                "system" if cfg.show_ram_system => s.ram_used_mb.map(|sys_mb| {
+                                    let sys_gb = sys_mb / 1024.0;
+                                    let txt = if has_game {
+                                        format!("({:.1}/{}GB)", sys_gb, total_gb)
+                                    } else {
+                                        format!("{:.1}/{}GB", sys_gb, total_gb)
+                                    };
+                                    MetricEntry {
+                                        key: "system",
+                                        short_label: "SYS RAM",
+                                        spans: vec![span(
+                                            txt,
+                                            if has_game { INK_MUTED } else { INK_PRIMARY },
+                                        )],
+                                        solo_spans: Some(vec![span(
+                                            format!("{:.1}/{}GB", sys_gb, total_gb),
+                                            INK_PRIMARY,
+                                        )]),
+                                    }
+                                }),
+                                _ => None,
+                            }
+                        };
+                        if is_vertical {
+                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
+                                .ram
+                                .iter()
+                                .map(|r| r.iter().filter_map(|k| ram_entry(k)).collect())
+                                .collect();
+                            push_vertical_subrows(
+                                &mut rows,
+                                "RAM".to_string(),
+                                None,
+                                VIOLET,
+                                RowKind::Hardware,
+                                None,
+                                sub_rows,
+                                &mut take_bench_sep,
+                            );
+                        } else {
+                            let entries: Vec<MetricEntry> =
+                                orders.ram.iter().filter_map(|k| ram_entry(k)).collect();
+                            push_horizontal_row(
+                                &mut rows,
+                                hw.ram_short_label.clone(),
+                                VIOLET,
+                                RowKind::Hardware,
+                                None,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                        }
+                    }
                 }
-            }
-            if cfg.show_gpu_vram {
-                if let Some(vram) = s.vram_used_mb {
-                    let used = vram.round() as i64;
-                    let vram_txt = if hw.primary_gpu_vram_mb >= 512
-                        && (used as f64) <= (hw.primary_gpu_vram_mb as f64) * 1.15
+                "disk" => {
+                    if cfg.show_disk
+                        && (cfg.show_disk_speed || cfg.show_disk_active || cfg.show_disk_response)
                     {
-                        format!("{}/{}MB", used, hw.primary_gpu_vram_mb)
-                    } else {
-                        format!("{}MB", used)
-                    };
-                    spans.push(span(vram_txt, INK_PRIMARY));
-                }
-            }
-            if cfg.show_gpu_clock {
-                if let Some(clk) = s.gpu_clock_mhz {
-                    spans.push(span(format!("{}MHz", clk.round() as i64), INK_MUTED));
-                }
-            }
-            if cfg.show_gpu_power {
-                if let Some(w) = s.gpu_power_w {
-                    if w >= 0.5 {
-                        spans.push(span(format!("{}W", w.round() as i64), AMBER_SOFT));
+                        let disk_entry = |key: &str| -> Option<MetricEntry> {
+                            match key {
+                                "speed" if cfg.show_disk_speed => {
+                                    let mut sp = Vec::new();
+                                    if let Some(r_mb) = s.disk_read_mb_s {
+                                        sp.push(span(
+                                            format!("R {}", format_disk_speed(r_mb)),
+                                            INK_PRIMARY,
+                                        ));
+                                    }
+                                    if let Some(w_mb) = s.disk_write_mb_s {
+                                        sp.push(span(
+                                            format!("W {}", format_disk_speed(w_mb)),
+                                            INK_PRIMARY,
+                                        ));
+                                    }
+                                    if sp.is_empty() {
+                                        None
+                                    } else {
+                                        Some(MetricEntry {
+                                            key: "speed",
+                                            short_label: "D.IO",
+                                            spans: sp,
+                                            solo_spans: None,
+                                        })
+                                    }
+                                }
+                                "active" if cfg.show_disk_active => s.disk_active_pct.map(|act| {
+                                    let col = if act >= 95.0 {
+                                        RED
+                                    } else if act >= 80.0 {
+                                        AMBER_SOFT
+                                    } else {
+                                        INK_MUTED
+                                    };
+                                    MetricEntry::single(
+                                        "active",
+                                        "D.ACT",
+                                        span(format!("{}%", act.round() as i64), col),
+                                    )
+                                }),
+                                "response" if cfg.show_disk_response => {
+                                    s.disk_response_ms.map(|ms| {
+                                        let col = if ms >= 100.0 {
+                                            RED
+                                        } else if ms >= 30.0 {
+                                            AMBER_SOFT
+                                        } else {
+                                            INK_MUTED
+                                        };
+                                        let txt = if ms >= 10.0 || ms < 0.05 {
+                                            format!("{}ms", ms.round() as i64)
+                                        } else {
+                                            format!("{:.1}ms", ms)
+                                        };
+                                        MetricEntry::single("response", "D.LAT", span(txt, col))
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
+                        let kind = s.disk_media_type.as_deref().unwrap_or("DISK");
+                        let disk_label = match s.disk_drive.as_deref() {
+                            Some(drv) if !drv.is_empty() => format!("{kind} {drv}"),
+                            _ => kind.to_string(),
+                        };
+                        if is_vertical {
+                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
+                                .disk
+                                .iter()
+                                .map(|r| r.iter().filter_map(|k| disk_entry(k)).collect())
+                                .collect();
+                            push_vertical_subrows(
+                                &mut rows,
+                                disk_label,
+                                None,
+                                TEAL,
+                                RowKind::Hardware,
+                                None,
+                                sub_rows,
+                                &mut take_bench_sep,
+                            );
+                        } else {
+                            let entries: Vec<MetricEntry> =
+                                orders.disk.iter().filter_map(|k| disk_entry(k)).collect();
+                            push_horizontal_row(
+                                &mut rows,
+                                disk_label,
+                                TEAL,
+                                RowKind::Hardware,
+                                None,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                        }
                     }
                 }
-            }
-            if !spans.is_empty() {
-                rows.push(HudRow {
-                    label,
-                    label_rgb: AMBER,
-                    spans,
-                    kind: RowKind::Hardware,
-                    separator_before: had_bench && !has_hw_rows,
-                    dot_rgb: None,
-                });
-                has_hw_rows = true;
-            }
-        }
+                "fps" => {
+                    if cfg.show_fps {
+                        let fps_entry = |key: &str| -> Option<MetricEntry> {
+                            match key {
+                                "fps" => {
+                                    let mut primary_spans = Vec::new();
+                                    if let Some(ref api) = frame.graphics_api {
+                                        primary_spans.push(span_bold(api.clone(), SKY));
+                                    }
+                                    let fps_txt = frame
+                                        .fps
+                                        .map(|v| format!("{} FPS", v.round() as i64))
+                                        .unwrap_or_else(|| "-- FPS".to_string());
+                                    primary_spans.push(span_bold(fps_txt, EMERALD));
+                                    Some(MetricEntry {
+                                        key: "fps",
+                                        short_label: "FPS",
+                                        spans: primary_spans,
+                                        solo_spans: None,
+                                    })
+                                }
+                                "low1" if cfg.show_fps_low1 => frame.fps_low1.map(|low1| {
+                                    let n = low1.round() as i64;
+                                    MetricEntry {
+                                        key: "low1",
+                                        short_label: "LOW 1%",
+                                        spans: vec![span(format!("{n}(1%)"), AMBER_SOFT)],
+                                        solo_spans: Some(vec![span(
+                                            format!("{n} FPS"),
+                                            AMBER_SOFT,
+                                        )]),
+                                    }
+                                }),
+                                "low01" if cfg.show_fps_low01 => frame.fps_low01.map(|low01| {
+                                    let n = low01.round() as i64;
+                                    MetricEntry {
+                                        key: "low01",
+                                        short_label: "LOW 0.1%",
+                                        spans: vec![span(format!("{n}(0.1%)"), ORANGE)],
+                                        solo_spans: Some(vec![span(format!("{n} FPS"), ORANGE)]),
+                                    }
+                                }),
+                                "frametime" if cfg.show_fps_frametime => {
+                                    frame.frametime_ms.map(|ft| {
+                                        MetricEntry::single(
+                                            "frametime",
+                                            "FRAMETIME",
+                                            span(format!("{:.1}ms", ft), INK_MUTED),
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
 
-        // 3. RAM row (`1255MB (12.4/32GB)`)
-        if cfg.show_ram && (cfg.show_ram_game || cfg.show_ram_system) {
-            let total_gb = (hw.ram_total_mb as f64 / 1024.0).round() as i64;
-            let mut spans = Vec::new();
-            if cfg.show_ram_game {
-                if let Some(g_mb) = s.game_ram_used_mb {
-                    spans.push(span(format!("{}MB", g_mb.round() as i64), INK_PRIMARY));
-                }
-            }
-            if cfg.show_ram_system {
-                if let Some(sys_mb) = s.ram_used_mb {
-                    let sys_gb = sys_mb / 1024.0;
-                    let has_game = cfg.show_ram_game && s.game_ram_used_mb.is_some();
-                    let txt = if has_game {
-                        format!("({:.1}/{}GB)", sys_gb, total_gb)
-                    } else {
-                        format!("{:.1}/{}GB", sys_gb, total_gb)
-                    };
-                    spans.push(span(txt, if has_game { INK_MUTED } else { INK_PRIMARY }));
-                }
-            }
-            if !spans.is_empty() {
-                rows.push(HudRow {
-                    label: hw.ram_short_label.clone(),
-                    label_rgb: VIOLET,
-                    spans,
-                    kind: RowKind::Hardware,
-                    separator_before: had_bench && !has_hw_rows,
-                    dot_rgb: None,
-                });
-                has_hw_rows = true;
-            }
-        }
+                        let live_dot = if frame.is_preview {
+                            Some(if frame.preview_phase.is_multiple_of(2) {
+                                EMERALD
+                            } else {
+                                (110, 231, 183)
+                            })
+                        } else {
+                            None
+                        };
 
-        let mut inserted_perf_divider = false;
-
-        // 4. FPS hero row (`D3D12  90 FPS  74(1%)  61(0.1%)  11.1ms`)
-        if cfg.show_fps {
-            let mut spans = Vec::new();
-            if let Some(ref api) = frame.graphics_api {
-                spans.push(span_bold(api.clone(), SKY));
-            }
-            let fps_txt = frame
-                .fps
-                .map(|v| format!("{} FPS", v.round() as i64))
-                .unwrap_or_else(|| "-- FPS".to_string());
-            spans.push(span_bold(fps_txt, EMERALD));
-            if cfg.show_fps_low1 {
-                if let Some(low1) = frame.fps_low1 {
-                    spans.push(span(format!("{}(1%)", low1.round() as i64), AMBER_SOFT));
+                        if is_vertical {
+                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
+                                .fps
+                                .iter()
+                                .map(|r| r.iter().filter_map(|k| fps_entry(k)).collect())
+                                .collect();
+                            push_vertical_subrows(
+                                &mut rows,
+                                frame.game_name.clone(),
+                                Some("fps"),
+                                INK_PRIMARY,
+                                RowKind::FpsHero,
+                                live_dot,
+                                sub_rows,
+                                &mut take_bench_sep,
+                            );
+                        } else {
+                            let mut entries = Vec::new();
+                            if let Some(e) = fps_entry("fps") {
+                                entries.push(e);
+                            }
+                            entries.extend(orders.fps.iter().filter_map(|k| fps_entry(k)));
+                            push_horizontal_row(
+                                &mut rows,
+                                frame.game_name.clone(),
+                                INK_PRIMARY,
+                                RowKind::FpsHero,
+                                live_dot,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                        }
+                    }
                 }
-            }
-            if cfg.show_fps_low01 {
-                if let Some(low01) = frame.fps_low01 {
-                    spans.push(span(format!("{}(0.1%)", low01.round() as i64), ORANGE));
+                "playtime" => {
+                    let show_today = cfg.playtime_mode == "both" || cfg.playtime_mode == "today";
+                    let show_all = cfg.playtime_mode == "both" || cfg.playtime_mode == "all_time";
+                    if show_today {
+                        rows.push(HudRow {
+                            label: "Today".to_string(),
+                            label_rgb: INK_MUTED,
+                            spans: vec![span(fmt_playtime(frame.today_s), INK_PRIMARY)],
+                            kind: RowKind::Playtime,
+                            separator_before: take_bench_sep(),
+                            dot_rgb: None,
+                        });
+                    }
+                    if show_all {
+                        rows.push(HudRow {
+                            label: "All Time".to_string(),
+                            label_rgb: INK_MUTED,
+                            spans: vec![span(fmt_playtime(frame.all_time_s), INK_PRIMARY)],
+                            kind: RowKind::Playtime,
+                            separator_before: take_bench_sep(),
+                            dot_rgb: None,
+                        });
+                    }
                 }
-            }
-            if cfg.show_fps_frametime {
-                if let Some(ft) = frame.frametime_ms {
-                    spans.push(span(format!("{:.1}ms", ft), INK_MUTED));
+                "graph" if cfg.show_frametime_graph && frame.frametime_history.len() >= 2 => {
+                    rows.push(HudRow {
+                        label: String::new(),
+                        label_rgb: INK_PRIMARY,
+                        spans: Vec::new(),
+                        kind: RowKind::FrametimeGraph,
+                        separator_before: take_bench_sep(),
+                        dot_rgb: None,
+                    });
                 }
+                _ => {}
             }
-            let live_dot = if frame.is_preview {
-                // Subtle alternating emerald brightness on each 1s preview tick
-                Some(if frame.preview_phase.is_multiple_of(2) {
-                    EMERALD
-                } else {
-                    (110, 231, 183)
-                })
-            } else {
-                None
-            };
-            rows.push(HudRow {
-                label: frame.game_name.clone(),
-                label_rgb: INK_PRIMARY,
-                spans,
-                kind: RowKind::FpsHero,
-                separator_before: has_hw_rows || had_bench,
-                dot_rgb: live_dot,
-            });
-            inserted_perf_divider = true;
-        }
-
-        // 5. Playtime rows
-        let show_today = cfg.playtime_mode == "both" || cfg.playtime_mode == "today";
-        let show_all = cfg.playtime_mode == "both" || cfg.playtime_mode == "all_time";
-        if show_today {
-            rows.push(HudRow {
-                label: "Today".to_string(),
-                label_rgb: INK_MUTED,
-                spans: vec![span(fmt_playtime(frame.today_s), INK_PRIMARY)],
-                kind: RowKind::Playtime,
-                separator_before: !inserted_perf_divider && (has_hw_rows || had_bench),
-                dot_rgb: None,
-            });
-            inserted_perf_divider = true;
-        }
-        if show_all {
-            rows.push(HudRow {
-                label: "All Time".to_string(),
-                label_rgb: INK_MUTED,
-                spans: vec![span(fmt_playtime(frame.all_time_s), INK_PRIMARY)],
-                kind: RowKind::Playtime,
-                separator_before: !inserted_perf_divider && (has_hw_rows || had_bench),
-                dot_rgb: None,
-            });
         }
 
         rows
@@ -2292,9 +2710,8 @@ mod win32_impl {
         let col_gap = 15;
         let span_gap = (font_px / 2).max(7);
         let dot_indent = 11;
-        let show_graph = frame.config.show_frametime_graph && frame.frametime_history.len() >= 2;
-        let graph_h = if show_graph { 34 } else { 0 };
-        let graph_gap = if show_graph { 8 } else { 0 };
+        let graph_h = 34;
+        let graph_pad_y = 4;
 
         let (sh_pad_x, sh_pad_top, sh_pad_bot) = if frame.config.show_background {
             (5, 3, 7)
@@ -2362,35 +2779,78 @@ mod win32_impl {
             max_label_w = max_label_w.max(lw + extra);
         }
 
+        let mut max_core_cell_w = 0;
+        let core_col_gap = span_gap + 4;
         for row in &rows {
-            let mut vw = 0;
-            for (idx, sp) in row.spans.iter().enumerate() {
-                SelectObject(
-                    dc_scratch,
-                    if sp.bold {
-                        font_bold.into()
-                    } else {
-                        font_reg.into()
-                    },
-                );
-                let (sw, _) = measure_text(dc_scratch, &sp.text);
-                vw += sw;
-                if idx + 1 < row.spans.len() {
-                    vw += span_gap;
+            if row.kind == RowKind::CoreGrid {
+                SelectObject(dc_scratch, font_reg.into());
+                for sp in &row.spans {
+                    let (sw, _) = measure_text(dc_scratch, &sp.text);
+                    max_core_cell_w = max_core_cell_w.max(sw);
                 }
             }
+        }
+
+        for row in &rows {
+            let vw = if row.kind == RowKind::CoreGrid && !row.spans.is_empty() {
+                let n = row.spans.len() as i32;
+                n * max_core_cell_w + (n - 1).max(0) * core_col_gap
+            } else {
+                let mut acc = 0;
+                for (idx, sp) in row.spans.iter().enumerate() {
+                    SelectObject(
+                        dc_scratch,
+                        if sp.bold {
+                            font_bold.into()
+                        } else {
+                            font_reg.into()
+                        },
+                    );
+                    let (sw, _) = measure_text(dc_scratch, &sp.text);
+                    acc += sw;
+                    if idx + 1 < row.spans.len() {
+                        acc += span_gap;
+                    }
+                }
+                acc
+            };
             max_val_w = max_val_w.max(vw);
         }
 
+        let is_vertical = frame.config.layout.eq_ignore_ascii_case("vertical");
+        let colon_pad = if is_vertical { 8 } else { 0 };
+        SelectObject(dc_scratch, font_bold.into());
+        let (colon_w, _) = if is_vertical {
+            measure_text(dc_scratch, ":")
+        } else {
+            (0, 0)
+        };
         SelectObject(dc_scratch, font_reg.into());
         let (char_w, _) = measure_text(dc_scratch, "0");
-        let min_content_w = char_w.max(7) * 40;
-        let content_w = (max_label_w + col_gap + max_val_w).max(min_content_w);
+        let min_content_w = if is_vertical {
+            char_w.max(7) * 22
+        } else {
+            char_w.max(7) * 40
+        };
+        let label_to_val_gap = if is_vertical {
+            colon_pad + colon_w + colon_pad
+        } else {
+            col_gap
+        };
+        let content_w = (max_label_w + label_to_val_gap + max_val_w).max(min_content_w);
         let sep_count = rows.iter().filter(|r| r.separator_before).count() as i32;
-        let card_w = (content_w + pad_x * 2).max(268);
-        let card_h =
-            (pad_y * 2 + (rows.len() as i32) * line_h + sep_count * sep_h + graph_gap + graph_h)
-                .max(44);
+        let rows_h: i32 = rows
+            .iter()
+            .map(|r| {
+                if r.kind == RowKind::FrametimeGraph {
+                    graph_h + graph_pad_y * 2
+                } else {
+                    line_h
+                }
+            })
+            .sum();
+        let card_w = (content_w + pad_x * 2).max(if is_vertical { 196 } else { 268 });
+        let card_h = (pad_y * 2 + rows_h + sep_count * sep_h).max(44);
         let win_w = card_w + sh_pad_x * 2;
         let bot_pad = if opacity_bar.is_some() { sh_pad_bot.max(4) } else { sh_pad_bot };
         let win_h = card_h + sh_pad_top + bot_pad + bar_gap + bar_h;
@@ -2456,7 +2916,8 @@ mod win32_impl {
         let shadow = !frame.config.show_background;
         let mut cur_y = card_y + pad_y;
         let label_x = card_x + pad_x;
-        let val_x = label_x + max_label_w + col_gap;
+        let colon_x = label_x + max_label_w + colon_pad;
+        let val_x = label_x + max_label_w + label_to_val_gap;
 
         for row in &rows {
             if row.separator_before {
@@ -2481,6 +2942,25 @@ mod win32_impl {
                     );
                 }
                 cur_y += sep_h;
+            }
+
+            if row.kind == RowKind::FrametimeGraph {
+                let gx = card_x + pad_x;
+                let gy = cur_y + graph_pad_y;
+                let gw = card_w - pad_x * 2;
+                draw_frametime_graph(
+                    &mut dst_buf,
+                    win_w,
+                    win_h,
+                    gx,
+                    gy,
+                    gw,
+                    graph_h,
+                    &frame.frametime_history,
+                    frame.config.show_background,
+                );
+                cur_y += graph_h + graph_pad_y * 2;
+                continue;
             }
 
             if row.kind == RowKind::BenchmarkRec {
@@ -2521,10 +3001,24 @@ mod win32_impl {
                     row.label_rgb,
                     shadow,
                 );
+                if is_vertical && row.kind != RowKind::BenchmarkRec {
+                    draw_text_aa(
+                        &mut dst_buf,
+                        dc_scratch,
+                        scratch_buf,
+                        win_w,
+                        win_h,
+                        colon_x,
+                        cur_y,
+                        ":",
+                        (148, 163, 184),
+                        shadow,
+                    );
+                }
             }
 
             let mut sx = val_x;
-            for sp in &row.spans {
+            for (col_idx, sp) in row.spans.iter().enumerate() {
                 SelectObject(
                     dc_scratch,
                     if sp.bold {
@@ -2533,13 +3027,18 @@ mod win32_impl {
                         font_reg.into()
                     },
                 );
+                let draw_x = if row.kind == RowKind::CoreGrid {
+                    val_x + (col_idx as i32) * (max_core_cell_w + core_col_gap)
+                } else {
+                    sx
+                };
                 let adv = draw_text_aa(
                     &mut dst_buf,
                     dc_scratch,
                     scratch_buf,
                     win_w,
                     win_h,
-                    sx,
+                    draw_x,
                     cur_y,
                     &sp.text,
                     sp.rgb,
@@ -2548,23 +3047,6 @@ mod win32_impl {
                 sx += adv + span_gap;
             }
             cur_y += line_h;
-        }
-
-        if show_graph {
-            let gx = card_x + pad_x;
-            let gy = cur_y + graph_gap;
-            let gw = card_w - pad_x * 2;
-            draw_frametime_graph(
-                &mut dst_buf,
-                win_w,
-                win_h,
-                gx,
-                gy,
-                gw,
-                graph_h,
-                &frame.frametime_history,
-                frame.config.show_background,
-            );
         }
 
         // Apply HUD opacity only to the overlay card + telemetry contents so the
@@ -2890,6 +3372,12 @@ mod tests {
                 vram_used_mb: Some(7420.0),
                 ram_used_mb: Some(14848.0),
                 game_ram_used_mb: Some(4120.0),
+                disk_drive: Some("D:".to_string()),
+                disk_media_type: Some("HDD".to_string()),
+                disk_read_mb_s: Some(45.2),
+                disk_write_mb_s: Some(10.9),
+                disk_active_pct: Some(29.0),
+                disk_response_ms: Some(12.0),
             },
             today_s: 3600 + 18 * 60 + 24,
             all_time_s: 42 * 3600 + 18 * 60,
@@ -2901,13 +3389,41 @@ mod tests {
 
         let rows = win32_impl::build_rows(&frame);
         let fps_row = rows.iter().find(|r| r.kind == win32_impl::RowKind::FpsHero).unwrap();
-        assert!(fps_row.separator_before);
+        assert!(!fps_row.separator_before);
         assert!(fps_row.dot_rgb.is_some());
+        assert_eq!(rows.last().unwrap().kind, win32_impl::RowKind::FrametimeGraph);
+
+        // Custom row_order puts FPS and FrametimeGraph at the top
+        let mut custom_frame = frame.clone();
+        custom_frame.config.row_order = vec![
+            "fps".to_string(),
+            "graph".to_string(),
+            "gpu".to_string(),
+            "cpu".to_string(),
+        ];
+        let custom_rows = win32_impl::build_rows(&custom_frame);
+        assert_eq!(custom_rows[0].kind, win32_impl::RowKind::FpsHero);
+        assert_eq!(custom_rows[1].kind, win32_impl::RowKind::FrametimeGraph);
 
         let (w, h, pixels, _, _) =
             unsafe { win32_impl::render_frame_pixels_ex(&frame, false, None) }.unwrap();
         assert!(w >= 268 && h >= 140);
         assert!(pixels.iter().any(|&p| (p >> 24) > 200));
+
+        // Vertical (RTSS-style) layout renders user-defined sub-rows (1..N values per line) & dynamic sub-row labels
+        let mut vert_frame = frame.clone();
+        vert_frame.config.layout = "vertical".to_string();
+        vert_frame.config.vertical_groups.fps = vec![
+            vec!["fps".to_string()],
+            vec!["frametime".to_string(), "low1".to_string(), "low01".to_string()],
+        ];
+        let vert_rows = win32_impl::build_rows(&vert_frame);
+        assert!(vert_rows.len() > rows.len());
+        let ft_row = vert_rows.iter().find(|r| r.label == "FRAMETIME").unwrap();
+        assert_eq!(ft_row.spans.len(), 3);
+        let (vw, vh, _, _, _) =
+            unsafe { win32_impl::render_frame_pixels_ex(&vert_frame, false, None) }.unwrap();
+        assert!(vw < w && vh > h);
 
         // Rendering with Ctrl+Shift+H opacity bar extends height and keeps slider pixels bright even at 15% HUD opacity
         let mut low_op_frame = frame.clone();

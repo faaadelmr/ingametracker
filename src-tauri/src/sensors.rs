@@ -52,6 +52,39 @@ pub struct SensorReading {
     pub vram_used_mb: Option<f64>,
     pub ram_used_mb: Option<f64>,
     pub game_ram_used_mb: Option<f64>,
+    #[serde(default)]
+    pub disk_drive: Option<String>,
+    #[serde(default)]
+    pub disk_media_type: Option<String>,
+    #[serde(default)]
+    pub disk_read_mb_s: Option<f64>,
+    #[serde(default)]
+    pub disk_write_mb_s: Option<f64>,
+    #[serde(default)]
+    pub disk_active_pct: Option<f64>,
+    #[serde(default)]
+    pub disk_response_ms: Option<f64>,
+}
+
+/// Extracts an uppercase Windows drive root like `"D:"` from an executable path.
+/// Handles regular paths (`D:\Games\foo.exe`, `d:/games/foo.exe`) and extended-length
+/// prefixes (`\\?\D:\Games\foo.exe`). Returns `None` for UNC or relative paths.
+pub fn extract_drive_letter(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    let rest = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        return Some(format!("{letter}:"));
+    }
+    None
+}
+
+fn default_system_drive() -> String {
+    std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| extract_drive_letter(&s))
+        .unwrap_or_else(|| "C:".to_string())
 }
 
 /// Runtime NVML loader (`nvml.dll` ships with NVIDIA drivers, works without admin).
@@ -467,6 +500,274 @@ mod pdh_gpu {
     }
 }
 
+/// Zero-admin Windows PDH logical disk throughput, active time, and response latency reader.
+/// Mirrors Task Manager's Performance → Disk metrics for the active game's install drive (e.g. `D:`).
+#[cfg(windows)]
+mod pdh_disk {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, StorageDeviceProperty,
+        StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
+    };
+
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+    const BUS_TYPE_NVME: i32 = 17;
+    use windows::Win32::System::Performance::{
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+        PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+    };
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn open_device_metadata(path: &str) -> Option<OwnedHandle> {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .ok()?;
+        if h == INVALID_HANDLE_VALUE || h.is_invalid() {
+            return None;
+        }
+        Some(OwnedHandle(h))
+    }
+
+    /// Detects `"NVMe"`, `"SSD"`, or `"HDD"` for a Windows drive like `"D:"` using zero-admin
+    /// Win32 storage IOCTLs (mirrors Windows Task Manager's drive type classification).
+    pub fn detect_drive_media_type(drive: &str) -> Option<String> {
+        let vol_path = format!(r"\\.\{drive}");
+        let vol = open_device_metadata(&vol_path)?;
+
+        let mut extents = VOLUME_DISK_EXTENTS::default();
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                vol.0,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                None,
+                0,
+                Some((&mut extents as *mut VOLUME_DISK_EXTENTS).cast()),
+                std::mem::size_of::<VOLUME_DISK_EXTENTS>() as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+        if ok.is_err() || extents.NumberOfDiskExtents == 0 {
+            return None;
+        }
+        let disk_num = extents.Extents[0].DiskNumber;
+        drop(vol);
+
+        let phys_path = format!(r"\\.\PhysicalDrive{disk_num}");
+        let phys = open_device_metadata(&phys_path)?;
+
+        // 1. Check bus type first (NVMe drives are always NVMe SSDs)
+        let mut bus_query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut dev_buf = [0u8; 512];
+        let mut bus_ret: u32 = 0;
+        let bus_ok = unsafe {
+            DeviceIoControl(
+                phys.0,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&mut bus_query as *mut STORAGE_PROPERTY_QUERY).cast()),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(dev_buf.as_mut_ptr().cast()),
+                dev_buf.len() as u32,
+                Some(&mut bus_ret),
+                None,
+            )
+        };
+        if bus_ok.is_ok() && (bus_ret as usize) >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>()
+        {
+            let desc = unsafe { &*(dev_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) };
+            if desc.BusType.0 == BUS_TYPE_NVME {
+                return Some("NVMe".to_string());
+            }
+        }
+
+        // 2. Check seek penalty descriptor (false => SSD, true => HDD)
+        let mut seek_query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut seek_desc = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut seek_ret: u32 = 0;
+        let seek_ok = unsafe {
+            DeviceIoControl(
+                phys.0,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&mut seek_query as *mut STORAGE_PROPERTY_QUERY).cast()),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some((&mut seek_desc as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR).cast()),
+                std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+                Some(&mut seek_ret),
+                None,
+            )
+        };
+        if seek_ok.is_ok()
+            && (seek_ret as usize) >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()
+        {
+            return Some(if seek_desc.IncursSeekPenalty {
+                "HDD".to_string()
+            } else {
+                "SSD".to_string()
+            });
+        }
+
+        None
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct DiskSample {
+        pub read_mb_s: Option<f64>,
+        pub write_mb_s: Option<f64>,
+        pub active_pct: Option<f64>,
+        pub response_ms: Option<f64>,
+    }
+
+    pub struct PdhDiskReader {
+        drive: String,
+        media_type: Option<String>,
+        query: PDH_HQUERY,
+        read_counter: PDH_HCOUNTER,
+        write_counter: PDH_HCOUNTER,
+        active_counter: PDH_HCOUNTER,
+        response_counter: PDH_HCOUNTER,
+        primed: bool,
+    }
+
+    unsafe impl Send for PdhDiskReader {}
+
+    fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut counter = PDH_HCOUNTER::default();
+        let status = unsafe { PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter) };
+        if status == 0 {
+            Some(counter)
+        } else {
+            None
+        }
+    }
+
+    fn read_double(counter: PDH_HCOUNTER) -> Option<f64> {
+        let mut val = PDH_FMT_COUNTERVALUE::default();
+        let status = unsafe {
+            PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut val)
+        };
+        if status != 0 || val.CStatus != 0 {
+            return None;
+        }
+        let v = unsafe { val.Anonymous.doubleValue };
+        if v.is_finite() {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    impl PdhDiskReader {
+        pub fn try_init(drive: &str) -> Option<Self> {
+            unsafe {
+                let mut query = PDH_HQUERY::default();
+                if PdhOpenQueryW(None, 0, &mut query) != 0 {
+                    return None;
+                }
+                let read_counter =
+                    add_counter(query, &format!(r"\LogicalDisk({drive})\Disk Read Bytes/sec"));
+                let write_counter =
+                    add_counter(query, &format!(r"\LogicalDisk({drive})\Disk Write Bytes/sec"));
+                let active_counter =
+                    add_counter(query, &format!(r"\LogicalDisk({drive})\% Disk Time"));
+                let response_counter =
+                    add_counter(query, &format!(r"\LogicalDisk({drive})\Avg. Disk sec/Transfer"));
+
+                let (Some(read_counter), Some(write_counter), Some(active_counter), Some(response_counter)) =
+                    (read_counter, write_counter, active_counter, response_counter)
+                else {
+                    let _ = PdhCloseQuery(query);
+                    return None;
+                };
+
+                // Prime first baseline sample (PDH rate counters require 2 collections)
+                let primed = PdhCollectQueryData(query) == 0;
+                let media_type = detect_drive_media_type(drive);
+                Some(Self {
+                    drive: drive.to_string(),
+                    media_type,
+                    query,
+                    read_counter,
+                    write_counter,
+                    active_counter,
+                    response_counter,
+                    primed,
+                })
+            }
+        }
+
+        pub fn drive(&self) -> &str {
+            &self.drive
+        }
+
+        pub fn media_type(&self) -> Option<&str> {
+            self.media_type.as_deref()
+        }
+
+        pub fn sample(&mut self) -> DiskSample {
+            unsafe {
+                if PdhCollectQueryData(self.query) != 0 {
+                    return DiskSample::default();
+                }
+                if !self.primed {
+                    self.primed = true;
+                    return DiskSample::default();
+                }
+            }
+            const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+            DiskSample {
+                read_mb_s: read_double(self.read_counter).map(|b| (b / BYTES_PER_MIB).max(0.0)),
+                write_mb_s: read_double(self.write_counter).map(|b| (b / BYTES_PER_MIB).max(0.0)),
+                active_pct: read_double(self.active_counter).map(|p| p.clamp(0.0, 100.0)),
+                response_ms: read_double(self.response_counter).map(|s| (s * 1000.0).max(0.0)),
+            }
+        }
+    }
+
+    impl Drop for PdhDiskReader {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
 pub struct SensorHub {
     sys: System,
     last_cpu_refresh: Instant,
@@ -476,6 +777,8 @@ pub struct SensorHub {
     nvml: Option<nvml::NvmlReader>,
     #[cfg(windows)]
     pdh_gpu: Option<pdh_gpu::PdhGpuReader>,
+    #[cfg(windows)]
+    pdh_disk: Option<pdh_disk::PdhDiskReader>,
     pipe: Option<PipeSensor>,
     sidecar: Option<SidecarSensor>,
 }
@@ -491,6 +794,8 @@ impl SensorHub {
         let nvml = nvml::NvmlReader::try_init();
         #[cfg(windows)]
         let pdh_gpu = pdh_gpu::PdhGpuReader::try_init();
+        #[cfg(windows)]
+        let pdh_disk = pdh_disk::PdhDiskReader::try_init(&default_system_drive());
 
         // Prefer elevated background Named Pipe helper if running; otherwise spawn local child sidecar
         let (pipe, sidecar) = if sidecar_enabled {
@@ -514,6 +819,8 @@ impl SensorHub {
             nvml,
             #[cfg(windows)]
             pdh_gpu,
+            #[cfg(windows)]
+            pdh_disk,
             pipe,
             sidecar,
         }
@@ -613,6 +920,10 @@ impl SensorHub {
     }
 
     pub fn sample(&mut self) -> SensorReading {
+        self.sample_for_drive(None)
+    }
+
+    pub fn sample_for_drive(&mut self, drive: Option<&str>) -> SensorReading {
         // Debounce CPU refresh (>= 500ms) to avoid sysinfo's 100%-spike bug when polled concurrently
         if self.last_cpu_refresh.elapsed() >= Duration::from_millis(500) {
             self.sys.refresh_cpu_usage();
@@ -657,6 +968,7 @@ impl SensorHub {
             vram_used_mb: None,
             ram_used_mb,
             game_ram_used_mb: None,
+            ..Default::default()
         };
 
         // Fill GPU metrics from NVML (zero-admin NVIDIA)
@@ -739,6 +1051,31 @@ impl SensorHub {
             }
         }
 
+        // Sample Windows PDH LogicalDisk counters for the game's drive (or SystemDrive when idle/preview)
+        #[cfg(windows)]
+        {
+            let target_drive = drive
+                .and_then(extract_drive_letter)
+                .unwrap_or_else(default_system_drive);
+            let needs_reinit = self
+                .pdh_disk
+                .as_ref()
+                .map(|d| !d.drive().eq_ignore_ascii_case(&target_drive))
+                .unwrap_or(true);
+            if needs_reinit {
+                self.pdh_disk = pdh_disk::PdhDiskReader::try_init(&target_drive);
+            }
+            if let Some(ref mut pdh_disk) = self.pdh_disk {
+                let ds = pdh_disk.sample();
+                reading.disk_drive = Some(pdh_disk.drive().to_string());
+                reading.disk_media_type = pdh_disk.media_type().map(str::to_string);
+                reading.disk_read_mb_s = ds.read_mb_s;
+                reading.disk_write_mb_s = ds.write_mb_s;
+                reading.disk_active_pct = ds.active_pct;
+                reading.disk_response_ms = ds.response_ms;
+            }
+        }
+
         reading
     }
 }
@@ -802,5 +1139,32 @@ mod tests {
         let attack = [b'A'; 128];
         let mut bad_reader = BufReader::new(&attack[..]);
         assert_eq!(read_line_bounded(&mut bad_reader, &mut buf, 64), Err(()));
+    }
+
+    #[test]
+    fn extract_drive_letter_parses_windows_paths() {
+        assert_eq!(extract_drive_letter(r"D:\Games\Cyberpunk\game.exe"), Some("D:".to_string()));
+        assert_eq!(extract_drive_letter("c:/Program Files/game.exe"), Some("C:".to_string()));
+        assert_eq!(extract_drive_letter(r"\\?\e:\SteamLibrary\foo.exe"), Some("E:".to_string()));
+        assert_eq!(extract_drive_letter("D:"), Some("D:".to_string()));
+        assert_eq!(extract_drive_letter(r"\\server\share\game.exe"), None);
+        assert_eq!(extract_drive_letter(""), None);
+    }
+
+    #[test]
+    fn reads_live_pdh_disk_metrics() {
+        let mut hub = SensorHub::new_with_sidecar(false);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let r = hub.sample();
+        assert!(r.disk_drive.is_some());
+        assert!(
+            matches!(r.disk_media_type.as_deref(), Some("NVMe" | "SSD" | "HDD")),
+            "expected NVMe/SSD/HDD media type, got {:?}",
+            r.disk_media_type
+        );
+        assert!(r.disk_read_mb_s.is_some());
+        assert!(r.disk_write_mb_s.is_some());
+        assert!(r.disk_active_pct.is_some());
+        assert!(r.disk_response_ms.is_some());
     }
 }

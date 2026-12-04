@@ -174,6 +174,12 @@ export interface SensorReading {
   vramUsedMb: number | null;
   ramUsedMb: number | null;
   gameRamUsedMb: number | null;
+  diskDrive?: string | null;
+  diskMediaType?: string | null;
+  diskReadMbS?: number | null;
+  diskWriteMbS?: number | null;
+  diskActivePct?: number | null;
+  diskResponseMs?: number | null;
 }
 
 export interface BenchmarkSamplePoint {
@@ -334,6 +340,197 @@ export interface PermissionStatus {
   cpuSensorEnabled: boolean;
 }
 
+export type OverlayLayout = "horizontal" | "vertical";
+
+export type OverlayRowKey =
+  | "cpu"
+  | "gpu"
+  | "ram"
+  | "disk"
+  | "fps"
+  | "playtime"
+  | "graph";
+
+export type CpuMetricKey = "usage" | "temp" | "clock" | "power" | "cores";
+export type GpuMetricKey = "usage" | "temp" | "vram" | "clock" | "power";
+export type RamMetricKey = "game" | "system";
+export type DiskMetricKey = "speed" | "active" | "response";
+export type FpsMetricKey = "low1" | "low01" | "frametime";
+export type FpsVerticalMetricKey = "fps" | "low1" | "low01" | "frametime";
+
+export interface OverlayMetricOrders {
+  cpu: CpuMetricKey[];
+  gpu: GpuMetricKey[];
+  ram: RamMetricKey[];
+  disk: DiskMetricKey[];
+  fps: FpsMetricKey[];
+}
+
+export interface OverlayVerticalGroups {
+  cpu: CpuMetricKey[][];
+  gpu: GpuMetricKey[][];
+  ram: RamMetricKey[][];
+  disk: DiskMetricKey[][];
+  fps: FpsVerticalMetricKey[][];
+}
+
+export const DEFAULT_OVERLAY_ROW_ORDER: OverlayRowKey[] = [
+  "cpu",
+  "gpu",
+  "ram",
+  "disk",
+  "fps",
+  "playtime",
+  "graph",
+];
+
+export const DEFAULT_OVERLAY_METRIC_ORDERS: OverlayMetricOrders = {
+  cpu: ["usage", "temp", "clock", "power", "cores"],
+  gpu: ["usage", "temp", "vram", "clock", "power"],
+  ram: ["game", "system"],
+  disk: ["speed", "active", "response"],
+  fps: ["low1", "low01", "frametime"],
+};
+
+export const DEFAULT_OVERLAY_VERTICAL_GROUPS: OverlayVerticalGroups = {
+  cpu: [["usage", "temp"], ["clock"], ["power"], ["cores"]],
+  gpu: [["usage", "temp"], ["vram", "clock"], ["power"]],
+  ram: [["game", "system"]],
+  disk: [["speed"], ["active", "response"]],
+  fps: [["fps", "frametime"], ["low1", "low01"]],
+};
+
+const FPS_VERTICAL_KEYS: readonly FpsVerticalMetricKey[] = ["fps", "low1", "low01", "frametime"];
+
+export const MAX_VERTICAL_ROW_ITEMS = 3;
+
+function normalizeVerticalRowList<T extends string>(
+  rows: readonly (readonly string[])[] | undefined,
+  validKeys: readonly T[],
+  defaults: readonly (readonly T[])[],
+  soloKeys: readonly T[] = [],
+): T[][] {
+  const valid = new Set<string>(validKeys);
+  const solo = new Set<string>(soloKeys);
+  const seen = new Set<string>();
+  const out: T[][] = [];
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      const clean: T[] = [];
+      const foundSolo: T[] = [];
+      for (const raw of row) {
+        const k = raw.trim().toLowerCase();
+        if (valid.has(k) && !seen.has(k)) {
+          seen.add(k);
+          if (solo.has(k)) {
+            foundSolo.push(k as T);
+          } else {
+            clean.push(k as T);
+          }
+        }
+      }
+      for (let i = 0; i < clean.length; i += MAX_VERTICAL_ROW_ITEMS) {
+        out.push(clean.slice(i, i + MAX_VERTICAL_ROW_ITEMS));
+      }
+      for (const s of foundSolo) {
+        out.push([s]);
+      }
+    }
+  }
+  if (out.length === 0) {
+    return defaults.map((r) => [...r]);
+  }
+  for (const def of validKeys) {
+    if (!seen.has(def)) {
+      seen.add(def);
+      out.push([def]);
+    }
+  }
+  return out;
+}
+
+export function normalizeOverlayVerticalGroups(
+  groups?: Partial<Record<keyof OverlayVerticalGroups, readonly (readonly string[])[]>>,
+): OverlayVerticalGroups {
+  return {
+    cpu: normalizeVerticalRowList(
+      groups?.cpu,
+      DEFAULT_OVERLAY_METRIC_ORDERS.cpu,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.cpu,
+      ["cores"],
+    ),
+    gpu: normalizeVerticalRowList(
+      groups?.gpu,
+      DEFAULT_OVERLAY_METRIC_ORDERS.gpu,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.gpu,
+    ),
+    ram: normalizeVerticalRowList(
+      groups?.ram,
+      DEFAULT_OVERLAY_METRIC_ORDERS.ram,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.ram,
+    ),
+    disk: normalizeVerticalRowList(
+      groups?.disk,
+      DEFAULT_OVERLAY_METRIC_ORDERS.disk,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.disk,
+    ),
+    fps: normalizeVerticalRowList(
+      groups?.fps,
+      FPS_VERTICAL_KEYS,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.fps,
+    ),
+  };
+}
+
+function normalizeKeyList<T extends string>(
+  order: readonly string[] | undefined,
+  defaults: readonly T[],
+): T[] {
+  const valid = new Set<string>(defaults);
+  const out: T[] = [];
+  if (Array.isArray(order)) {
+    for (const raw of order) {
+      const k = raw.trim().toLowerCase();
+      if (valid.has(k) && !out.includes(k as T)) {
+        out.push(k as T);
+      }
+    }
+  }
+  for (const def of defaults) {
+    if (!out.includes(def)) {
+      out.push(def);
+    }
+  }
+  return out;
+}
+
+export function normalizeOverlayRowOrder(order?: readonly string[]): OverlayRowKey[] {
+  return normalizeKeyList(order, DEFAULT_OVERLAY_ROW_ORDER);
+}
+
+export function normalizeOverlayLayout(layout?: string): OverlayLayout {
+  return layout?.trim().toLowerCase() === "vertical" ? "vertical" : "horizontal";
+}
+
+export function normalizeOverlayMetricOrders(
+  orders?: Partial<Record<keyof OverlayMetricOrders, readonly string[]>>,
+): OverlayMetricOrders {
+  const cpu = normalizeKeyList(orders?.cpu, DEFAULT_OVERLAY_METRIC_ORDERS.cpu);
+  const coresIdx = cpu.indexOf("cores");
+  if (coresIdx !== -1 && coresIdx !== cpu.length - 1) {
+    cpu.splice(coresIdx, 1);
+    cpu.push("cores");
+  }
+  return {
+    cpu,
+    gpu: normalizeKeyList(orders?.gpu, DEFAULT_OVERLAY_METRIC_ORDERS.gpu),
+    ram: normalizeKeyList(orders?.ram, DEFAULT_OVERLAY_METRIC_ORDERS.ram),
+    disk: normalizeKeyList(orders?.disk, DEFAULT_OVERLAY_METRIC_ORDERS.disk),
+    fps: normalizeKeyList(orders?.fps, DEFAULT_OVERLAY_METRIC_ORDERS.fps),
+  };
+}
+
 export interface OverlayConfig {
   enabled: boolean;
   position: "top-left" | "top-right" | "bottom-left" | "bottom-right";
@@ -363,6 +560,14 @@ export interface OverlayConfig {
   showRam: boolean;
   showRamGame: boolean;
   showRamSystem: boolean;
+  showDisk: boolean;
+  showDiskSpeed: boolean;
+  showDiskActive: boolean;
+  showDiskResponse: boolean;
+  rowOrder: OverlayRowKey[];
+  layout: OverlayLayout;
+  metricOrders: OverlayMetricOrders;
+  verticalGroups: OverlayVerticalGroups;
   showFps: boolean;
   showFpsLow1: boolean;
   showFpsLow01: boolean;
@@ -404,6 +609,26 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   showRam: true,
   showRamGame: true,
   showRamSystem: true,
+  showDisk: false,
+  showDiskSpeed: true,
+  showDiskActive: true,
+  showDiskResponse: false,
+  rowOrder: [...DEFAULT_OVERLAY_ROW_ORDER],
+  layout: "horizontal",
+  metricOrders: {
+    cpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.cpu],
+    gpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.gpu],
+    ram: [...DEFAULT_OVERLAY_METRIC_ORDERS.ram],
+    disk: [...DEFAULT_OVERLAY_METRIC_ORDERS.disk],
+    fps: [...DEFAULT_OVERLAY_METRIC_ORDERS.fps],
+  },
+  verticalGroups: {
+    cpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.cpu.map((r) => [...r]),
+    gpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.gpu.map((r) => [...r]),
+    ram: DEFAULT_OVERLAY_VERTICAL_GROUPS.ram.map((r) => [...r]),
+    disk: DEFAULT_OVERLAY_VERTICAL_GROUPS.disk.map((r) => [...r]),
+    fps: DEFAULT_OVERLAY_VERTICAL_GROUPS.fps.map((r) => [...r]),
+  },
   showFps: true,
   showFpsLow1: true,
   showFpsLow01: true,

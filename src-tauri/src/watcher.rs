@@ -642,10 +642,10 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                 sess.active_s += delta_s;
                             }
 
-                            // Sample hardware sensors + PresentMon FPS
+                            // Sample hardware sensors + PresentMon FPS (disk counters target the game's install drive)
                             let mut sensors = sensor_hub
                                 .lock()
-                                .map(|mut h| h.sample())
+                                .map(|mut h| h.sample_for_drive(Some(&sess.exe_path)))
                                 .unwrap_or_default();
 
                             // Measure RAM used specifically by this game's processes (in MB)

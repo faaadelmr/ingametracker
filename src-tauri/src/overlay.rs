@@ -74,6 +74,249 @@ fn default_opacity() -> u8 {
 
 pub const MIN_OVERLAY_OPACITY: u8 = 15;
 
+pub const DEFAULT_ROW_ORDER: [&str; 7] = [
+    "cpu",
+    "gpu",
+    "ram",
+    "disk",
+    "fps",
+    "playtime",
+    "graph",
+];
+
+pub fn default_row_order() -> Vec<String> {
+    DEFAULT_ROW_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Keeps valid unique row keys in the user's saved order and appends any missing keys in default order.
+pub fn normalize_row_order(order: &[String]) -> Vec<String> {
+    normalize_key_order(order, &DEFAULT_ROW_ORDER)
+}
+
+fn normalize_key_order(order: &[String], defaults: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(defaults.len());
+    for key in order {
+        let k = key.trim().to_ascii_lowercase();
+        if defaults.contains(&k.as_str()) && !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    for &def in defaults {
+        if !out.iter().any(|k| k == def) {
+            out.push(def.to_string());
+        }
+    }
+    out
+}
+
+pub fn default_layout() -> String {
+    "horizontal".to_string()
+}
+
+pub fn normalize_layout(layout: &str) -> String {
+    match layout.trim().to_ascii_lowercase().as_str() {
+        "vertical" => "vertical".to_string(),
+        _ => "horizontal".to_string(),
+    }
+}
+
+pub const DEFAULT_CPU_ORDER: [&str; 5] = ["usage", "temp", "clock", "power", "cores"];
+pub const DEFAULT_GPU_ORDER: [&str; 5] = ["usage", "temp", "vram", "clock", "power"];
+pub const DEFAULT_RAM_ORDER: [&str; 2] = ["game", "system"];
+pub const DEFAULT_DISK_ORDER: [&str; 3] = ["speed", "active", "response"];
+pub const DEFAULT_FPS_ORDER: [&str; 3] = ["low1", "low01", "frametime"];
+
+fn default_cpu_order() -> Vec<String> {
+    DEFAULT_CPU_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+fn default_gpu_order() -> Vec<String> {
+    DEFAULT_GPU_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+fn default_ram_order() -> Vec<String> {
+    DEFAULT_RAM_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+fn default_disk_order() -> Vec<String> {
+    DEFAULT_DISK_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+fn default_fps_order() -> Vec<String> {
+    DEFAULT_FPS_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricOrders {
+    #[serde(default = "default_cpu_order")]
+    pub cpu: Vec<String>,
+    #[serde(default = "default_gpu_order")]
+    pub gpu: Vec<String>,
+    #[serde(default = "default_ram_order")]
+    pub ram: Vec<String>,
+    #[serde(default = "default_disk_order")]
+    pub disk: Vec<String>,
+    #[serde(default = "default_fps_order")]
+    pub fps: Vec<String>,
+}
+
+impl Default for MetricOrders {
+    fn default() -> Self {
+        Self {
+            cpu: default_cpu_order(),
+            gpu: default_gpu_order(),
+            ram: default_ram_order(),
+            disk: default_disk_order(),
+            fps: default_fps_order(),
+        }
+    }
+}
+
+impl MetricOrders {
+    pub fn normalized(&self) -> Self {
+        let mut cpu = normalize_key_order(&self.cpu, &DEFAULT_CPU_ORDER);
+        if let Some(pos) = cpu.iter().position(|k| k == "cores") {
+            let c = cpu.remove(pos);
+            cpu.push(c);
+        }
+        Self {
+            cpu,
+            gpu: normalize_key_order(&self.gpu, &DEFAULT_GPU_ORDER),
+            ram: normalize_key_order(&self.ram, &DEFAULT_RAM_ORDER),
+            disk: normalize_key_order(&self.disk, &DEFAULT_DISK_ORDER),
+            fps: normalize_key_order(&self.fps, &DEFAULT_FPS_ORDER),
+        }
+    }
+}
+
+pub const DEFAULT_FPS_VERTICAL_KEYS: [&str; 4] = ["fps", "low1", "low01", "frametime"];
+
+fn make_rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|r| r.iter().map(|s| (*s).to_string()).collect())
+        .collect()
+}
+
+pub const MAX_VERTICAL_ROW_ITEMS: usize = 3;
+
+fn normalize_vertical_rows(
+    rows: &[Vec<String>],
+    valid_keys: &[&str],
+    default_rows: &[&[&str]],
+    solo_keys: &[&str],
+) -> Vec<Vec<String>> {
+    let mut seen: Vec<String> = Vec::with_capacity(valid_keys.len());
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for row in rows {
+        let mut clean_row = Vec::new();
+        let mut saw_solo: Vec<String> = Vec::new();
+        for raw in row {
+            let k = raw.trim().to_ascii_lowercase();
+            if valid_keys.contains(&k.as_str()) && !seen.contains(&k) {
+                seen.push(k.clone());
+                if solo_keys.contains(&k.as_str()) {
+                    saw_solo.push(k);
+                } else {
+                    clean_row.push(k);
+                }
+            }
+        }
+        for chunk in clean_row.chunks(MAX_VERTICAL_ROW_ITEMS) {
+            out.push(chunk.to_vec());
+        }
+        for s in saw_solo {
+            out.push(vec![s]);
+        }
+    }
+    if out.is_empty() {
+        return make_rows(default_rows);
+    }
+    for &def in valid_keys {
+        if !seen.iter().any(|k| k == def) {
+            seen.push(def.to_string());
+            out.push(vec![def.to_string()]);
+        }
+    }
+    out
+}
+
+fn default_v_cpu() -> Vec<Vec<String>> {
+    make_rows(&[&["usage", "temp"], &["clock"], &["power"], &["cores"]])
+}
+fn default_v_gpu() -> Vec<Vec<String>> {
+    make_rows(&[&["usage", "temp"], &["vram", "clock"], &["power"]])
+}
+fn default_v_ram() -> Vec<Vec<String>> {
+    make_rows(&[&["game", "system"]])
+}
+fn default_v_disk() -> Vec<Vec<String>> {
+    make_rows(&[&["speed"], &["active", "response"]])
+}
+fn default_v_fps() -> Vec<Vec<String>> {
+    make_rows(&[&["fps", "frametime"], &["low1", "low01"]])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerticalGroups {
+    #[serde(default = "default_v_cpu")]
+    pub cpu: Vec<Vec<String>>,
+    #[serde(default = "default_v_gpu")]
+    pub gpu: Vec<Vec<String>>,
+    #[serde(default = "default_v_ram")]
+    pub ram: Vec<Vec<String>>,
+    #[serde(default = "default_v_disk")]
+    pub disk: Vec<Vec<String>>,
+    #[serde(default = "default_v_fps")]
+    pub fps: Vec<Vec<String>>,
+}
+
+impl Default for VerticalGroups {
+    fn default() -> Self {
+        Self {
+            cpu: default_v_cpu(),
+            gpu: default_v_gpu(),
+            ram: default_v_ram(),
+            disk: default_v_disk(),
+            fps: default_v_fps(),
+        }
+    }
+}
+
+impl VerticalGroups {
+    pub fn normalized(&self) -> Self {
+        Self {
+            cpu: normalize_vertical_rows(
+                &self.cpu,
+                &DEFAULT_CPU_ORDER,
+                &[&["usage", "temp"], &["clock"], &["power"], &["cores"]],
+                &["cores"],
+            ),
+            gpu: normalize_vertical_rows(
+                &self.gpu,
+                &DEFAULT_GPU_ORDER,
+                &[&["usage", "temp"], &["vram", "clock"], &["power"]],
+                &[],
+            ),
+            ram: normalize_vertical_rows(
+                &self.ram,
+                &DEFAULT_RAM_ORDER,
+                &[&["game", "system"]],
+                &[],
+            ),
+            disk: normalize_vertical_rows(
+                &self.disk,
+                &DEFAULT_DISK_ORDER,
+                &[&["speed"], &["active", "response"]],
+                &[],
+            ),
+            fps: normalize_vertical_rows(
+                &self.fps,
+                &DEFAULT_FPS_VERTICAL_KEYS,
+                &[&["fps", "frametime"], &["low1", "low01"]],
+                &[],
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayConfig {
@@ -119,6 +362,22 @@ pub struct OverlayConfig {
     pub show_ram_game: bool,
     #[serde(default = "default_true")]
     pub show_ram_system: bool,
+    #[serde(default)]
+    pub show_disk: bool,
+    #[serde(default = "default_true")]
+    pub show_disk_speed: bool,
+    #[serde(default = "default_true")]
+    pub show_disk_active: bool,
+    #[serde(default)]
+    pub show_disk_response: bool,
+    #[serde(default = "default_row_order")]
+    pub row_order: Vec<String>,
+    #[serde(default = "default_layout")]
+    pub layout: String, // "horizontal" | "vertical" (extensible for future layouts)
+    #[serde(default)]
+    pub metric_orders: MetricOrders,
+    #[serde(default)]
+    pub vertical_groups: VerticalGroups,
     pub show_fps: bool,
     #[serde(default = "default_true")]
     pub show_fps_low1: bool,
@@ -173,6 +432,14 @@ impl Default for OverlayConfig {
             show_ram: true,
             show_ram_game: true,
             show_ram_system: true,
+            show_disk: false,
+            show_disk_speed: true,
+            show_disk_active: true,
+            show_disk_response: false,
+            row_order: default_row_order(),
+            layout: default_layout(),
+            metric_orders: MetricOrders::default(),
+            vertical_groups: VerticalGroups::default(),
             show_fps: true,
             show_fps_low1: true,
             show_fps_low01: true,
@@ -252,12 +519,20 @@ pub fn load_config(db: &Database) -> OverlayConfig {
         .and_then(|raw| serde_json::from_str::<OverlayConfig>(&raw).ok())
         .unwrap_or_default();
     cfg.opacity = cfg.opacity.clamp(MIN_OVERLAY_OPACITY, 100);
+    cfg.row_order = normalize_row_order(&cfg.row_order);
+    cfg.layout = normalize_layout(&cfg.layout);
+    cfg.metric_orders = cfg.metric_orders.normalized();
+    cfg.vertical_groups = cfg.vertical_groups.normalized();
     cfg
 }
 
 pub fn save_config(db: &Database, cfg: &OverlayConfig) -> Result<(), String> {
     let mut normalized = cfg.clone();
     normalized.opacity = normalized.opacity.clamp(MIN_OVERLAY_OPACITY, 100);
+    normalized.row_order = normalize_row_order(&normalized.row_order);
+    normalized.layout = normalize_layout(&normalized.layout);
+    normalized.metric_orders = normalized.metric_orders.normalized();
+    normalized.vertical_groups = normalized.vertical_groups.normalized();
     let json = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
     db.set_setting_raw("overlay_config", &json)
         .map_err(|e| e.to_string())
