@@ -1,0 +1,41 @@
+name: Supabase Keepalive
+
+on:
+  schedule:
+    # Run every 3 days at 03:00 UTC (10:00 WIB) to keep Supabase Free Tier active
+    - cron: "0 3 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query Supabase PostgREST to prevent 7-day inactivity pause
+        env:
+          SUPABASE_URL: ${{ secrets.IGT_SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.IGT_SUPABASE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_KEY}" ]; then
+            echo "::error::Missing IGT_SUPABASE_URL or IGT_SUPABASE_KEY repository secret."
+            exit 1
+          fi
+
+          BASE_URL="${SUPABASE_URL%/}"
+          AUTH_ARGS=(-H "apikey: ${SUPABASE_KEY}")
+          if [[ "${SUPABASE_KEY}" == eyJ* ]]; then
+            AUTH_ARGS+=(-H "Authorization: Bearer ${SUPABASE_KEY}")
+          fi
+
+          HTTP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            "${AUTH_ARGS[@]}" \
+            "${BASE_URL}/rest/v1/sync_accounts?select=id&limit=1")
+
+          echo "Supabase keepalive HTTP status: ${HTTP_STATUS}"
+          if [ "${HTTP_STATUS}" -lt 200 ] || [ "${HTTP_STATUS}" -ge 300 ]; then
+            echo "::error::Supabase keepalive failed with HTTP ${HTTP_STATUS}"
+            exit 1
+          fi
