@@ -409,10 +409,30 @@ export default function BenchmarkDetailModal({
                     {benchmark.graphicsApi}
                   </span>
                 )}
-                {benchmark.resolution && (
-                  <span className="igt-well px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--ink-secondary)]">
-                    {benchmark.resolution}
+                {benchmark.framegenTech && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      benchmark.framegenTech.startsWith("LSFG")
+                        ? "bg-pink-500/15 text-[var(--signal-lsfg)]"
+                        : "bg-cyan-500/15 text-cyan-400"
+                    }`}
+                  >
+                    {benchmark.framegenTech}
+                    {benchmark.baseFpsAvg != null && benchmark.fpsAvg != null
+                      ? ` · ${Math.round(benchmark.baseFpsAvg)}→${Math.round(benchmark.fpsAvg)} FPS`
+                      : ""}
                   </span>
+                )}
+                {benchmark.lsfgResolution ? (
+                  <span className="igt-well px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--signal-lsfg)]">
+                    {benchmark.lsfgResolution}
+                  </span>
+                ) : (
+                  benchmark.resolution && (
+                    <span className="igt-well px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--ink-secondary)]">
+                      {benchmark.resolution}
+                    </span>
+                  )
                 )}
               </div>
               <p className="mt-1 font-mono text-xs text-[var(--ink-secondary)]">

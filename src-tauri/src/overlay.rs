@@ -74,12 +74,15 @@ fn default_opacity() -> u8 {
 
 pub const MIN_OVERLAY_OPACITY: u8 = 15;
 
-pub const DEFAULT_ROW_ORDER: [&str; 7] = [
+pub const DEFAULT_ROW_ORDER: [&str; 10] = [
     "cpu",
     "gpu",
     "ram",
     "disk",
+    "network",
     "fps",
+    "bottleneck",
+    "lsfg",
     "playtime",
     "graph",
 ];
@@ -124,7 +127,11 @@ pub const DEFAULT_CPU_ORDER: [&str; 5] = ["usage", "temp", "clock", "power", "co
 pub const DEFAULT_GPU_ORDER: [&str; 5] = ["usage", "temp", "vram", "clock", "power"];
 pub const DEFAULT_RAM_ORDER: [&str; 2] = ["game", "system"];
 pub const DEFAULT_DISK_ORDER: [&str; 3] = ["speed", "active", "response"];
-pub const DEFAULT_FPS_ORDER: [&str; 3] = ["low1", "low01", "frametime"];
+pub const DEFAULT_NETWORK_ORDER: [&str; 2] = ["down", "up"];
+pub const DEFAULT_FPS_ORDER: [&str; 6] =
+    ["framegen", "avg", "low1", "low01", "frametime", "latency"];
+pub const DEFAULT_BOTTLENECK_ORDER: [&str; 2] = ["busy", "frametime"];
+pub const DEFAULT_LSFG_ORDER: [&str; 2] = ["fps", "res"];
 
 fn default_cpu_order() -> Vec<String> {
     DEFAULT_CPU_ORDER.iter().map(|s| (*s).to_string()).collect()
@@ -138,8 +145,17 @@ fn default_ram_order() -> Vec<String> {
 fn default_disk_order() -> Vec<String> {
     DEFAULT_DISK_ORDER.iter().map(|s| (*s).to_string()).collect()
 }
+fn default_network_order() -> Vec<String> {
+    DEFAULT_NETWORK_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
 fn default_fps_order() -> Vec<String> {
     DEFAULT_FPS_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+fn default_bottleneck_order() -> Vec<String> {
+    DEFAULT_BOTTLENECK_ORDER.iter().map(|s| (*s).to_string()).collect()
+}
+fn default_lsfg_order() -> Vec<String> {
+    DEFAULT_LSFG_ORDER.iter().map(|s| (*s).to_string()).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -153,8 +169,14 @@ pub struct MetricOrders {
     pub ram: Vec<String>,
     #[serde(default = "default_disk_order")]
     pub disk: Vec<String>,
+    #[serde(default = "default_network_order")]
+    pub network: Vec<String>,
     #[serde(default = "default_fps_order")]
     pub fps: Vec<String>,
+    #[serde(default = "default_bottleneck_order")]
+    pub bottleneck: Vec<String>,
+    #[serde(default = "default_lsfg_order")]
+    pub lsfg: Vec<String>,
 }
 
 impl Default for MetricOrders {
@@ -164,7 +186,10 @@ impl Default for MetricOrders {
             gpu: default_gpu_order(),
             ram: default_ram_order(),
             disk: default_disk_order(),
+            network: default_network_order(),
             fps: default_fps_order(),
+            bottleneck: default_bottleneck_order(),
+            lsfg: default_lsfg_order(),
         }
     }
 }
@@ -181,12 +206,16 @@ impl MetricOrders {
             gpu: normalize_key_order(&self.gpu, &DEFAULT_GPU_ORDER),
             ram: normalize_key_order(&self.ram, &DEFAULT_RAM_ORDER),
             disk: normalize_key_order(&self.disk, &DEFAULT_DISK_ORDER),
+            network: normalize_key_order(&self.network, &DEFAULT_NETWORK_ORDER),
             fps: normalize_key_order(&self.fps, &DEFAULT_FPS_ORDER),
+            bottleneck: normalize_key_order(&self.bottleneck, &DEFAULT_BOTTLENECK_ORDER),
+            lsfg: normalize_key_order(&self.lsfg, &DEFAULT_LSFG_ORDER),
         }
     }
 }
 
-pub const DEFAULT_FPS_VERTICAL_KEYS: [&str; 4] = ["fps", "low1", "low01", "frametime"];
+pub const DEFAULT_FPS_VERTICAL_KEYS: [&str; 7] =
+    ["fps", "framegen", "avg", "low1", "low01", "frametime", "latency"];
 
 fn make_rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
     rows.iter()
@@ -249,8 +278,17 @@ fn default_v_ram() -> Vec<Vec<String>> {
 fn default_v_disk() -> Vec<Vec<String>> {
     make_rows(&[&["speed"], &["active", "response"]])
 }
+fn default_v_network() -> Vec<Vec<String>> {
+    make_rows(&[&["down", "up"]])
+}
 fn default_v_fps() -> Vec<Vec<String>> {
-    make_rows(&[&["fps", "frametime"], &["low1", "low01"]])
+    make_rows(&[&["fps", "framegen", "frametime"], &["avg", "low1", "low01"], &["latency"]])
+}
+fn default_v_bottleneck() -> Vec<Vec<String>> {
+    make_rows(&[&["busy", "frametime"]])
+}
+fn default_v_lsfg() -> Vec<Vec<String>> {
+    make_rows(&[&["fps", "res"]])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -264,8 +302,14 @@ pub struct VerticalGroups {
     pub ram: Vec<Vec<String>>,
     #[serde(default = "default_v_disk")]
     pub disk: Vec<Vec<String>>,
+    #[serde(default = "default_v_network")]
+    pub network: Vec<Vec<String>>,
     #[serde(default = "default_v_fps")]
     pub fps: Vec<Vec<String>>,
+    #[serde(default = "default_v_bottleneck")]
+    pub bottleneck: Vec<Vec<String>>,
+    #[serde(default = "default_v_lsfg")]
+    pub lsfg: Vec<Vec<String>>,
 }
 
 impl Default for VerticalGroups {
@@ -275,7 +319,10 @@ impl Default for VerticalGroups {
             gpu: default_v_gpu(),
             ram: default_v_ram(),
             disk: default_v_disk(),
+            network: default_v_network(),
             fps: default_v_fps(),
+            bottleneck: default_v_bottleneck(),
+            lsfg: default_v_lsfg(),
         }
     }
 }
@@ -307,10 +354,28 @@ impl VerticalGroups {
                 &[&["speed"], &["active", "response"]],
                 &[],
             ),
+            network: normalize_vertical_rows(
+                &self.network,
+                &DEFAULT_NETWORK_ORDER,
+                &[&["down", "up"]],
+                &[],
+            ),
             fps: normalize_vertical_rows(
                 &self.fps,
                 &DEFAULT_FPS_VERTICAL_KEYS,
-                &[&["fps", "frametime"], &["low1", "low01"]],
+                &[&["fps", "framegen", "frametime"], &["avg", "low1", "low01"], &["latency"]],
+                &[],
+            ),
+            bottleneck: normalize_vertical_rows(
+                &self.bottleneck,
+                &DEFAULT_BOTTLENECK_ORDER,
+                &[&["busy", "frametime"]],
+                &[],
+            ),
+            lsfg: normalize_vertical_rows(
+                &self.lsfg,
+                &DEFAULT_LSFG_ORDER,
+                &[&["fps", "res"]],
                 &[],
             ),
         }
@@ -370,6 +435,12 @@ pub struct OverlayConfig {
     pub show_disk_active: bool,
     #[serde(default)]
     pub show_disk_response: bool,
+    #[serde(default)]
+    pub show_network: bool,
+    #[serde(default = "default_true")]
+    pub show_net_down: bool,
+    #[serde(default = "default_true")]
+    pub show_net_up: bool,
     #[serde(default = "default_row_order")]
     pub row_order: Vec<String>,
     #[serde(default = "default_layout")]
@@ -380,11 +451,29 @@ pub struct OverlayConfig {
     pub vertical_groups: VerticalGroups,
     pub show_fps: bool,
     #[serde(default = "default_true")]
+    pub show_fps_framegen: bool,
+    #[serde(default = "default_true")]
+    pub show_fps_avg: bool,
+    #[serde(default = "default_true")]
     pub show_fps_low1: bool,
     #[serde(default = "default_true")]
     pub show_fps_low01: bool,
     #[serde(default = "default_true")]
     pub show_fps_frametime: bool,
+    #[serde(default)]
+    pub show_fps_latency: bool,
+    #[serde(default)]
+    pub show_bottleneck: bool,
+    #[serde(default = "default_true")]
+    pub show_bottleneck_busy: bool,
+    #[serde(default = "default_true")]
+    pub show_bottleneck_frametime: bool,
+    #[serde(default = "default_true")]
+    pub show_lsfg: bool,
+    #[serde(default = "default_true")]
+    pub show_lsfg_fps: bool,
+    #[serde(default = "default_true")]
+    pub show_lsfg_res: bool,
     #[serde(default = "default_benchmark_duration_s")]
     pub benchmark_duration_s: u32,
     #[serde(default)]
@@ -436,14 +525,26 @@ impl Default for OverlayConfig {
             show_disk_speed: true,
             show_disk_active: true,
             show_disk_response: false,
+            show_network: false,
+            show_net_down: true,
+            show_net_up: true,
             row_order: default_row_order(),
             layout: default_layout(),
             metric_orders: MetricOrders::default(),
             vertical_groups: VerticalGroups::default(),
             show_fps: true,
+            show_fps_framegen: true,
+            show_fps_avg: true,
             show_fps_low1: true,
             show_fps_low01: true,
             show_fps_frametime: true,
+            show_fps_latency: false,
+            show_bottleneck: false,
+            show_bottleneck_busy: true,
+            show_bottleneck_frametime: true,
+            show_lsfg: true,
+            show_lsfg_fps: true,
+            show_lsfg_res: true,
             benchmark_duration_s: default_benchmark_duration_s(),
             record_benchmark_video: false,
             benchmark_video_codec: default_video_codec(),
@@ -606,10 +707,19 @@ pub fn render_session_frame(
         hw,
         game_name: snap.game_name.clone(),
         fps: snap.live_fps,
+        fps_avg: snap.live_fps_avg,
         fps_low1: snap.live_fps_low1,
         fps_low01: snap.live_fps_low01,
         frametime_ms: snap.live_frametime_ms,
+        gpu_busy_ms: snap.live_gpu_busy_ms,
+        display_latency_ms: snap.live_display_latency_ms,
         graphics_api: snap.live_graphics_api.clone(),
+        base_fps: snap.live_base_fps,
+        framegen_tech: snap.live_framegen_tech.clone(),
+        lsfg_active: snap.lsfg_active,
+        lsfg_output_fps: snap.lsfg_output_fps,
+        lsfg_multiplier: snap.lsfg_multiplier,
+        lsfg_resolution: snap.lsfg_resolution.clone(),
         benchmark_remaining_s: snap.benchmark_remaining_s,
         frametime_history: ft_hist,
         sensors: snap.live_sensors.clone(),
@@ -652,10 +762,19 @@ pub fn render_preview_frame(
         hw,
         game_name: "IGT Preview".to_string(),
         fps: Some(cur_fps),
+        fps_avg: Some(88.0),
         fps_low1: Some(low1),
         fps_low01: Some(low01),
         frametime_ms: Some(cur_ft),
+        gpu_busy_ms: Some(8.4),
+        display_latency_ms: Some(18.2),
         graphics_api: Some("D3D12".to_string()),
+        base_fps: Some((cur_fps * 0.5).round()),
+        framegen_tech: Some("DLSS".to_string()),
+        lsfg_active: true,
+        lsfg_output_fps: Some(120.0),
+        lsfg_multiplier: Some(2.0),
+        lsfg_resolution: Some("720p→1080p".to_string()),
         benchmark_remaining_s: None,
         frametime_history: preview_hist,
         sensors,

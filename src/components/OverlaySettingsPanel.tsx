@@ -1,7 +1,8 @@
 import { Fragment, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Eye, FolderOpen, GripVertical, RotateCcw, Trophy } from "lucide-react";
+import { AlertCircle, Eye, FolderOpen, GripVertical, RotateCcw, Trophy } from "lucide-react";
 import {
+  ActiveSessionSnapshot,
   DEFAULT_OVERLAY_CONFIG,
   DEFAULT_OVERLAY_METRIC_ORDERS,
   DEFAULT_OVERLAY_ROW_ORDER,
@@ -42,12 +43,14 @@ const INLINE_WAVE_MS = [
 export interface OverlaySettingsPanelProps {
   perms: PermissionStatus | null;
   liveSensors: SensorReading | null;
+  activeSession: ActiveSessionSnapshot | null;
   onPermsChange: (next: PermissionStatus) => void;
 }
 
 export default function OverlaySettingsPanel({
   perms,
   liveSensors,
+  activeSession,
   onPermsChange,
 }: OverlaySettingsPanelProps) {
   const { t } = useTranslation();
@@ -752,6 +755,7 @@ export default function OverlaySettingsPanel({
   const cpuTempUnavailable = Boolean(
     cpuHelperOff || (liveSensors !== null && liveSensors.cpuTemp == null),
   );
+  const framegenEtwDetected = Boolean(activeSession?.liveFramegenTech);
   const showCpuHelperBanner = Boolean(config.showCpu && config.showCpuTemp && cpuHelperOff);
 
   async function handleEnableCpuTemp() {
@@ -851,10 +855,22 @@ export default function OverlaySettingsPanel({
                   showDiskSpeed: true,
                   showDiskActive: true,
                   showDiskResponse: false,
+                  showNetwork: false,
+                  showNetDown: true,
+                  showNetUp: true,
                   showFps: true,
+                  showFpsFramegen: true,
+                  showFpsAvg: true,
                   showFpsLow1: true,
                   showFpsLow01: false,
                   showFpsFrametime: true,
+                  showFpsLatency: false,
+                  showBottleneck: false,
+                  showBottleneckBusy: true,
+                  showBottleneckFrametime: true,
+                  showLsfg: true,
+                  showLsfgFps: true,
+                  showLsfgRes: true,
                   showFrametimeGraph: true,
                 })
               }
@@ -889,10 +905,22 @@ export default function OverlaySettingsPanel({
                   showDiskSpeed: true,
                   showDiskActive: true,
                   showDiskResponse: true,
+                  showNetwork: true,
+                  showNetDown: true,
+                  showNetUp: true,
                   showFps: true,
+                  showFpsFramegen: true,
+                  showFpsAvg: true,
                   showFpsLow1: true,
                   showFpsLow01: true,
                   showFpsFrametime: true,
+                  showFpsLatency: true,
+                  showBottleneck: true,
+                  showBottleneckBusy: true,
+                  showBottleneckFrametime: true,
+                  showLsfg: true,
+                  showLsfgFps: true,
+                  showLsfgRes: true,
                   showFrametimeGraph: true,
                 })
               }
@@ -1162,14 +1190,20 @@ export default function OverlaySettingsPanel({
                         gpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.gpu],
                         ram: [...DEFAULT_OVERLAY_METRIC_ORDERS.ram],
                         disk: [...DEFAULT_OVERLAY_METRIC_ORDERS.disk],
+                        network: [...DEFAULT_OVERLAY_METRIC_ORDERS.network],
                         fps: [...DEFAULT_OVERLAY_METRIC_ORDERS.fps],
+                        bottleneck: [...DEFAULT_OVERLAY_METRIC_ORDERS.bottleneck],
+                        lsfg: [...DEFAULT_OVERLAY_METRIC_ORDERS.lsfg],
                       },
                       verticalGroups: {
                         cpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.cpu.map((r) => [...r]),
                         gpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.gpu.map((r) => [...r]),
                         ram: DEFAULT_OVERLAY_VERTICAL_GROUPS.ram.map((r) => [...r]),
                         disk: DEFAULT_OVERLAY_VERTICAL_GROUPS.disk.map((r) => [...r]),
+                        network: DEFAULT_OVERLAY_VERTICAL_GROUPS.network.map((r) => [...r]),
                         fps: DEFAULT_OVERLAY_VERTICAL_GROUPS.fps.map((r) => [...r]),
+                        bottleneck: DEFAULT_OVERLAY_VERTICAL_GROUPS.bottleneck.map((r) => [...r]),
+                        lsfg: DEFAULT_OVERLAY_VERTICAL_GROUPS.lsfg.map((r) => [...r]),
                       },
                     })
                   }
@@ -1357,6 +1391,24 @@ export default function OverlaySettingsPanel({
                     },
                   },
                 },
+                network: {
+                  label: t("overlay.networkRow"),
+                  color: "var(--signal-net)",
+                  enabled: config.showNetwork,
+                  onToggle: (v: boolean) => update({ showNetwork: v }),
+                  chips: {
+                    down: {
+                      label: t("overlay.netDownChip"),
+                      checked: config.showNetDown,
+                      onChange: (v: boolean) => update({ showNetDown: v }),
+                    },
+                    up: {
+                      label: t("overlay.netUpChip"),
+                      checked: config.showNetUp,
+                      onChange: (v: boolean) => update({ showNetUp: v }),
+                    },
+                  },
+                },
                 fps: {
                   label: "FPS",
                   color: "var(--accent-ink)",
@@ -1368,6 +1420,19 @@ export default function OverlaySettingsPanel({
                       checked: true,
                       locked: true,
                       onChange: () => {},
+                    },
+                    framegen: {
+                      label: t("overlay.fpsFramegenChip"),
+                      checked: config.showFpsFramegen,
+                      unavailable: !framegenEtwDetected,
+                      title: t("overlay.fpsFramegenEtwUnavailable"),
+                      infoTooltip: t("overlay.fpsFramegenHint"),
+                      onChange: (v: boolean) => update({ showFpsFramegen: v }),
+                    },
+                    avg: {
+                      label: "Avg FPS",
+                      checked: config.showFpsAvg,
+                      onChange: (v: boolean) => update({ showFpsAvg: v }),
                     },
                     low1: {
                       label: "1% Low",
@@ -1384,6 +1449,52 @@ export default function OverlaySettingsPanel({
                       checked: config.showFpsFrametime,
                       onChange: (v: boolean) => update({ showFpsFrametime: v }),
                     },
+                    latency: {
+                      label: t("overlay.fpsLatencyChip"),
+                      checked: config.showFpsLatency,
+                      infoTooltip: t("overlay.fpsLatencyHint"),
+                      onChange: (v: boolean) => update({ showFpsLatency: v }),
+                    },
+                  },
+                },
+                bottleneck: {
+                  label: t("overlay.bottleneckRow"),
+                  color: "var(--signal-hot)",
+                  enabled: config.showBottleneck,
+                  hint: t("overlay.gpuBusyHint"),
+                  onToggle: (v: boolean) => update({ showBottleneck: v }),
+                  chips: {
+                    busy: {
+                      label: t("overlay.gpuBusyChip"),
+                      checked: config.showBottleneckBusy,
+                      infoTooltip: t("overlay.gpuBusyHint"),
+                      onChange: (v: boolean) => update({ showBottleneckBusy: v }),
+                    },
+                    frametime: {
+                      label: "Frametime ms",
+                      checked: config.showBottleneckFrametime,
+                      onChange: (v: boolean) => update({ showBottleneckFrametime: v }),
+                    },
+                  },
+                },
+                lsfg: {
+                  label: "LSFG",
+                  color: "var(--signal-lsfg)",
+                  enabled: config.showLsfg,
+                  hint: t("overlay.lsfgAutoHint"),
+                  onToggle: (v: boolean) => update({ showLsfg: v }),
+                  chips: {
+                    fps: {
+                      label: t("overlay.lsfgFpsChip"),
+                      checked: config.showLsfgFps,
+                      onChange: (v: boolean) => update({ showLsfgFps: v }),
+                    },
+                    res: {
+                      label: t("overlay.lsfgResChip"),
+                      checked: config.showLsfgRes,
+                      infoTooltip: t("overlay.lsfgResHint"),
+                      onChange: (v: boolean) => update({ showLsfgRes: v }),
+                    },
                   },
                 },
               } as const;
@@ -1394,7 +1505,7 @@ export default function OverlaySettingsPanel({
                   metricRowRefs.current[rowKey] = el;
                 };
 
-                const rowClassName = `grid grid-cols-1 gap-1.5 px-2.5 py-1.5 sm:grid-cols-[106px_minmax(0,1fr)] sm:items-center ${
+                const rowClassName = `grid grid-cols-1 gap-1.5 px-2.5 py-1.5 sm:grid-cols-[126px_minmax(0,1fr)] sm:items-center ${
                   isDragging
                     ? "relative z-20 bg-[var(--surface-panel)] ring-1 ring-inset ring-emerald-400/80 shadow-md"
                     : "relative z-0"
@@ -1502,6 +1613,7 @@ export default function OverlaySettingsPanel({
                     locked?: boolean;
                     unavailable?: boolean;
                     title?: string;
+                    infoTooltip?: string;
                     onChange: (v: boolean) => void;
                   }
                 >;
@@ -1526,10 +1638,19 @@ export default function OverlaySettingsPanel({
                     "disk:speed": "D.IO",
                     "disk:active": "D.ACT",
                     "disk:response": "D.LAT",
+                    "network:down": "DOWN",
+                    "network:up": "UP",
                     "fps:fps": "FPS",
+                    "fps:framegen": "FG",
+                    "fps:avg": "AVG",
                     "fps:low1": "LOW 1%",
                     "fps:low01": "LOW 0.1%",
                     "fps:frametime": "FRAMETIME",
+                    "fps:latency": "LATENCY",
+                    "bottleneck:busy": "G.BUSY",
+                    "bottleneck:frametime": "FRAMETIME",
+                    "lsfg:fps": "LS.FPS",
+                    "lsfg:res": "LS.RES",
                   };
                   return map[`${grp}:${firstKey}`] ?? row.label;
                 };
@@ -1542,7 +1663,10 @@ export default function OverlaySettingsPanel({
                       }`}
                     >
                       {gripHandle}
-                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <label
+                        className="inline-flex cursor-pointer items-center gap-1.5"
+                        title={"hint" in row ? row.hint : undefined}
+                      >
                         <input
                           type="checkbox"
                           checked={row.enabled}
@@ -1561,6 +1685,7 @@ export default function OverlaySettingsPanel({
                           {row.label}
                         </span>
                       </label>
+                      {"hint" in row && row.hint && <InfoTooltip text={row.hint} />}
                     </div>
 
                     {activeLayout === "vertical" ? (
@@ -1650,6 +1775,7 @@ export default function OverlaySettingsPanel({
                                           checked={chip.checked && !chipUnavailable}
                                           disabled={!row.enabled || chipUnavailable}
                                           neutral={rowKey === "cpu" && chipKey === "cores"}
+                                          infoTooltip={chip.infoTooltip}
                                           title={
                                             chipUnavailable
                                               ? (chip.title ?? t("overlay.sensorNotDetected"))
@@ -1755,6 +1881,7 @@ export default function OverlaySettingsPanel({
                                 checked={chip.checked && !chipUnavailable}
                                 disabled={!row.enabled || chipUnavailable}
                                 neutral={isPinnedChip}
+                                infoTooltip={chip.infoTooltip}
                                 title={
                                   chipUnavailable
                                     ? (chip.title ?? t("overlay.sensorNotDetected"))
@@ -1809,6 +1936,7 @@ export default function OverlaySettingsPanel({
           hardware={hardware}
           waveTick={waveTick}
           cpuTempUnavailable={cpuTempUnavailable}
+          framegenEtwDetected={framegenEtwDetected}
           onShowBackgroundChange={(showBackground) => update({ showBackground })}
           onFontFamilyChange={(fontFamily) => update({ fontFamily })}
           onHudSizeChange={(fontSize) => update({ fontSize })}
@@ -1880,6 +2008,7 @@ function MetricChip({
   disabled = false,
   neutral = false,
   title,
+  infoTooltip,
   onChange,
 }: {
   label: string;
@@ -1887,6 +2016,7 @@ function MetricChip({
   disabled?: boolean;
   neutral?: boolean;
   title?: string;
+  infoTooltip?: string;
   onChange: (next: boolean) => void;
 }) {
   return (
@@ -1908,7 +2038,56 @@ function MetricChip({
         className="h-3 w-3 shrink-0 accent-emerald-500"
       />
       <span>{label}</span>
+      {infoTooltip && <InfoTooltip text={infoTooltip} />}
     </label>
+  );
+}
+
+function InfoTooltip({ text }: { text: string }) {
+  const [pos, setPos] = useState<{ left: number; top: number; below: boolean } | null>(null);
+
+  const show = (el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    const maxW = 268;
+    const left = Math.max(12, Math.min(window.innerWidth - maxW - 12, r.left + r.width / 2 - maxW / 2));
+    const below = r.top < 110;
+    const top = below ? r.bottom + 8 : r.top - 8;
+    setPos({ left, top, below });
+  };
+
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      aria-label={text}
+      onMouseEnter={(e) => show(e.currentTarget)}
+      onMouseLeave={() => setPos(null)}
+      onFocus={(e) => show(e.currentTarget)}
+      onBlur={() => setPos(null)}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (pos) setPos(null);
+        else show(e.currentTarget);
+      }}
+      className="inline-flex shrink-0 cursor-help items-center text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)]"
+    >
+      <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+      {pos && (
+        <span
+          role="tooltip"
+          style={{
+            left: `${pos.left}px`,
+            top: `${pos.top}px`,
+            transform: pos.below ? "none" : "translateY(-100%)",
+          }}
+          className="pointer-events-none fixed z-50 w-[268px] whitespace-normal rounded-lg border border-[var(--border-strong)] bg-[var(--surface-panel)] px-2.5 py-2 text-left text-[11px] font-normal leading-relaxed text-[var(--ink-primary)] shadow-xl"
+        >
+          {text}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -1930,6 +2109,7 @@ function InlineOverlayPreview({
   hardware,
   waveTick,
   cpuTempUnavailable,
+  framegenEtwDetected,
   onShowBackgroundChange,
   onFontFamilyChange,
   onHudSizeChange,
@@ -1940,6 +2120,7 @@ function InlineOverlayPreview({
   hardware: HardwareInfo | null;
   waveTick: number;
   cpuTempUnavailable: boolean;
+  framegenEtwDetected: boolean;
   onShowBackgroundChange: (showBackground: boolean) => void;
   onFontFamilyChange: (fontFamily: string) => void;
   onHudSizeChange: (fontSize: number) => void;
@@ -1990,7 +2171,7 @@ function InlineOverlayPreview({
     if (canvasRef.current) ro.observe(canvasRef.current);
     if (hudRef.current) ro.observe(hudRef.current);
     return () => ro.disconnect();
-  }, [config, hardware]);
+  }, [config, hardware, cpuTempUnavailable, framegenEtwDetected]);
 
   const scaleX = canvasSize.w / virtualW;
   const scaleY = canvasSize.h / virtualH;
@@ -2113,7 +2294,18 @@ function InlineOverlayPreview({
   const showAllRow = config.playtimeMode === "both" || config.playtimeMode === "all_time";
   const showDiskRow =
     config.showDisk && (config.showDiskSpeed || config.showDiskActive || config.showDiskResponse);
-  const hasHwRows = config.showCpu || config.showGpu || config.showRam || showDiskRow;
+  const showNetworkRow = config.showNetwork && (config.showNetDown || config.showNetUp);
+  const showBottleneckRow =
+    config.showBottleneck && (config.showBottleneckBusy || config.showBottleneckFrametime);
+  const showLsfgRow = config.showLsfg && (config.showLsfgFps || config.showLsfgRes);
+  const hasHwRows =
+    config.showCpu ||
+    config.showGpu ||
+    config.showRam ||
+    showDiskRow ||
+    showNetworkRow ||
+    showBottleneckRow ||
+    showLsfgRow;
 
   const hasAnyRow =
     hasHwRows ||
@@ -2254,7 +2446,7 @@ function InlineOverlayPreview({
                 borderRadius: "10px",
                 opacity: Math.min(1, Math.max(0.15, (config.opacity ?? 100) / 100)),
               }}
-              className={`absolute whitespace-nowrap cursor-grab transition-shadow active:cursor-grabbing ${config.showBackground
+              className={`absolute w-max whitespace-nowrap cursor-grab transition-shadow active:cursor-grabbing ${config.showBackground
                 ? "border border-white/15 bg-[#0d1117]/92 shadow-lg"
                 : "border border-dashed border-white/25 bg-transparent"
                 } ${dragPos ? "ring-2 ring-emerald-400/70" : "hover:ring-1 hover:ring-white/35"}`}
@@ -2267,8 +2459,8 @@ function InlineOverlayPreview({
                 <div
                   className={
                     isVertical
-                      ? "grid grid-cols-[minmax(58px,auto)_auto_1fr] items-baseline gap-x-[8px] tabular-nums"
-                      : "grid grid-cols-[minmax(70px,auto)_1fr] items-baseline gap-x-[15px] tabular-nums"
+                      ? "grid grid-cols-[minmax(58px,max-content)_auto_max-content] items-baseline gap-x-[8px] tabular-nums"
+                      : "grid grid-cols-[minmax(70px,max-content)_max-content] items-baseline gap-x-[15px] tabular-nums"
                   }
                 >
                   {(() => {
@@ -2357,15 +2549,11 @@ function InlineOverlayPreview({
                             if (k === "usage" && config.showCpuUsage) {
                               return { key: k, shortLabel: "C.USAGE", node: <span>38%</span> };
                             }
-                            if (k === "temp" && config.showCpuTemp) {
+                            if (k === "temp" && config.showCpuTemp && !cpuTempUnavailable) {
                               return {
                                 key: k,
                                 shortLabel: "C.TEMP",
-                                node: cpuTempUnavailable ? (
-                                  <span className="text-slate-400">--°C</span>
-                                ) : (
-                                  <span>54°C</span>
-                                ),
+                                node: <span>54°C</span>,
                               };
                             }
                             if (k === "clock" && config.showCpuClock) {
@@ -2384,47 +2572,104 @@ function InlineOverlayPreview({
                             }
                             return null;
                           };
+                          const renderCoreRows = (): ReactNode => {
+                            if (!config.showCpuCores) return null;
+                            const totalCores = Math.max(2, hardware?.cpuCores ?? 6);
+                            const hasSmt = (hardware?.cpuThreads ?? totalCores * 2) > totalCores;
+                            const perRow = isVertical ? 2 : hasSmt && totalCores > 4 ? 3 : 4;
+                            const rowCount = Math.ceil(totalCores / perRow);
+                            const coreRows: ReactNode[] = [];
+                            for (let rIdx = 0; rIdx < rowCount; rIdx += 1) {
+                              const cols: ReactNode[] = [];
+                              for (let cIdx = 0; cIdx < perRow; cIdx += 1) {
+                                const coreNum = rIdx * perRow + cIdx + 1;
+                                if (coreNum > totalCores) break;
+                                const a = 12 + ((coreNum * 13) % 48);
+                                const b = 8 + ((coreNum * 11) % 36);
+                                cols.push(
+                                  <span key={`c-${coreNum}`}>
+                                    {hasSmt ? `C${coreNum}: ${a}/${b}%` : `C${coreNum}: ${a}%`}
+                                  </span>,
+                                );
+                              }
+                              coreRows.push(
+                                <Fragment key={`cpu-cores-${rIdx}`}>
+                                  <span className="font-bold text-[#38bdf8]">
+                                    {rIdx === 0 ? (isVertical ? "CORES" : cpuCoresLabel) : ""}
+                                  </span>
+                                  {isVertical && (
+                                    <span className="font-bold text-slate-400" aria-hidden="true">
+                                      {rIdx === 0 ? ":" : ""}
+                                    </span>
+                                  )}
+                                  <span
+                                    className="grid font-semibold text-slate-300"
+                                    style={{
+                                      gridTemplateColumns: `repeat(${perRow}, minmax(0, max-content))`,
+                                      columnGap: `${spanGapPx + 4}px`,
+                                    }}
+                                  >
+                                    {cols}
+                                  </span>
+                                </Fragment>,
+                              );
+                            }
+                            return <Fragment key="cpu-cores">{coreRows}</Fragment>;
+                          };
+
+                          if (isVertical) {
+                            const hasUsageRow =
+                              config.showCpuUsage &&
+                              vgroups.cpu.some((r) => {
+                                const first = r.find((k) => k !== "cores" && makeCpuEntry(k) !== null);
+                                return first === "usage";
+                              });
+                            let cpuRowIdx = 0;
+                            const out: ReactNode[] = [];
+                            vgroups.cpu.forEach((r, subIdx) => {
+                              const hasCores = r.includes("cores");
+                              const entries = r
+                                .filter((k) => k !== "cores")
+                                .map(makeCpuEntry)
+                                .filter((x): x is PreviewEntry => x !== null);
+                              if (entries.length > 0) {
+                                const first = entries[0];
+                                const isPrimary = hasUsageRow
+                                  ? first.key === "usage"
+                                  : cpuRowIdx === 0;
+                                const rowLabel = isPrimary ? cpuLabel : first.shortLabel;
+                                out.push(
+                                  renderRow(
+                                    `cpu-v-${subIdx}`,
+                                    rowLabel,
+                                    "text-[#38bdf8]",
+                                    entries.map((e) => <Fragment key={e.key}>{e.node}</Fragment>),
+                                  ),
+                                );
+                                cpuRowIdx += 1;
+                              }
+                              if (hasCores) {
+                                out.push(
+                                  <Fragment key={`cpu-v-cores-${subIdx}`}>
+                                    {renderCoreRows()}
+                                  </Fragment>,
+                                );
+                              }
+                            });
+                            return <Fragment key="cpu">{out}</Fragment>;
+                          }
+
                           return (
                             <Fragment key="cpu">
-                              {isVertical
-                                ? renderVerticalSubRows(
-                                    "cpu",
-                                    cpuLabel,
-                                    "usage",
-                                    "text-[#38bdf8]",
-                                    vgroups.cpu.map((r) =>
-                                      r
-                                        .map(makeCpuEntry)
-                                        .filter((x): x is PreviewEntry => x !== null),
-                                    ),
-                                  )
-                                : renderGroup(
-                                    "cpu",
-                                    cpuLabel,
-                                    "text-[#38bdf8]",
-                                    orders.cpu
-                                      .map(makeCpuEntry)
-                                      .filter((x): x is PreviewEntry => x !== null),
-                                  )}
-                              {config.showCpuCores &&
-                                renderRow(
-                                  "cpu-cores",
-                                  isVertical ? "CORES" : cpuCoresLabel,
-                                  "text-[#38bdf8]/85",
-                                  [
-                                    <span
-                                      key="cores-grid"
-                                      className={`grid text-slate-300 ${
-                                        isVertical ? "grid-cols-2" : "grid-cols-3"
-                                      }`}
-                                      style={{ columnGap: `${spanGapPx + 4}px` }}
-                                    >
-                                      <span>C1: 42/36%</span>
-                                      <span>C2: 51/44%</span>
-                                      {!isVertical && <span>C3: 39/33%</span>}
-                                    </span>,
-                                  ],
-                                )}
+                              {renderGroup(
+                                "cpu",
+                                cpuLabel,
+                                "text-[#38bdf8]",
+                                orders.cpu
+                                  .map(makeCpuEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              )}
+                              {renderCoreRows()}
                             </Fragment>
                           );
                         }
@@ -2572,6 +2817,46 @@ function InlineOverlayPreview({
                                   .filter((x): x is PreviewEntry => x !== null),
                               );
                         }
+                        case "network": {
+                          if (!showNetworkRow) return null;
+                          const makeNetEntry = (k: string): PreviewEntry | null => {
+                            if (k === "down" && config.showNetDown) {
+                              return {
+                                key: k,
+                                shortLabel: "DOWN",
+                                node: <span>↓ 1.4MB/s</span>,
+                              };
+                            }
+                            if (k === "up" && config.showNetUp) {
+                              return {
+                                key: k,
+                                shortLabel: "UP",
+                                node: <span className="text-slate-400">↑ 240KB/s</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          return isVertical
+                            ? renderVerticalSubRows(
+                                "network",
+                                "NET",
+                                null,
+                                "text-[#60a5fa]",
+                                vgroups.network.map((r) =>
+                                  r
+                                    .map(makeNetEntry)
+                                    .filter((x): x is PreviewEntry => x !== null),
+                                ),
+                              )
+                            : renderGroup(
+                                "network",
+                                "NET",
+                                "text-[#60a5fa]",
+                                orders.network
+                                  .map(makeNetEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              );
+                        }
                         case "fps": {
                           if (!config.showFps) return null;
                           const makeFpsEntry = (k: string): PreviewEntry | null => {
@@ -2585,6 +2870,37 @@ function InlineOverlayPreview({
                                     <span className="font-bold text-[#34d399]">{curFps} FPS</span>
                                   </>
                                 ),
+                              };
+                            }
+                            if (k === "framegen" && config.showFpsFramegen && framegenEtwDetected) {
+                              const baseSample = Math.round(curFps / 2);
+                              return {
+                                key: "framegen",
+                                shortLabel: "FG",
+                                node: (
+                                  <>
+                                    <span className="font-bold text-[#67e8f9]">DLSS</span>
+                                    <span className="font-bold text-[#34d399]">
+                                      {baseSample}→{curFps}
+                                    </span>
+                                  </>
+                                ),
+                                soloNode: (
+                                  <>
+                                    <span className="font-bold text-[#67e8f9]">DLSS</span>
+                                    <span className="font-bold text-[#34d399]">
+                                      {baseSample}→{curFps} FPS
+                                    </span>
+                                  </>
+                                ),
+                              };
+                            }
+                            if (k === "avg" && config.showFpsAvg) {
+                              return {
+                                key: k,
+                                shortLabel: "AVG",
+                                node: <span className="text-[#6ee7b7]">88(Avg)</span>,
+                                soloNode: <span className="text-[#6ee7b7]">88 FPS</span>,
                               };
                             }
                             if (k === "low1" && config.showFpsLow1) {
@@ -2610,6 +2926,14 @@ function InlineOverlayPreview({
                                 node: <span className="text-slate-400">{curFt.toFixed(1)}ms</span>,
                               };
                             }
+                            if (k === "latency" && config.showFpsLatency) {
+                              return {
+                                key: k,
+                                shortLabel: "LATENCY",
+                                node: <span className="text-[#38bdf8]">18.2ms(Lat)</span>,
+                                soloNode: <span className="text-[#38bdf8]">18.2ms</span>,
+                              };
+                            }
                             return null;
                           };
                           const gameLbl =
@@ -2632,6 +2956,93 @@ function InlineOverlayPreview({
                                 "text-slate-100",
                                 (["fps", ...orders.fps] as string[])
                                   .map(makeFpsEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              );
+                        }
+                        case "bottleneck": {
+                          if (!showBottleneckRow) return null;
+                          const makeBnEntry = (k: string): PreviewEntry | null => {
+                            if (k === "busy" && config.showBottleneckBusy) {
+                              return {
+                                key: k,
+                                shortLabel: "G.BUSY",
+                                node: <span className="text-[#fbbf24]">Busy 8.4ms</span>,
+                                soloNode: <span className="text-[#fbbf24]">8.4ms</span>,
+                              };
+                            }
+                            if (k === "frametime" && config.showBottleneckFrametime) {
+                              return {
+                                key: k,
+                                shortLabel: "FRAMETIME",
+                                node: <span>FT {curFt.toFixed(1)}ms</span>,
+                                soloNode: <span>{curFt.toFixed(1)}ms</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          return isVertical
+                            ? renderVerticalSubRows(
+                                "bottleneck",
+                                "BNECK",
+                                null,
+                                "text-[#fb923c]",
+                                vgroups.bottleneck.map((r) =>
+                                  r
+                                    .map(makeBnEntry)
+                                    .filter((x): x is PreviewEntry => x !== null),
+                                ),
+                              )
+                            : renderGroup(
+                                "bottleneck",
+                                "Bottleneck",
+                                "text-[#fb923c]",
+                                orders.bottleneck
+                                  .map(makeBnEntry)
+                                  .filter((x): x is PreviewEntry => x !== null),
+                              );
+                        }
+                        case "lsfg": {
+                          if (!showLsfgRow) return null;
+                          const makeLsfgEntry = (k: string): PreviewEntry | null => {
+                            if (k === "fps" && config.showLsfgFps) {
+                              return {
+                                key: "fps",
+                                shortLabel: "LS.FPS",
+                                node: (
+                                  <>
+                                    <span className="font-bold text-[#34d399]">60→120 FPS</span>
+                                    <span className="font-bold text-[#f472b6]">2x</span>
+                                  </>
+                                ),
+                              };
+                            }
+                            if (k === "res" && config.showLsfgRes) {
+                              return {
+                                key: "res",
+                                shortLabel: "LS.RES",
+                                node: <span>720p→1080p</span>,
+                              };
+                            }
+                            return null;
+                          };
+                          return isVertical
+                            ? renderVerticalSubRows(
+                                "lsfg",
+                                "LSFG",
+                                "fps",
+                                "text-[#f472b6]",
+                                vgroups.lsfg.map((r) =>
+                                  r
+                                    .map(makeLsfgEntry)
+                                    .filter((x): x is PreviewEntry => x !== null),
+                                ),
+                              )
+                            : renderGroup(
+                                "lsfg",
+                                "LSFG",
+                                "text-[#f472b6]",
+                                orders.lsfg
+                                  .map(makeLsfgEntry)
                                   .filter((x): x is PreviewEntry => x !== null),
                               );
                         }

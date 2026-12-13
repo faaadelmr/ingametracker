@@ -385,6 +385,7 @@ pub fn run() {
             commands::get_global_playtime,
             commands::open_external_url,
             commands::launch_game,
+            commands::stop_game,
         ])
         .build(tauri::generate_context!())
         .expect("error while building IGT")

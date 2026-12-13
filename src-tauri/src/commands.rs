@@ -950,6 +950,107 @@ pub fn launch_game(db: State<'_, Database>, game_id: String) -> Result<(), Strin
     }
 }
 
+#[cfg(windows)]
+fn post_close_to_pid(pid: u32) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    struct Ctx {
+        target_pid: u32,
+        sent: bool,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        if win_pid == ctx.target_pid {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            ctx.sent = true;
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        target_pid: pid,
+        sent: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.sent
+}
+
+#[tauri::command]
+pub fn stop_game(
+    watcher: State<'_, Arc<WatcherState>>,
+    game_id: String,
+) -> Result<(), String> {
+    let snap = watcher
+        .get_active()
+        .filter(|s| s.game_id == game_id)
+        .ok_or_else(|| "Game is not currently running".to_string())?;
+    let pid = snap.pid;
+    let game_name = snap.game_name.clone();
+
+    #[cfg(windows)]
+    {
+        std::thread::Builder::new()
+            .name("igt-stop-game".to_string())
+            .spawn(move || {
+                use std::os::windows::process::CommandExt;
+                use std::process::{Command, Stdio};
+                use std::time::{Duration, Instant};
+                use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+                log::info!("Stopping game '{}' (PID {}) via WM_CLOSE", game_name, pid);
+                let sent_close = post_close_to_pid(pid);
+
+                // Wait up to 3.5s for graceful exit so the game can flush saves cleanly
+                let mut sys = System::new();
+                let target = [Pid::from_u32(pid)];
+                let deadline = Instant::now()
+                    + Duration::from_millis(if sent_close { 3500 } else { 400 });
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(250));
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&target),
+                        true,
+                        ProcessRefreshKind::nothing(),
+                    );
+                    if sys.process(target[0]).is_none() {
+                        log::info!("Game '{}' (PID {}) exited gracefully", game_name, pid);
+                        return;
+                    }
+                }
+
+                // Fallback: force-terminate the process tree if still running
+                log::info!(
+                    "Game '{}' (PID {}) still running after WM_CLOSE; terminating process tree",
+                    game_name,
+                    pid
+                );
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            })
+            .map_err(|e| format!("Failed to spawn stop thread: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, game_name);
+        Err("Stopping games is supported on Windows only".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

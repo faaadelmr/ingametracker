@@ -90,6 +90,9 @@ export default function BenchmarksPanel({
       "Date",
       "Duration_s",
       "API",
+      "FrameGen",
+      "Base_FPS_Avg",
+      "LSFG_Resolution",
       "Resolution",
       "CPU",
       "GPU",
@@ -113,6 +116,9 @@ export default function BenchmarksPanel({
         r.startedAt,
         r.durationS,
         r.graphicsApi ?? "",
+        r.framegenTech ?? "",
+        r.baseFpsAvg?.toFixed(2) ?? "",
+        r.lsfgResolution ?? "",
         r.resolution ?? "",
         `"${(r.cpuName ?? "").replace(/"/g, '""')}"`,
         `"${(r.gpuName ?? "").replace(/"/g, '""')}"`,
@@ -217,6 +223,17 @@ export default function BenchmarksPanel({
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
                             <span className="truncate">{r.gameName}</span>
+                            {r.framegenTech && (
+                              <span
+                                className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                  r.framegenTech.startsWith("LSFG")
+                                    ? "bg-pink-500/15 text-[var(--signal-lsfg)]"
+                                    : "bg-cyan-500/15 text-cyan-400"
+                                }`}
+                              >
+                                {r.framegenTech}
+                              </span>
+                            )}
                             {r.videoPath && (
                               <span
                                 className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--signal-cpu)]"
@@ -230,13 +247,15 @@ export default function BenchmarksPanel({
                           <div className="font-mono text-[10px] text-[var(--ink-muted)]">
                             {new Date(r.startedAt).toLocaleString()} · {r.durationS}s
                             {r.graphicsApi ? ` · ${r.graphicsApi}` : ""}
-                            {r.resolution ? ` · ${r.resolution}` : ""}
+                            {r.lsfgResolution ? ` · ${r.lsfgResolution}` : r.resolution ? ` · ${r.resolution}` : ""}
                           </div>
                         </div>
                       </div>
                     </td>
                     <td className="px-2.5 py-2.5 text-right font-mono font-bold text-[var(--accent-ink)]">
-                      {fmt1(r.fpsAvg)}
+                      {r.baseFpsAvg != null && r.fpsAvg != null
+                        ? `${Math.round(r.baseFpsAvg)}→${fmt1(r.fpsAvg)}`
+                        : fmt1(r.fpsAvg)}
                     </td>
                     <td className="px-2.5 py-2.5 text-right font-mono text-[var(--signal-gpu)]">
                       {fmt1(r.fpsLow1)}

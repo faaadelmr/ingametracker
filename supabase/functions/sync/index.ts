@@ -378,6 +378,10 @@ Deno.serve(async (req) => {
           gpu_power_avg: clampOpt(b.gpuPowerAvg, 0, 2000),
           vram_max_mb: clampOpt(b.vramMaxMb, 0, 524288),
           game_ram_max_mb: clampOpt(b.gameRamMaxMb, 0, 4194304),
+          sys_ram_max_mb: clampOpt(b.sysRamMaxMb, 0, 4194304),
+          framegen_tech: b.framegenTech ? String(b.framegenTech).slice(0, 32) : null,
+          base_fps_avg: clampOpt(b.baseFpsAvg, 0, 2000),
+          lsfg_resolution: b.lsfgResolution ? String(b.lsfgResolution).slice(0, 32) : null,
         };
       })
       .filter((r): r is NonNullable<typeof r> => r !== null);

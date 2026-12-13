@@ -1,6 +1,6 @@
 [package]
 name = "igt"
-version = "0.4.0"
+version = "0.5.0"
 description = "In Game Tracker"
 authors = ["IGT Contributors"]
 license = "GPL-3.0-only"
@@ -30,7 +30,7 @@ log = { version = "0.4", features = ["std"] }
 walkdir = "2"
 sha2 = "0.10"
 hex = "0.4"
-sysinfo = { version = "0.35", default-features = false, features = ["system"] }
+sysinfo = { version = "0.35", default-features = false, features = ["system", "network"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 keyring = { version = "3", features = ["windows-native"] }
 flate2 = "1"

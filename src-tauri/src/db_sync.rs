@@ -270,7 +270,8 @@ impl Database {
                     graphics_api, resolution, cpu_name, gpu_name,
                     fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                     cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
-                    cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb
+                    cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb,
+                    sys_ram_max_mb, framegen_tech, base_fps_avg, lsfg_resolution
              FROM benchmarks WHERE synced_at IS NULL LIMIT ?1",
         )?;
         let mut benchmarks_all = b_stmt
@@ -299,7 +300,10 @@ impl Database {
                     gpu_power_avg: row.get(20)?,
                     vram_max_mb: row.get(21)?,
                     game_ram_max_mb: row.get(22)?,
-                    sys_ram_max_mb: None,
+                    sys_ram_max_mb: row.get(23)?,
+                    framegen_tech: row.get(24)?,
+                    base_fps_avg: row.get(25)?,
+                    lsfg_resolution: row.get(26)?,
                     samples_json: None,
                     video_path: None,
                 })
@@ -764,8 +768,9 @@ impl Database {
                   graphics_api, resolution, cpu_name, gpu_name,
                   fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                   cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
-                  cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                  cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb,
+                  sys_ram_max_mb, framegen_tech, base_fps_avg, lsfg_resolution, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
                 params![
                     b.id,
                     local_game_id,
@@ -790,6 +795,10 @@ impl Database {
                     b.gpu_power_avg,
                     b.vram_max_mb,
                     b.game_ram_max_mb,
+                    b.sys_ram_max_mb,
+                    b.framegen_tech,
+                    b.base_fps_avg,
+                    b.lsfg_resolution,
                     remote.server_time
                 ],
             );
@@ -942,6 +951,10 @@ mod tests {
                 gpu_power_avg: Some(188.0),
                 vram_max_mb: Some(8100.0),
                 game_ram_max_mb: Some(6100.0),
+                sys_ram_max_mb: Some(16200.0),
+                framegen_tech: Some("DLSS".into()),
+                base_fps_avg: Some(47.0),
+                lsfg_resolution: None,
             }],
         };
 

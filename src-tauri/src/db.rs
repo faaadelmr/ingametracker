@@ -120,6 +120,12 @@ pub struct BenchmarkRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sys_ram_max_mb: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framegen_tech: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_fps_avg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsfg_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_path: Option<String>,
@@ -474,6 +480,14 @@ pub struct RemoteBenchmark {
     pub gpu_power_avg: Option<f64>,
     pub vram_max_mb: Option<f64>,
     pub game_ram_max_mb: Option<f64>,
+    #[serde(default)]
+    pub sys_ram_max_mb: Option<f64>,
+    #[serde(default)]
+    pub framegen_tech: Option<String>,
+    #[serde(default)]
+    pub base_fps_avg: Option<f64>,
+    #[serde(default)]
+    pub lsfg_resolution: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -495,7 +509,7 @@ pub struct MergeSummary {
     pub samples_merged: usize,
 }
 
-const SCHEMA_VERSION: u32 = 9;
+const SCHEMA_VERSION: u32 = 10;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -765,6 +779,16 @@ impl Database {
                 "CREATE INDEX IF NOT EXISTS idx_sessions_ended ON sessions(ended_at)",
                 [],
             )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '9')",
+                [],
+            )?;
+        }
+
+        if current_version < 10 {
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN framegen_tech TEXT", []);
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN base_fps_avg REAL", []);
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN lsfg_resolution TEXT", []);
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
                 params![SCHEMA_VERSION.to_string()],
@@ -1326,6 +1350,7 @@ impl Database {
                 fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                 cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                 cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                framegen_tech, base_fps_avg, lsfg_resolution,
                 samples_json, video_path
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
@@ -1333,7 +1358,8 @@ impl Database {
                 ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19,
                 ?20, ?21, ?22, ?23, ?24,
-                ?25, ?26
+                ?25, ?26, ?27,
+                ?28, ?29
             )",
             params![
                 b.id,
@@ -1360,6 +1386,9 @@ impl Database {
                 b.vram_max_mb,
                 b.game_ram_max_mb,
                 b.sys_ram_max_mb,
+                b.framegen_tech,
+                b.base_fps_avg,
+                b.lsfg_resolution,
                 b.samples_json,
                 b.video_path,
             ],
@@ -1375,6 +1404,7 @@ impl Database {
                     fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                     cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                     cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                    framegen_tech, base_fps_avg, lsfg_resolution,
                     samples_json, video_path
              FROM benchmarks
              ORDER BY started_at DESC
@@ -1407,8 +1437,11 @@ impl Database {
                     vram_max_mb: row.get(21)?,
                     game_ram_max_mb: row.get(22)?,
                     sys_ram_max_mb: row.get(23)?,
-                    samples_json: row.get(24)?,
-                    video_path: row.get(25)?,
+                    framegen_tech: row.get(24)?,
+                    base_fps_avg: row.get(25)?,
+                    lsfg_resolution: row.get(26)?,
+                    samples_json: row.get(27)?,
+                    video_path: row.get(28)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2262,6 +2295,11 @@ impl Database {
         } else {
             false
         };
+        let bak_has_bench_fg = if bak_has_benchmarks {
+            bak_has_col("benchmarks", "framegen_tech")?
+        } else {
+            false
+        };
 
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
@@ -2510,6 +2548,11 @@ impl Database {
             } else {
                 "NULL"
             };
+            let bench_fg_expr = if bak_has_bench_fg {
+                "framegen_tech, base_fps_avg, lsfg_resolution"
+            } else {
+                "NULL, NULL, NULL"
+            };
             let bench_v6_expr = if bak_has_bench_v6 {
                 "samples_json, video_path"
             } else {
@@ -2521,9 +2564,9 @@ impl Database {
                         fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                         cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                         cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, {},
-                        {}
+                        {}, {}
                  FROM benchmarks",
-                bench_sys_ram_expr, bench_v6_expr
+                bench_sys_ram_expr, bench_fg_expr, bench_v6_expr
             );
             let mut sel = bak_conn.prepare(&sel_sql)?;
             let mut ins = tx.prepare(
@@ -2533,8 +2576,9 @@ impl Database {
                   fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                   cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                   cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                  framegen_tech, base_fps_avg, lsfg_resolution,
                   samples_json, video_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
             )?;
             let mut rows = sel.query([])?;
             while let Some(r) = rows.next()? {
@@ -2564,7 +2608,10 @@ impl Database {
                     r.get::<_, Option<f64>>(22)?,
                     r.get::<_, Option<f64>>(23)?,
                     r.get::<_, Option<String>>(24)?,
-                    r.get::<_, Option<String>>(25)?,
+                    r.get::<_, Option<f64>>(25)?,
+                    r.get::<_, Option<String>>(26)?,
+                    r.get::<_, Option<String>>(27)?,
+                    r.get::<_, Option<String>>(28)?,
                 ]);
             }
         }

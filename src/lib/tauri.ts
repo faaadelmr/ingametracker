@@ -180,6 +180,8 @@ export interface SensorReading {
   diskWriteMbS?: number | null;
   diskActivePct?: number | null;
   diskResponseMs?: number | null;
+  netDownKbS?: number | null;
+  netUpKbS?: number | null;
 }
 
 export interface BenchmarkSamplePoint {
@@ -222,6 +224,9 @@ export interface BenchmarkRecord {
   vramMaxMb: number | null;
   gameRamMaxMb: number | null;
   sysRamMaxMb?: number | null;
+  framegenTech?: string | null;
+  baseFpsAvg?: number | null;
+  lsfgResolution?: string | null;
   samplesJson?: string | null;
   videoPath?: string | null;
 }
@@ -250,10 +255,19 @@ export interface ActiveSessionSnapshot {
   globalAllTimePlaytimeS: number;
   presentmonActive: boolean;
   liveFps: number | null;
+  liveFpsAvg?: number | null;
   liveFpsLow1: number | null;
   liveFpsLow01?: number | null;
   liveFrametimeMs: number | null;
+  liveGpuBusyMs?: number | null;
+  liveDisplayLatencyMs?: number | null;
   liveGraphicsApi?: string | null;
+  liveBaseFps?: number | null;
+  liveFramegenTech?: string | null;
+  lsfgActive?: boolean;
+  lsfgOutputFps?: number | null;
+  lsfgMultiplier?: number | null;
+  lsfgResolution?: string | null;
   benchmarkRemainingS?: number | null;
   liveSensors: SensorReading;
 }
@@ -347,7 +361,10 @@ export type OverlayRowKey =
   | "gpu"
   | "ram"
   | "disk"
+  | "network"
   | "fps"
+  | "bottleneck"
+  | "lsfg"
   | "playtime"
   | "graph";
 
@@ -355,15 +372,28 @@ export type CpuMetricKey = "usage" | "temp" | "clock" | "power" | "cores";
 export type GpuMetricKey = "usage" | "temp" | "vram" | "clock" | "power";
 export type RamMetricKey = "game" | "system";
 export type DiskMetricKey = "speed" | "active" | "response";
-export type FpsMetricKey = "low1" | "low01" | "frametime";
-export type FpsVerticalMetricKey = "fps" | "low1" | "low01" | "frametime";
+export type NetworkMetricKey = "down" | "up";
+export type FpsMetricKey = "framegen" | "avg" | "low1" | "low01" | "frametime" | "latency";
+export type FpsVerticalMetricKey =
+  | "fps"
+  | "framegen"
+  | "avg"
+  | "low1"
+  | "low01"
+  | "frametime"
+  | "latency";
+export type BottleneckMetricKey = "busy" | "frametime";
+export type LsfgMetricKey = "fps" | "res";
 
 export interface OverlayMetricOrders {
   cpu: CpuMetricKey[];
   gpu: GpuMetricKey[];
   ram: RamMetricKey[];
   disk: DiskMetricKey[];
+  network: NetworkMetricKey[];
   fps: FpsMetricKey[];
+  bottleneck: BottleneckMetricKey[];
+  lsfg: LsfgMetricKey[];
 }
 
 export interface OverlayVerticalGroups {
@@ -371,7 +401,10 @@ export interface OverlayVerticalGroups {
   gpu: GpuMetricKey[][];
   ram: RamMetricKey[][];
   disk: DiskMetricKey[][];
+  network: NetworkMetricKey[][];
   fps: FpsVerticalMetricKey[][];
+  bottleneck: BottleneckMetricKey[][];
+  lsfg: LsfgMetricKey[][];
 }
 
 export const DEFAULT_OVERLAY_ROW_ORDER: OverlayRowKey[] = [
@@ -379,7 +412,10 @@ export const DEFAULT_OVERLAY_ROW_ORDER: OverlayRowKey[] = [
   "gpu",
   "ram",
   "disk",
+  "network",
   "fps",
+  "bottleneck",
+  "lsfg",
   "playtime",
   "graph",
 ];
@@ -389,7 +425,10 @@ export const DEFAULT_OVERLAY_METRIC_ORDERS: OverlayMetricOrders = {
   gpu: ["usage", "temp", "vram", "clock", "power"],
   ram: ["game", "system"],
   disk: ["speed", "active", "response"],
-  fps: ["low1", "low01", "frametime"],
+  network: ["down", "up"],
+  fps: ["framegen", "avg", "low1", "low01", "frametime", "latency"],
+  bottleneck: ["busy", "frametime"],
+  lsfg: ["fps", "res"],
 };
 
 export const DEFAULT_OVERLAY_VERTICAL_GROUPS: OverlayVerticalGroups = {
@@ -397,10 +436,21 @@ export const DEFAULT_OVERLAY_VERTICAL_GROUPS: OverlayVerticalGroups = {
   gpu: [["usage", "temp"], ["vram", "clock"], ["power"]],
   ram: [["game", "system"]],
   disk: [["speed"], ["active", "response"]],
-  fps: [["fps", "frametime"], ["low1", "low01"]],
+  network: [["down", "up"]],
+  fps: [["fps", "framegen", "frametime"], ["avg", "low1", "low01"], ["latency"]],
+  bottleneck: [["busy", "frametime"]],
+  lsfg: [["fps", "res"]],
 };
 
-const FPS_VERTICAL_KEYS: readonly FpsVerticalMetricKey[] = ["fps", "low1", "low01", "frametime"];
+const FPS_VERTICAL_KEYS: readonly FpsVerticalMetricKey[] = [
+  "fps",
+  "framegen",
+  "avg",
+  "low1",
+  "low01",
+  "frametime",
+  "latency",
+];
 
 export const MAX_VERTICAL_ROW_ITEMS = 3;
 
@@ -475,10 +525,25 @@ export function normalizeOverlayVerticalGroups(
       DEFAULT_OVERLAY_METRIC_ORDERS.disk,
       DEFAULT_OVERLAY_VERTICAL_GROUPS.disk,
     ),
+    network: normalizeVerticalRowList(
+      groups?.network,
+      DEFAULT_OVERLAY_METRIC_ORDERS.network,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.network,
+    ),
     fps: normalizeVerticalRowList(
       groups?.fps,
       FPS_VERTICAL_KEYS,
       DEFAULT_OVERLAY_VERTICAL_GROUPS.fps,
+    ),
+    bottleneck: normalizeVerticalRowList(
+      groups?.bottleneck,
+      DEFAULT_OVERLAY_METRIC_ORDERS.bottleneck,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.bottleneck,
+    ),
+    lsfg: normalizeVerticalRowList(
+      groups?.lsfg,
+      DEFAULT_OVERLAY_METRIC_ORDERS.lsfg,
+      DEFAULT_OVERLAY_VERTICAL_GROUPS.lsfg,
     ),
   };
 }
@@ -527,7 +592,10 @@ export function normalizeOverlayMetricOrders(
     gpu: normalizeKeyList(orders?.gpu, DEFAULT_OVERLAY_METRIC_ORDERS.gpu),
     ram: normalizeKeyList(orders?.ram, DEFAULT_OVERLAY_METRIC_ORDERS.ram),
     disk: normalizeKeyList(orders?.disk, DEFAULT_OVERLAY_METRIC_ORDERS.disk),
+    network: normalizeKeyList(orders?.network, DEFAULT_OVERLAY_METRIC_ORDERS.network),
     fps: normalizeKeyList(orders?.fps, DEFAULT_OVERLAY_METRIC_ORDERS.fps),
+    bottleneck: normalizeKeyList(orders?.bottleneck, DEFAULT_OVERLAY_METRIC_ORDERS.bottleneck),
+    lsfg: normalizeKeyList(orders?.lsfg, DEFAULT_OVERLAY_METRIC_ORDERS.lsfg),
   };
 }
 
@@ -564,14 +632,26 @@ export interface OverlayConfig {
   showDiskSpeed: boolean;
   showDiskActive: boolean;
   showDiskResponse: boolean;
+  showNetwork: boolean;
+  showNetDown: boolean;
+  showNetUp: boolean;
   rowOrder: OverlayRowKey[];
   layout: OverlayLayout;
   metricOrders: OverlayMetricOrders;
   verticalGroups: OverlayVerticalGroups;
   showFps: boolean;
+  showFpsFramegen: boolean;
+  showFpsAvg: boolean;
   showFpsLow1: boolean;
   showFpsLow01: boolean;
   showFpsFrametime: boolean;
+  showFpsLatency: boolean;
+  showBottleneck: boolean;
+  showBottleneckBusy: boolean;
+  showBottleneckFrametime: boolean;
+  showLsfg: boolean;
+  showLsfgFps: boolean;
+  showLsfgRes: boolean;
   benchmarkDurationS: number;
   recordBenchmarkVideo: boolean;
   benchmarkVideoCodec: "h264" | "h265";
@@ -613,6 +693,9 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   showDiskSpeed: true,
   showDiskActive: true,
   showDiskResponse: false,
+  showNetwork: false,
+  showNetDown: true,
+  showNetUp: true,
   rowOrder: [...DEFAULT_OVERLAY_ROW_ORDER],
   layout: "horizontal",
   metricOrders: {
@@ -620,19 +703,34 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
     gpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.gpu],
     ram: [...DEFAULT_OVERLAY_METRIC_ORDERS.ram],
     disk: [...DEFAULT_OVERLAY_METRIC_ORDERS.disk],
+    network: [...DEFAULT_OVERLAY_METRIC_ORDERS.network],
     fps: [...DEFAULT_OVERLAY_METRIC_ORDERS.fps],
+    bottleneck: [...DEFAULT_OVERLAY_METRIC_ORDERS.bottleneck],
+    lsfg: [...DEFAULT_OVERLAY_METRIC_ORDERS.lsfg],
   },
   verticalGroups: {
     cpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.cpu.map((r) => [...r]),
     gpu: DEFAULT_OVERLAY_VERTICAL_GROUPS.gpu.map((r) => [...r]),
     ram: DEFAULT_OVERLAY_VERTICAL_GROUPS.ram.map((r) => [...r]),
     disk: DEFAULT_OVERLAY_VERTICAL_GROUPS.disk.map((r) => [...r]),
+    network: DEFAULT_OVERLAY_VERTICAL_GROUPS.network.map((r) => [...r]),
     fps: DEFAULT_OVERLAY_VERTICAL_GROUPS.fps.map((r) => [...r]),
+    bottleneck: DEFAULT_OVERLAY_VERTICAL_GROUPS.bottleneck.map((r) => [...r]),
+    lsfg: DEFAULT_OVERLAY_VERTICAL_GROUPS.lsfg.map((r) => [...r]),
   },
   showFps: true,
+  showFpsFramegen: true,
+  showFpsAvg: true,
   showFpsLow1: true,
   showFpsLow01: true,
   showFpsFrametime: true,
+  showFpsLatency: false,
+  showBottleneck: false,
+  showBottleneckBusy: true,
+  showBottleneckFrametime: true,
+  showLsfg: true,
+  showLsfgFps: true,
+  showLsfgRes: true,
   benchmarkDurationS: 60,
   recordBenchmarkVideo: false,
   benchmarkVideoCodec: "h264",
@@ -1125,6 +1223,11 @@ export async function openExternalUrl(url: string): Promise<void> {
 export async function launchGame(gameId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("launch_game", { gameId });
+}
+
+export async function stopGame(gameId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("stop_game", { gameId });
 }
 
 export async function onOverlayConfigUpdate(

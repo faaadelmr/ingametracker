@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Square,
   Star,
   Trash2,
   Trophy,
@@ -22,6 +23,7 @@ import {
   GameRecord,
   launchGame,
   pickExecutableFile,
+  stopGame,
 } from "../lib/tauri";
 import GameCoverArt from "./GameCoverArt";
 import ConfirmDialog from "./ConfirmDialog";
@@ -37,6 +39,7 @@ const STORE_LABELS: Record<string, string> = {
 interface LibraryViewProps {
   games: GameRecord[];
   filteredGames: GameRecord[];
+  activeGameId: string | null;
   searchQuery: string;
   storeFilter: string;
   includeHidden: boolean;
@@ -55,6 +58,7 @@ interface LibraryViewProps {
 export default function LibraryView({
   games,
   filteredGames,
+  activeGameId,
   searchQuery,
   storeFilter,
   includeHidden,
@@ -72,6 +76,23 @@ export default function LibraryView({
   const { t } = useTranslation();
   const [showManualModal, setShowManualModal] = useState(false);
   const [pendingDeleteGame, setPendingDeleteGame] = useState<GameRecord | null>(null);
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (stoppingId && activeGameId !== stoppingId) {
+      setStoppingId(null);
+    }
+  }, [activeGameId, stoppingId]);
+
+  async function handleStop(gameId: string) {
+    if (stoppingId) return;
+    setStoppingId(gameId);
+    try {
+      await stopGame(gameId);
+    } catch {
+      setStoppingId(null);
+    }
+  }
   const [manualName, setManualName] = useState("");
   const [manualExe, setManualExe] = useState("");
   const [manualError, setManualError] = useState<string | null>(null);
@@ -246,6 +267,12 @@ export default function LibraryView({
                   <span className="rounded bg-black/65 px-2 py-0.5 text-[10px] font-semibold text-zinc-100 backdrop-blur-xs">
                     {STORE_LABELS[game.source] ?? game.source}
                   </span>
+                  {activeGameId === game.id && (
+                    <span className="inline-flex items-center gap-1 rounded bg-emerald-500/90 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
+                      <span className="h-1.5 w-1.5 rounded-full bg-zinc-950 animate-pulse" />
+                      {t("library.playingBadge")}
+                    </span>
+                  )}
                   {!game.isInstalled && (
                     <span className="rounded bg-amber-500/85 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950">
                       {t("library.uninstalled")}
@@ -287,7 +314,18 @@ export default function LibraryView({
 
               {/* Restrained Control Footer (no screaming neon buttons at rest) */}
               <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 py-2.5">
-                {game.isInstalled ? (
+                {activeGameId === game.id ? (
+                  <button
+                    type="button"
+                    disabled={stoppingId === game.id}
+                    onClick={() => handleStop(game.id)}
+                    title={t("library.stop")}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-[var(--signal-danger)] transition-colors hover:border-transparent hover:bg-red-600 hover:text-white disabled:opacity-60"
+                  >
+                    <Square className="h-3 w-3" fill="currentColor" />
+                    {stoppingId === game.id ? t("library.stopping") : t("library.stop")}
+                  </button>
+                ) : game.isInstalled ? (
                   <button
                     type="button"
                     onClick={() => launchGame(game.id)}

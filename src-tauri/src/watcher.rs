@@ -1,7 +1,7 @@
 use crate::db::{Database, TrackableGame};
 use crate::hardware;
 use crate::overlay::{self, OverlayConfig, OverlayState};
-use crate::recorder::{BenchmarkCapture, SessionRecorder};
+use crate::recorder::{BenchmarkCapture, LosslessScalingMonitor, SessionRecorder};
 use crate::scanner;
 use crate::sensors::{SensorHub, SensorReading};
 use crate::sync;
@@ -41,10 +41,19 @@ pub struct ActiveSessionSnapshot {
     pub global_all_time_playtime_s: i64,
     pub presentmon_active: bool,
     pub live_fps: Option<f64>,
+    pub live_fps_avg: Option<f64>,
     pub live_fps_low1: Option<f64>,
     pub live_fps_low01: Option<f64>,
     pub live_frametime_ms: Option<f64>,
+    pub live_gpu_busy_ms: Option<f64>,
+    pub live_display_latency_ms: Option<f64>,
     pub live_graphics_api: Option<String>,
+    pub live_base_fps: Option<f64>,
+    pub live_framegen_tech: Option<String>,
+    pub lsfg_active: bool,
+    pub lsfg_output_fps: Option<f64>,
+    pub lsfg_multiplier: Option<f64>,
+    pub lsfg_resolution: Option<String>,
     pub benchmark_remaining_s: Option<i64>,
     pub live_sensors: SensorReading,
 }
@@ -131,6 +140,7 @@ struct RunningSession {
     active_benchmark: Option<BenchmarkCapture>,
     active_video: Option<VideoRecorder>,
     recorder: SessionRecorder,
+    lsfg: LosslessScalingMonitor,
 }
 
 #[cfg(windows)]
@@ -390,6 +400,7 @@ fn finalize_session(
     trigger_auto_sync: bool,
 ) {
     // Save any active benchmark capture if the game closes after >= 3s of recording
+    sess.lsfg.shutdown();
     let video_path = sess.active_video.take().and_then(|v| v.stop());
     if let Some(bench) = sess.active_benchmark.take() {
         if bench.elapsed_s >= 3 {
@@ -570,7 +581,9 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
 
                             let (fg_pid, fg_rect, fg_hwnd) = foreground_window_info();
                             let pid_set: HashSet<u32> = pids.iter().map(|(p, _)| *p).collect();
-                            let is_foreground = fg_pid.map(|p| pid_set.contains(&p)).unwrap_or(false);
+                            let is_foreground = fg_pid
+                                .map(|p| pid_set.contains(&p) || sess.lsfg.is_pid(p))
+                                .unwrap_or(false);
                             let game_rect = if is_foreground { fg_rect } else { None };
                             let game_hwnd = if is_foreground { fg_hwnd } else { None };
 
@@ -660,6 +673,10 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                             }
 
                             let (live_fps, live_frametime_ms) = sess.recorder.tick(&sensors, is_afk);
+                            let live_framegen_tech = sess.recorder.framegen_tech();
+                            let live_base_fps = sess.recorder.base_fps();
+                            let lsfg_snap = sess.lsfg.tick(sess.primary_pid, live_fps);
+                            sess.recorder.set_occluded_bypass(lsfg_snap.active);
 
                             // Handle Ctrl+Shift+B Benchmark Recorder toggle & capture ticks
                             if watcher_state.take_benchmark_toggle() {
@@ -730,11 +747,32 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                             }
 
                             if let Some(ref mut bench) = sess.active_benchmark {
+                                let (bench_fg_tech, bench_base_fps, bench_lsfg_res) =
+                                    if let Some(ref tech) = live_framegen_tech {
+                                        (Some(tech.clone()), live_base_fps, lsfg_snap.resolution.clone())
+                                    } else if lsfg_snap.active {
+                                        let label = match lsfg_snap.multiplier {
+                                            Some(m) => {
+                                                if (m - m.round()).abs() < 0.05 {
+                                                    format!("LSFG {}x", m.round() as u32)
+                                                } else {
+                                                    format!("LSFG {:.1}x", m)
+                                                }
+                                            }
+                                            None => "LSFG".to_string(),
+                                        };
+                                        (Some(label), None, lsfg_snap.resolution.clone())
+                                    } else {
+                                        (None, None, None)
+                                    };
                                 bench.push_tick(
                                     delta_s,
                                     sess.recorder.last_tick_frametimes(),
                                     live_fps,
                                     sess.recorder.graphics_api(),
+                                    bench_fg_tech,
+                                    bench_base_fps,
+                                    bench_lsfg_res,
                                     &sensors,
                                 );
                                 if bench.is_complete() {
@@ -791,10 +829,19 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     + sess.active_s,
                                 presentmon_active: sess.recorder.is_presentmon_active(),
                                 live_fps,
+                                live_fps_avg: sess.recorder.avg_fps(),
                                 live_fps_low1: sess.recorder.rolling_low1_fps(),
                                 live_fps_low01: sess.recorder.rolling_low01_fps(),
                                 live_frametime_ms,
+                                live_gpu_busy_ms: sess.recorder.gpu_busy_ms(),
+                                live_display_latency_ms: sess.recorder.display_latency_ms(),
                                 live_graphics_api: sess.recorder.graphics_api(),
+                                live_base_fps,
+                                live_framegen_tech,
+                                lsfg_active: lsfg_snap.active,
+                                lsfg_output_fps: lsfg_snap.output_fps,
+                                lsfg_multiplier: lsfg_snap.multiplier,
+                                lsfg_resolution: lsfg_snap.resolution,
                                 benchmark_remaining_s: sess
                                     .active_benchmark
                                     .as_ref()
@@ -922,10 +969,19 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     global_all_time_playtime_s: global_all_time_base_s,
                                     presentmon_active: pm_active,
                                     live_fps: None,
+                                    live_fps_avg: None,
                                     live_fps_low1: None,
                                     live_fps_low01: None,
                                     live_frametime_ms: None,
+                                    live_gpu_busy_ms: None,
+                                    live_display_latency_ms: None,
                                     live_graphics_api: None,
+                                    live_base_fps: None,
+                                    live_framegen_tech: None,
+                                    lsfg_active: false,
+                                    lsfg_output_fps: None,
+                                    lsfg_multiplier: None,
+                                    lsfg_resolution: None,
                                     benchmark_remaining_s: None,
                                     live_sensors: SensorReading::default(),
                                 };
@@ -976,6 +1032,7 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     active_benchmark: None,
                                     active_video: None,
                                     recorder,
+                                    lsfg: LosslessScalingMonitor::new(),
                                 });
                             }
                             Err(err) => {

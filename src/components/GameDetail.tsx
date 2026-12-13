@@ -9,6 +9,7 @@ import {
   Download,
   HardDrive,
   Play,
+  Square,
   Star,
 } from "lucide-react";
 import {
@@ -21,6 +22,7 @@ import {
   listGameSessions,
   SampleRecord,
   SessionRecord,
+  stopGame,
 } from "../lib/tauri";
 import GameCoverArt from "./GameCoverArt";
 
@@ -30,6 +32,7 @@ const SESSIONS_PAGE_SIZE = 10;
 interface GameDetailProps {
   game: GameRecord;
   isDark: boolean;
+  isRunning: boolean;
   onBack: () => void;
   onToggleFlag: (gameId: string, flag: "favorite" | "hidden" | "excluded") => void;
 }
@@ -47,7 +50,13 @@ function fmtNum(val: number | null | undefined, suffix = "", digits = 0): string
   return `${val.toFixed(digits)}${suffix}`;
 }
 
-export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameDetailProps) {
+export default function GameDetail({
+  game,
+  isDark,
+  isRunning,
+  onBack,
+  onToggleFlag,
+}: GameDetailProps) {
   const { t } = useTranslation();
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [historyPage, setHistoryPage] = useState(1);
@@ -55,6 +64,21 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
   const [samples, setSamples] = useState<SampleRecord[]>([]);
   const [loadingSamples, setLoadingSamples] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
+
+  useEffect(() => {
+    if (!isRunning) setStopping(false);
+  }, [isRunning]);
+
+  async function handleStop() {
+    if (stopping) return;
+    setStopping(true);
+    try {
+      await stopGame(game.id);
+    } catch {
+      setStopping(false);
+    }
+  }
 
   useEffect(() => {
     setHistoryPage(1);
@@ -170,15 +194,27 @@ export default function GameDetail({ game, isDark, onBack, onToggleFlag }: GameD
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {game.isInstalled && (
+          {isRunning ? (
             <button
               type="button"
-              onClick={() => launchGame(game.id)}
-              className="igt-btn-primary"
+              disabled={stopping}
+              onClick={handleStop}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-[var(--signal-danger)] transition-colors hover:border-transparent hover:bg-red-600 hover:text-white disabled:opacity-60"
             >
-              <Play className="h-3.5 w-3.5" fill="currentColor" />
-              {t("library.play")}
+              <Square className="h-3.5 w-3.5" fill="currentColor" />
+              {stopping ? t("library.stopping") : t("library.stop")}
             </button>
+          ) : (
+            game.isInstalled && (
+              <button
+                type="button"
+                onClick={() => launchGame(game.id)}
+                className="igt-btn-primary"
+              >
+                <Play className="h-3.5 w-3.5" fill="currentColor" />
+                {t("library.play")}
+              </button>
+            )
           )}
           <button
             type="button"

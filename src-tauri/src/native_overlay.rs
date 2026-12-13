@@ -13,10 +13,19 @@ pub struct OverlayFrame {
     pub hw: HardwareInfo,
     pub game_name: String,
     pub fps: Option<f64>,
+    pub fps_avg: Option<f64>,
     pub fps_low1: Option<f64>,
     pub fps_low01: Option<f64>,
     pub frametime_ms: Option<f64>,
+    pub gpu_busy_ms: Option<f64>,
+    pub display_latency_ms: Option<f64>,
     pub graphics_api: Option<String>,
+    pub base_fps: Option<f64>,
+    pub framegen_tech: Option<String>,
+    pub lsfg_active: bool,
+    pub lsfg_output_fps: Option<f64>,
+    pub lsfg_multiplier: Option<f64>,
+    pub lsfg_resolution: Option<String>,
     pub benchmark_remaining_s: Option<i64>,
     pub frametime_history: Vec<f64>,
     pub sensors: SensorReading,
@@ -1412,6 +1421,20 @@ mod win32_impl {
         }
     }
 
+    pub(super) fn format_net_speed(kb_s: f64) -> String {
+        let kb = kb_s.max(0.0);
+        if kb >= 1024.0 {
+            let mb = kb / 1024.0;
+            if mb >= 100.0 {
+                format!("{}MB/s", mb.round() as i64)
+            } else {
+                format!("{:.1}MB/s", mb)
+            }
+        } else {
+            format!("{}KB/s", kb.round() as i64)
+        }
+    }
+
     struct MetricEntry {
         key: &'static str,
         short_label: &'static str,
@@ -1526,7 +1549,11 @@ mod win32_impl {
         const AMBER_SOFT: (u8, u8, u8) = (251, 191, 36);// Power Watts
         const VIOLET: (u8, u8, u8) = (167, 139, 250);   // RAM channel
         const TEAL: (u8, u8, u8) = (45, 212, 191);      // DISK channel
+        const BLUE_NET: (u8, u8, u8) = (96, 165, 250);  // NET channel (#60a5fa)
+        const ROSE: (u8, u8, u8) = (244, 114, 182);     // LSFG channel (#f472b6)
+        const CYAN_FG: (u8, u8, u8) = (103, 232, 249);  // In-game FrameGen tech badge
         const EMERALD: (u8, u8, u8) = (52, 211, 153);   // Primary FPS hero signal
+        const EMERALD_SOFT: (u8, u8, u8) = (110, 231, 183); // Avg FPS signal
         const INK_PRIMARY: (u8, u8, u8) = (241, 245, 249);
         const INK_MUTED: (u8, u8, u8) = (148, 163, 184);
         const ORANGE: (u8, u8, u8) = (251, 146, 60);    // 0.1% Low & warm temp
@@ -1977,6 +2004,68 @@ mod win32_impl {
                         }
                     }
                 }
+                "network" => {
+                    if cfg.show_network && (cfg.show_net_down || cfg.show_net_up) {
+                        let net_entry = |key: &str| -> Option<MetricEntry> {
+                            match key {
+                                "down" if cfg.show_net_down => {
+                                    let val = s.net_down_kb_s.or(if frame.is_preview {
+                                        Some(1433.6)
+                                    } else {
+                                        None
+                                    })?;
+                                    Some(MetricEntry::single(
+                                        "down",
+                                        "DOWN",
+                                        span(format!("↓ {}", format_net_speed(val)), INK_PRIMARY),
+                                    ))
+                                }
+                                "up" if cfg.show_net_up => {
+                                    let val = s.net_up_kb_s.or(if frame.is_preview {
+                                        Some(240.0)
+                                    } else {
+                                        None
+                                    })?;
+                                    Some(MetricEntry::single(
+                                        "up",
+                                        "UP",
+                                        span(format!("↑ {}", format_net_speed(val)), INK_MUTED),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if is_vertical {
+                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
+                                .network
+                                .iter()
+                                .map(|r| r.iter().filter_map(|k| net_entry(k)).collect())
+                                .collect();
+                            push_vertical_subrows(
+                                &mut rows,
+                                "NET".to_string(),
+                                None,
+                                BLUE_NET,
+                                RowKind::Hardware,
+                                None,
+                                sub_rows,
+                                &mut take_bench_sep,
+                            );
+                        } else {
+                            let entries: Vec<MetricEntry> =
+                                orders.network.iter().filter_map(|k| net_entry(k)).collect();
+                            push_horizontal_row(
+                                &mut rows,
+                                "NET".to_string(),
+                                BLUE_NET,
+                                RowKind::Hardware,
+                                None,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                        }
+                    }
+                }
                 "fps" => {
                     if cfg.show_fps {
                         let fps_entry = |key: &str| -> Option<MetricEntry> {
@@ -1998,6 +2087,40 @@ mod win32_impl {
                                         solo_spans: None,
                                     })
                                 }
+                                "framegen" if cfg.show_fps_framegen => {
+                                    if let (Some(ref tech), Some(base), Some(out)) =
+                                        (&frame.framegen_tech, frame.base_fps, frame.fps)
+                                    {
+                                        let b = base.round() as i64;
+                                        let o = out.round() as i64;
+                                        Some(MetricEntry {
+                                            key: "framegen",
+                                            short_label: "FG",
+                                            spans: vec![
+                                                span_bold(tech.clone(), CYAN_FG),
+                                                span_bold(format!("{b}→{o}"), EMERALD),
+                                            ],
+                                            solo_spans: Some(vec![
+                                                span_bold(tech.clone(), CYAN_FG),
+                                                span_bold(format!("{b}→{o} FPS"), EMERALD),
+                                            ]),
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                "avg" if cfg.show_fps_avg => frame.fps_avg.map(|avg| {
+                                    let n = avg.round() as i64;
+                                    MetricEntry {
+                                        key: "avg",
+                                        short_label: "AVG",
+                                        spans: vec![span(format!("{n}(Avg)"), EMERALD_SOFT)],
+                                        solo_spans: Some(vec![span(
+                                            format!("{n} FPS"),
+                                            EMERALD_SOFT,
+                                        )]),
+                                    }
+                                }),
                                 "low1" if cfg.show_fps_low1 => frame.fps_low1.map(|low1| {
                                     let n = low1.round() as i64;
                                     MetricEntry {
@@ -2026,6 +2149,14 @@ mod win32_impl {
                                             "FRAMETIME",
                                             span(format!("{:.1}ms", ft), INK_MUTED),
                                         )
+                                    })
+                                }
+                                "latency" if cfg.show_fps_latency => {
+                                    frame.display_latency_ms.map(|lat| MetricEntry {
+                                        key: "latency",
+                                        short_label: "LATENCY",
+                                        spans: vec![span(format!("{:.1}ms(Lat)", lat), SKY)],
+                                        solo_spans: Some(vec![span(format!("{:.1}ms", lat), SKY)]),
                                     })
                                 }
                                 _ => None,
@@ -2070,6 +2201,149 @@ mod win32_impl {
                                 INK_PRIMARY,
                                 RowKind::FpsHero,
                                 live_dot,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                        }
+                    }
+                }
+                "bottleneck" => {
+                    if cfg.show_bottleneck
+                        && (cfg.show_bottleneck_busy || cfg.show_bottleneck_frametime)
+                    {
+                        let bn_entry = |key: &str| -> Option<MetricEntry> {
+                            match key {
+                                "busy" if cfg.show_bottleneck_busy => frame.gpu_busy_ms.map(|ms| {
+                                    MetricEntry {
+                                        key: "busy",
+                                        short_label: "G.BUSY",
+                                        spans: vec![span(format!("Busy {:.1}ms", ms), AMBER_SOFT)],
+                                        solo_spans: Some(vec![span(
+                                            format!("{:.1}ms", ms),
+                                            AMBER_SOFT,
+                                        )]),
+                                    }
+                                }),
+                                "frametime" if cfg.show_bottleneck_frametime => {
+                                    frame.frametime_ms.map(|ft| MetricEntry {
+                                        key: "frametime",
+                                        short_label: "FRAMETIME",
+                                        spans: vec![span(format!("FT {:.1}ms", ft), INK_PRIMARY)],
+                                        solo_spans: Some(vec![span(
+                                            format!("{:.1}ms", ft),
+                                            INK_PRIMARY,
+                                        )]),
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
+                        if is_vertical {
+                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
+                                .bottleneck
+                                .iter()
+                                .map(|r| r.iter().filter_map(|k| bn_entry(k)).collect())
+                                .collect();
+                            push_vertical_subrows(
+                                &mut rows,
+                                "BNECK".to_string(),
+                                None,
+                                ORANGE,
+                                RowKind::Hardware,
+                                None,
+                                sub_rows,
+                                &mut take_bench_sep,
+                            );
+                        } else {
+                            let entries: Vec<MetricEntry> =
+                                orders.bottleneck.iter().filter_map(|k| bn_entry(k)).collect();
+                            push_horizontal_row(
+                                &mut rows,
+                                "Bottleneck".to_string(),
+                                ORANGE,
+                                RowKind::Hardware,
+                                None,
+                                entries,
+                                &mut take_bench_sep,
+                            );
+                        }
+                    }
+                }
+                "lsfg" => {
+                    if cfg.show_lsfg
+                        && (frame.lsfg_active || frame.is_preview)
+                        && (cfg.show_lsfg_fps || cfg.show_lsfg_res)
+                    {
+                        let lsfg_entry = |key: &str| -> Option<MetricEntry> {
+                            match key {
+                                "fps" if cfg.show_lsfg_fps => {
+                                    let out = frame.lsfg_output_fps?;
+                                    let out_i = out.round() as i64;
+                                    let base_opt = if frame.is_preview {
+                                        Some(60.0)
+                                    } else {
+                                        frame.fps
+                                    };
+                                    let mult_str = frame.lsfg_multiplier.map(|m| {
+                                        if (m - m.round()).abs() < 0.05 {
+                                            format!("{}x", m.round() as i64)
+                                        } else {
+                                            format!("{:.1}x", m)
+                                        }
+                                    });
+                                    let mut sp = Vec::new();
+                                    let fps_str = match base_opt {
+                                        Some(b) => format!("{}→{} FPS", b.round() as i64, out_i),
+                                        None => format!("{} FPS", out_i),
+                                    };
+                                    sp.push(span_bold(fps_str, EMERALD));
+                                    if let Some(ms) = mult_str {
+                                        sp.push(span_bold(ms, ROSE));
+                                    }
+                                    Some(MetricEntry {
+                                        key: "fps",
+                                        short_label: "LS.FPS",
+                                        spans: sp,
+                                        solo_spans: None,
+                                    })
+                                }
+                                "res" if cfg.show_lsfg_res => {
+                                    frame.lsfg_resolution.as_ref().map(|res| {
+                                        MetricEntry::single(
+                                            "res",
+                                            "LS.RES",
+                                            span(res.clone(), INK_PRIMARY),
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
+                        if is_vertical {
+                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
+                                .lsfg
+                                .iter()
+                                .map(|r| r.iter().filter_map(|k| lsfg_entry(k)).collect())
+                                .collect();
+                            push_vertical_subrows(
+                                &mut rows,
+                                "LSFG".to_string(),
+                                Some("fps"),
+                                ROSE,
+                                RowKind::Hardware,
+                                None,
+                                sub_rows,
+                                &mut take_bench_sep,
+                            );
+                        } else {
+                            let entries: Vec<MetricEntry> =
+                                orders.lsfg.iter().filter_map(|k| lsfg_entry(k)).collect();
+                            push_horizontal_row(
+                                &mut rows,
+                                "LSFG".to_string(),
+                                ROSE,
+                                RowKind::Hardware,
+                                None,
                                 entries,
                                 &mut take_bench_sep,
                             );
@@ -3353,10 +3627,19 @@ mod tests {
             },
             game_name: "IGT Preview".to_string(),
             fps: Some(fps),
+            fps_avg: Some(88.0),
             fps_low1: Some(low1),
             fps_low01: Some(low01),
             frametime_ms: Some(ft),
+            gpu_busy_ms: Some(8.4),
+            display_latency_ms: Some(18.2),
             graphics_api: Some("D3D12".to_string()),
+            base_fps: Some((fps * 0.5).round()),
+            framegen_tech: Some("DLSS".to_string()),
+            lsfg_active: true,
+            lsfg_output_fps: Some(120.0),
+            lsfg_multiplier: Some(2.0),
+            lsfg_resolution: Some("720p→1080p".to_string()),
             benchmark_remaining_s: None,
             frametime_history: hist,
             sensors: SensorReading {
@@ -3378,6 +3661,8 @@ mod tests {
                 disk_write_mb_s: Some(10.9),
                 disk_active_pct: Some(29.0),
                 disk_response_ms: Some(12.0),
+                net_down_kb_s: Some(1433.6),
+                net_up_kb_s: Some(240.0),
             },
             today_s: 3600 + 18 * 60 + 24,
             all_time_s: 42 * 3600 + 18 * 60,
@@ -3391,7 +3676,19 @@ mod tests {
         let fps_row = rows.iter().find(|r| r.kind == win32_impl::RowKind::FpsHero).unwrap();
         assert!(!fps_row.separator_before);
         assert!(fps_row.dot_rgb.is_some());
+        assert!(fps_row.spans.iter().any(|s| s.text == "DLSS"));
+        assert!(fps_row.spans.iter().any(|s| s.text.contains('→')));
+        assert!(rows.iter().any(|r| r.label == "LSFG"));
         assert_eq!(rows.last().unwrap().kind, win32_impl::RowKind::FrametimeGraph);
+
+        // In real gameplay when Lossless Scaling is NOT active, the LSFG row must stay hidden
+        let mut non_lsfg = frame.clone();
+        non_lsfg.is_preview = false;
+        non_lsfg.lsfg_active = false;
+        non_lsfg.framegen_tech = None;
+        non_lsfg.base_fps = None;
+        let non_lsfg_rows = win32_impl::build_rows(&non_lsfg);
+        assert!(!non_lsfg_rows.iter().any(|r| r.label == "LSFG"));
 
         // Custom row_order puts FPS and FrametimeGraph at the top
         let mut custom_frame = frame.clone();

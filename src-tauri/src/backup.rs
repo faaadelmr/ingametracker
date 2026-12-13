@@ -227,6 +227,9 @@ mod tests {
             vram_max_mb: Some(4371.0),
             game_ram_max_mb: Some(3200.0),
             sys_ram_max_mb: Some(15800.0),
+            framegen_tech: Some("DLSS".into()),
+            base_fps_avg: Some(44.2),
+            lsfg_resolution: None,
             samples_json: Some("[{\"t\":1,\"fps\":88.4}]".into()),
             video_path: None,
         })

@@ -671,6 +671,7 @@ export default function App() {
           <GameDetail
             game={games.find((g) => g.id === selectedGameId)!}
             isDark={isDark}
+            isRunning={activeSession?.gameId === selectedGameId}
             onBack={() => setSelectedGameId(null)}
             onToggleFlag={handleToggleFlag}
           />
@@ -1248,6 +1249,7 @@ export default function App() {
           <LibraryView
             games={games}
             filteredGames={filteredGames}
+            activeGameId={activeSession?.gameId ?? null}
             searchQuery={searchQuery}
             storeFilter={storeFilter}
             includeHidden={includeHidden}
@@ -1447,6 +1449,7 @@ export default function App() {
             <OverlaySettingsPanel
               perms={perms}
               liveSensors={liveSensors}
+              activeSession={activeSession}
               onPermsChange={(next) => {
                 setPerms(next);
                 setTimeout(() => {

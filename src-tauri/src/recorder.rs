@@ -34,6 +34,7 @@ fn find_presentmon() -> Option<std::path::PathBuf> {
     for name in [
         "PresentMon.exe",
         "PresentMon-x86_64-pc-windows-msvc.exe",
+        "PresentMon-2.6.1-x64.exe",
         "PresentMon-2.6.0-x64.exe",
         "PresentMon-2.3.0-x64.exe",
     ] {
@@ -44,13 +45,262 @@ fn find_presentmon() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Per-tick drained frame data from PresentMon stdout CSV.
+#[derive(Debug, Default)]
+struct PresentMonTickDrain {
+    frametimes_ms: Vec<f64>,
+    app_frames: u32,
+    gen_frames: u32,
+    fg_hint: Option<&'static str>,
+    gpu_busy_sum_ms: f64,
+    gpu_busy_count: u32,
+    display_latency_sum_ms: f64,
+    display_latency_count: u32,
+}
+
 /// Manages a running Intel PresentMon CLI process for a specific PID,
-/// parsing frametimes (`msBetweenPresents` / `FrameTime`) and graphics API (`Runtime`) from stdout CSV.
+/// parsing frametimes (`FrameTime` / `msBetweenPresents`), graphics API (`Runtime`),
+/// and frame generation classification (`FrameType`) from stdout CSV.
 struct PresentMonHandle {
     child: Child,
-    bucket_frametimes_ms: Arc<Mutex<Vec<f64>>>,
+    exe_path: std::path::PathBuf,
+    session_name: String,
+    bucket: Arc<Mutex<PresentMonTickDrain>>,
     graphics_api: Arc<Mutex<Option<String>>>,
     alive: Arc<AtomicBool>,
+}
+
+/// Classifies a PresentMon 2.x `FrameType` CSV value.
+/// Returns `(is_generated, optional_vendor_tech_label)`.
+pub(crate) fn classify_frame_type(raw: &str) -> (bool, Option<&'static str>) {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("application")
+        || t.eq_ignore_ascii_case("unspecified")
+        || t.eq_ignore_ascii_case("notset")
+        || t.eq_ignore_ascii_case("not set")
+        || t.eq_ignore_ascii_case("unknown")
+        || t.eq_ignore_ascii_case("repeated")
+        || t.eq_ignore_ascii_case("na")
+        || t.eq_ignore_ascii_case("n/a")
+    {
+        return (false, None);
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.contains("dlss") || lower.contains("nvidia") {
+        (true, Some("DLSS"))
+    } else if lower.contains("afmf") {
+        (true, Some("AFMF"))
+    } else if lower.contains("fsr") || lower.contains("amd") {
+        (true, Some("FSR"))
+    } else if lower.contains("xess") || lower.contains("xefg") || lower.contains("intel") {
+        (true, Some("XeSS"))
+    } else {
+        (true, None)
+    }
+}
+
+/// Read-only DLL inspection (zero injection) to identify which in-game Frame Generation
+/// SDK is loaded in `pid`. Only used as a vendor label once PresentMon confirms
+/// `Generated` frames are actively being presented.
+#[cfg(windows)]
+fn detect_framegen_dll_from_pid(pid: u32) -> Option<&'static str> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid).ok()?;
+        let mut entry = MODULEENTRY32W {
+            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+
+        let mut has_dlss_fg = false;
+        let mut has_xess_fg = false;
+        let mut has_fsr_fg = false;
+
+        if Module32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szModule
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szModule.len());
+                let name = String::from_utf16_lossy(&entry.szModule[..len]).to_ascii_lowercase();
+                if name.contains("nvngx_dlssg") || name.contains("dlssg") {
+                    has_dlss_fg = true;
+                } else if name.contains("libxess_fg") || name.contains("xess_fg") || name.contains("xefg") {
+                    has_xess_fg = true;
+                } else if name.contains("framegeneration")
+                    || name.contains("frameinterpolation")
+                    || name.contains("ffx_fsr3")
+                    || name.contains("amd_fidelityfx_dx12")
+                    || name.contains("amd_fidelityfx_vk")
+                {
+                    has_fsr_fg = true;
+                }
+                if Module32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        if has_dlss_fg {
+            Some("DLSS")
+        } else if has_xess_fg {
+            Some("XeSS")
+        } else if has_fsr_fg {
+            Some("FSR")
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_framegen_dll_from_pid(_pid: u32) -> Option<&'static str> {
+    None
+}
+
+/// Finds the first running PID whose executable name matches `target_exe` (case-insensitive).
+#[cfg(windows)]
+fn find_process_pid_by_name(target_exe: &str) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case(target_exe) {
+                    found = Some(entry.th32ProcessID);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn find_process_pid_by_name(_target_exe: &str) -> Option<u32> {
+    None
+}
+
+/// Returns the client area dimensions `(width, height)` of the largest visible window belonging to `pid`.
+#[cfg(windows)]
+fn get_largest_window_client_size_for_pid(pid: u32) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    use windows::core::BOOL;
+
+    struct Ctx {
+        target_pid: u32,
+        best_area: u64,
+        best_size: Option<(u32, u32)>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        if win_pid == ctx.target_pid && IsWindowVisible(hwnd).as_bool() {
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                let w = (rc.right - rc.left).max(0) as u32;
+                let h = (rc.bottom - rc.top).max(0) as u32;
+                if w >= 320 && h >= 200 {
+                    let area = u64::from(w) * u64::from(h);
+                    if area > ctx.best_area {
+                        ctx.best_area = area;
+                        ctx.best_size = Some((w, h));
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        target_pid: pid,
+        best_area: 0,
+        best_size: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.best_size
+}
+
+#[cfg(not(windows))]
+fn get_largest_window_client_size_for_pid(_pid: u32) -> Option<(u32, u32)> {
+    None
+}
+
+#[cfg(windows)]
+fn get_primary_screen_size() -> Option<(u32, u32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN);
+        let h = GetSystemMetrics(SM_CYSCREEN);
+        if w > 0 && h > 0 {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn get_primary_screen_size() -> Option<(u32, u32)> {
+    None
+}
+
+/// Formats a resolution as a compact label (e.g. `1280x720` -> `"720p"`, `3440x1440` -> `"3440x1440"`).
+pub(crate) fn format_resolution_short(w: u32, h: u32) -> String {
+    match (w, h) {
+        (1280, 720) => "720p".to_string(),
+        (1600, 900) => "900p".to_string(),
+        (1920, 1080) => "1080p".to_string(),
+        (2560, 1440) => "1440p".to_string(),
+        (3840, 2160) => "4K".to_string(),
+        _ => format!("{}x{}", w, h),
+    }
+}
+
+/// Formats a Lossless Scaling before -> after resolution transition (e.g. `"720p→1080p"` or `"1080p"`).
+pub(crate) fn format_resolution_transition(before: (u32, u32), after: (u32, u32)) -> String {
+    let b = format_resolution_short(before.0, before.1);
+    let a = format_resolution_short(after.0, after.1);
+    if before == after {
+        a
+    } else {
+        format!("{}→{}", b, a)
+    }
 }
 
 fn normalize_runtime_api(raw: &str) -> Option<String> {
@@ -328,18 +578,46 @@ fn detect_graphics_api_from_exe_file(exe_path: &str) -> Option<String> {
 }
 
 impl PresentMonHandle {
-    fn try_spawn_pid(pid: u32) -> Option<Self> {
-        Self::try_spawn_target("--process_id", &pid.to_string(), true)
+    fn try_spawn_pid(pid: u32, no_display_track: bool) -> Option<Self> {
+        Self::try_spawn_target(
+            "--process_id",
+            &pid.to_string(),
+            true,
+            "IGT_PresentMon",
+            no_display_track,
+        )
     }
 
-    fn try_spawn_name(exe_name: &str) -> Option<Self> {
-        Self::try_spawn_target("--process_name", exe_name, false)
+    fn try_spawn_pid_with_session(
+        pid: u32,
+        session_name: &str,
+        no_display_track: bool,
+    ) -> Option<Self> {
+        Self::try_spawn_target(
+            "--process_id",
+            &pid.to_string(),
+            true,
+            session_name,
+            no_display_track,
+        )
+    }
+
+    fn try_spawn_name(exe_name: &str, no_display_track: bool) -> Option<Self> {
+        Self::try_spawn_target(
+            "--process_name",
+            exe_name,
+            false,
+            "IGT_PresentMon",
+            no_display_track,
+        )
     }
 
     fn try_spawn_target(
         target_flag: &str,
         target_value: &str,
         terminate_on_proc_exit: bool,
+        session_name: &str,
+        no_display_track: bool,
     ) -> Option<Self> {
         let exe = find_presentmon()?;
 
@@ -350,7 +628,7 @@ impl PresentMonHandle {
             let _ = Command::new(&exe)
                 .args([
                     "--session_name",
-                    "IGT_PresentMon",
+                    session_name,
                     "--terminate_existing_session",
                 ])
                 .creation_flags(0x0800_0000)
@@ -369,15 +647,29 @@ impl PresentMonHandle {
         #[cfg(not(windows))]
         let mut cmd = Command::new(&exe);
 
+        // Normally pass `--v2_metrics --track_frame_type` so PresentMon 2.6.0 emits `FrameType`
+        // (Application vs Generated). When `no_display_track` is true (e.g. Lossless Scaling is
+        // covering the game window so DWM occludes display scanout), use `--v1_metrics
+        // --no_track_display --no_track_gpu --no_track_input` so every Present() is reported
+        // immediately without stalling on display completion.
         let mut args = vec![
             target_flag,
             target_value,
             "--output_stdout",
             "--no_console_stats",
-            "--v1_metrics",
             "--session_name",
-            "IGT_PresentMon",
+            session_name,
         ];
+        if no_display_track {
+            args.extend([
+                "--v1_metrics",
+                "--no_track_display",
+                "--no_track_gpu",
+                "--no_track_input",
+            ]);
+        } else {
+            args.extend(["--v2_metrics", "--track_frame_type"]);
+        }
         if terminate_on_proc_exit {
             args.push("--terminate_on_proc_exit");
         }
@@ -390,21 +682,32 @@ impl PresentMonHandle {
             .ok()?;
 
         let stdout = child.stdout.take()?;
+        let log_tag = session_name.to_string();
         if let Some(stderr) = child.stderr.take() {
+            let tag = log_tag.clone();
             let _ = std::thread::Builder::new()
-                .name("igt-presentmon-stderr".to_string())
+                .name(format!("igt-pm-err-{}", tag))
                 .spawn(move || {
                     let reader = BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
-                            log::warn!("[PresentMon] {}", trimmed);
+                            log::warn!("[{}] {}", tag, trimmed);
                         }
                     }
                 });
         }
 
-        let bucket = Arc::new(Mutex::new(Vec::<f64>::with_capacity(256)));
+        let bucket = Arc::new(Mutex::new(PresentMonTickDrain {
+            frametimes_ms: Vec::with_capacity(256),
+            app_frames: 0,
+            gen_frames: 0,
+            fg_hint: None,
+            gpu_busy_sum_ms: 0.0,
+            gpu_busy_count: 0,
+            display_latency_sum_ms: 0.0,
+            display_latency_count: 0,
+        }));
         let bucket_clone = Arc::clone(&bucket);
         let graphics_api: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let api_clone = Arc::clone(&graphics_api);
@@ -412,11 +715,14 @@ impl PresentMonHandle {
         let alive_clone = Arc::clone(&alive);
 
         std::thread::Builder::new()
-            .name("igt-presentmon-reader".to_string())
+            .name(format!("igt-pm-read-{}", log_tag))
             .spawn(move || {
                 let reader = BufReader::new(stdout);
                 let mut ms_col: Option<usize> = None;
                 let mut runtime_col: Option<usize> = None;
+                let mut frame_type_col: Option<usize> = None;
+                let mut gpu_busy_col: Option<usize> = None;
+                let mut display_latency_col: Option<usize> = None;
 
                 for line in reader.lines().map_while(Result::ok) {
                     let trimmed = line.trim().trim_start_matches('\u{feff}');
@@ -424,21 +730,42 @@ impl PresentMonHandle {
                         continue;
                     }
                     if ms_col.is_none() {
-                        // Support PresentMon 1.x (`MsBetweenPresents`) and 2.x (`FrameTime`) + `Runtime`
+                        // Support PresentMon 2.x (`FrameTime`, `FrameType`, `PresentRuntime`, `GPUBusy`, `DisplayLatency`) and 1.x (`MsBetweenPresents`)
                         for (idx, col) in trimmed.split(',').enumerate() {
                             let c = col.trim();
                             if ms_col.is_none()
-                                && (c.eq_ignore_ascii_case("msbetweenpresents")
-                                    || c.eq_ignore_ascii_case("frametime"))
+                                && (c.eq_ignore_ascii_case("frametime")
+                                    || c.eq_ignore_ascii_case("msbetweenpresents"))
                             {
                                 ms_col = Some(idx);
                                 log::info!(
-                                    "[PresentMon] Found frametime column '{}' at index {}",
+                                    "[{}] Found frametime column '{}' at index {}",
+                                    log_tag,
                                     c,
                                     idx
                                 );
-                            } else if runtime_col.is_none() && c.eq_ignore_ascii_case("runtime") {
+                            } else if runtime_col.is_none()
+                                && (c.eq_ignore_ascii_case("runtime")
+                                    || c.eq_ignore_ascii_case("presentruntime"))
+                            {
                                 runtime_col = Some(idx);
+                            } else if frame_type_col.is_none()
+                                && (c.eq_ignore_ascii_case("frametype")
+                                    || c.eq_ignore_ascii_case("frame type"))
+                            {
+                                frame_type_col = Some(idx);
+                                log::info!(
+                                    "[{}] Found FrameType column '{}' at index {}",
+                                    log_tag,
+                                    c,
+                                    idx
+                                );
+                            } else if gpu_busy_col.is_none() && c.eq_ignore_ascii_case("gpubusy") {
+                                gpu_busy_col = Some(idx);
+                            } else if display_latency_col.is_none()
+                                && c.eq_ignore_ascii_case("displaylatency")
+                            {
+                                display_latency_col = Some(idx);
                             }
                         }
                         continue;
@@ -460,8 +787,38 @@ impl PresentMonHandle {
                         if let Some(val_str) = cols.get(col_idx) {
                             if let Ok(ft_ms) = val_str.trim().parse::<f64>() {
                                 if ft_ms > 0.1 && ft_ms < 5000.0 {
+                                    let (is_gen, hint) = frame_type_col
+                                        .and_then(|fi| cols.get(fi))
+                                        .map(|raw| classify_frame_type(raw))
+                                        .unwrap_or((false, None));
+                                    let gpu_busy = gpu_busy_col
+                                        .and_then(|gi| cols.get(gi))
+                                        .and_then(|v| v.trim().parse::<f64>().ok())
+                                        .filter(|&v| v > 0.0 && v < 5000.0);
+                                    let disp_lat = display_latency_col
+                                        .and_then(|di| cols.get(di))
+                                        .and_then(|v| v.trim().parse::<f64>().ok())
+                                        .filter(|&v| v > 0.0 && v < 5000.0);
                                     if let Ok(mut guard) = bucket_clone.lock() {
-                                        guard.push(ft_ms);
+                                        guard.frametimes_ms.push(ft_ms);
+                                        if is_gen {
+                                            guard.gen_frames = guard.gen_frames.saturating_add(1);
+                                            if guard.fg_hint.is_none() && hint.is_some() {
+                                                guard.fg_hint = hint;
+                                            }
+                                        } else {
+                                            guard.app_frames = guard.app_frames.saturating_add(1);
+                                        }
+                                        if let Some(gb) = gpu_busy {
+                                            guard.gpu_busy_sum_ms += gb;
+                                            guard.gpu_busy_count =
+                                                guard.gpu_busy_count.saturating_add(1);
+                                        }
+                                        if let Some(dl) = disp_lat {
+                                            guard.display_latency_sum_ms += dl;
+                                            guard.display_latency_count =
+                                                guard.display_latency_count.saturating_add(1);
+                                        }
                                     }
                                 }
                             }
@@ -474,7 +831,9 @@ impl PresentMonHandle {
 
         Some(Self {
             child,
-            bucket_frametimes_ms: bucket,
+            exe_path: exe,
+            session_name: session_name.to_string(),
+            bucket,
             graphics_api,
             alive,
         })
@@ -488,16 +847,33 @@ impl PresentMonHandle {
         self.graphics_api.lock().ok().and_then(|g| g.clone())
     }
 
-    fn drain_frametimes(&self) -> Vec<f64> {
-        self.bucket_frametimes_ms
+    fn drain_tick(&self) -> PresentMonTickDrain {
+        self.bucket
             .lock()
-            .map(|mut v| std::mem::take(&mut *v))
+            .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
     }
 }
 
 impl Drop for PresentMonHandle {
     fn drop(&mut self) {
+        // Explicitly stop the Windows kernel ETW session before killing the child process.
+        // Calling TerminateProcess alone leaves zombie DxgKrnl ETW sessions running in the kernel,
+        // which can exhaust Windows' DxgKrnl ETW consumer limit and cause 0 FPS / lost ETW events.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new(&self.exe_path)
+                .args([
+                    "--session_name",
+                    &self.session_name,
+                    "--terminate_existing_session",
+                ])
+                .creation_flags(0x0800_0000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -511,6 +887,14 @@ pub struct SessionRecorder {
     exe_path: Option<String>,
     detected_api: Option<String>,
     api_probed: bool,
+    detected_fg_dll: Option<&'static str>,
+    fg_dll_probed: bool,
+    active_framegen_tech: Option<String>,
+    last_base_fps: Option<f64>,
+    last_gpu_busy_ms: Option<f64>,
+    last_display_latency_ms: Option<f64>,
+    fg_grace_ticks: u8,
+    occluded_bypass_mode: bool,
     presentmon: Option<PresentMonHandle>,
     ticks_without_frames: u32,
     consecutive_empty_ticks: u32,
@@ -557,7 +941,7 @@ impl SessionRecorder {
         exe_name: Option<String>,
         exe_path: Option<String>,
     ) -> Self {
-        let presentmon = PresentMonHandle::try_spawn_pid(pid);
+        let presentmon = PresentMonHandle::try_spawn_pid(pid, false);
         if presentmon.is_some() {
             log::info!("PresentMon attached to PID {}", pid);
         } else {
@@ -581,6 +965,14 @@ impl SessionRecorder {
             exe_path,
             detected_api: None,
             api_probed: false,
+            detected_fg_dll: None,
+            fg_dll_probed: false,
+            active_framegen_tech: None,
+            last_base_fps: None,
+            last_gpu_busy_ms: None,
+            last_display_latency_ms: None,
+            fg_grace_ticks: 0,
+            occluded_bypass_mode: false,
             presentmon,
             ticks_without_frames: 0,
             consecutive_empty_ticks: 0,
@@ -691,12 +1083,47 @@ impl SessionRecorder {
         self.used_name_fallback = false;
         self.api_probed = false;
         self.detected_api = None;
+        self.fg_dll_probed = false;
+        self.detected_fg_dll = None;
+        self.active_framegen_tech = None;
+        self.last_base_fps = None;
+        self.last_gpu_busy_ms = None;
+        self.last_display_latency_ms = None;
+        self.fg_grace_ticks = 0;
         self.recent_frametimes_ms.clear();
         self.recent_frametime_sum_ms = 0.0;
-        self.presentmon = PresentMonHandle::try_spawn_pid(new_pid);
+        self.presentmon = PresentMonHandle::try_spawn_pid(new_pid, self.occluded_bypass_mode);
         if self.presentmon.is_some() {
             log::info!("PresentMon attached to PID {}", new_pid);
         }
+    }
+
+    /// Switches the game's PresentMon session between v2 (`--track_frame_type`) and
+    /// `--no_track_display` mode when an external fullscreen scaler (Lossless Scaling) covers
+    /// the game window and would otherwise stall DWM display-completion tracking.
+    pub fn set_occluded_bypass(&mut self, bypass: bool) {
+        if self.occluded_bypass_mode == bypass {
+            return;
+        }
+        self.occluded_bypass_mode = bypass;
+        log::info!(
+            "Switching game PresentMon (PID {}) to {} mode",
+            self.pid,
+            if bypass {
+                "no_track_display (LSFG active)"
+            } else {
+                "v2_metrics (standard)"
+            }
+        );
+        self.presentmon = None;
+        self.presentmon = if self.used_name_fallback {
+            self.exe_name
+                .as_deref()
+                .and_then(|n| PresentMonHandle::try_spawn_name(n, bypass))
+                .or_else(|| PresentMonHandle::try_spawn_pid(self.pid, bypass))
+        } else {
+            PresentMonHandle::try_spawn_pid(self.pid, bypass)
+        };
     }
 
     pub fn graphics_api(&self) -> Option<String> {
@@ -706,6 +1133,36 @@ impl SessionRecorder {
             Some(_) => pm_api,
             None => self.detected_api.clone(),
         }
+    }
+
+    /// Active in-game Frame Generation technology label (`DLSS`, `FSR`, `XeSS`, `AFMF`, or `FG`),
+    /// only `Some` when PresentMon is actively observing generated frames.
+    pub fn framegen_tech(&self) -> Option<String> {
+        self.active_framegen_tech.clone()
+    }
+
+    /// Native (pre-FrameGen) FPS when in-game Frame Generation is actively generating frames.
+    pub fn base_fps(&self) -> Option<f64> {
+        self.last_base_fps
+    }
+
+    /// Running session-wide average FPS computed from exact total frametime sum.
+    pub fn avg_fps(&self) -> Option<f64> {
+        if self.total_frames_seen > 0 && self.total_frametime_sum_ms > 0.0 {
+            Some(1000.0 * (self.total_frames_seen as f64) / self.total_frametime_sum_ms)
+        } else {
+            None
+        }
+    }
+
+    /// Average GPU Busy duration (ms) from PresentMon v2 for the last tick.
+    pub fn gpu_busy_ms(&self) -> Option<f64> {
+        self.last_gpu_busy_ms
+    }
+
+    /// Average Display Latency (ms) from PresentMon v2 for the last tick.
+    pub fn display_latency_ms(&self) -> Option<f64> {
+        self.last_display_latency_ms
     }
 
     /// Fast RTSS-style rolling 1% low FPS computed over the most recent 2 seconds of frames.
@@ -748,11 +1205,12 @@ impl SessionRecorder {
 
     /// Record one sample tick (called every ~1s). Returns `(fps, frametime_ms)`.
     pub fn tick(&mut self, sensors: &SensorReading, is_afk: bool) -> (Option<f64>, Option<f64>) {
-        let frametimes = self
+        let drain = self
             .presentmon
             .as_ref()
-            .map(|pm| pm.drain_frametimes())
+            .map(|pm| pm.drain_tick())
             .unwrap_or_default();
+        let frametimes = drain.frametimes_ms;
         self.last_tick_fts = frametimes.clone();
 
         // Probe loaded graphics DLLs once when PresentMon reports generic DXGI (e.g. mid-game attach)
@@ -777,11 +1235,57 @@ impl SessionRecorder {
         let (fps, frametime_ms) = if !frametimes.is_empty() {
             self.ticks_without_frames = 0;
             self.consecutive_empty_ticks = 0;
-            let avg_ft: f64 = frametimes.iter().sum::<f64>() / (frametimes.len() as f64);
+            self.last_gpu_busy_ms = if drain.gpu_busy_count > 0 {
+                Some(drain.gpu_busy_sum_ms / f64::from(drain.gpu_busy_count))
+            } else {
+                None
+            };
+            self.last_display_latency_ms = if drain.display_latency_count > 0 {
+                Some(drain.display_latency_sum_ms / f64::from(drain.display_latency_count))
+            } else {
+                None
+            };
+            let total_ft: f64 = frametimes.iter().sum();
+            let avg_ft: f64 = total_ft / (frametimes.len() as f64);
             let fps_val = if avg_ft > 0.0 { 1000.0 / avg_ft } else { 0.0 };
+
+            // In-game Frame Generation detection: ONLY activate when PresentMon actually observes
+            // generated frames so loaded-but-disabled DLSS/FSR DLLs never cause false positives.
+            if drain.gen_frames > 0 && drain.app_frames > 0 && total_ft > 0.0 {
+                if !self.fg_dll_probed {
+                    self.fg_dll_probed = true;
+                    self.detected_fg_dll = detect_framegen_dll_from_pid(self.pid);
+                }
+                let label = drain
+                    .fg_hint
+                    .or(self.detected_fg_dll)
+                    .unwrap_or("FG");
+                self.active_framegen_tech = Some(label.to_string());
+                self.last_base_fps = Some(1000.0 * f64::from(drain.app_frames) / total_ft);
+                self.fg_grace_ticks = 2;
+            } else if self.fg_grace_ticks > 0 {
+                self.fg_grace_ticks -= 1;
+                if self.fg_grace_ticks == 0 {
+                    self.active_framegen_tech = None;
+                    self.last_base_fps = None;
+                }
+            } else {
+                self.active_framegen_tech = None;
+                self.last_base_fps = None;
+            }
+
             (Some(fps_val), Some(avg_ft))
         } else {
             self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
+            self.last_gpu_busy_ms = None;
+            self.last_display_latency_ms = None;
+            if self.fg_grace_ticks > 0 {
+                self.fg_grace_ticks -= 1;
+                if self.fg_grace_ticks == 0 {
+                    self.active_framegen_tech = None;
+                    self.last_base_fps = None;
+                }
+            }
             // If --process_id yielded 0 frames after 4s (e.g. multi-process engine/Chromium GPU child),
             // automatically switch PresentMon to --process_name so FPS is captured across sibling processes.
             if self.total_frames_seen == 0 && !self.used_name_fallback && self.presentmon.is_some()
@@ -795,7 +1299,8 @@ impl SessionRecorder {
                             name
                         );
                         self.presentmon = None;
-                        self.presentmon = PresentMonHandle::try_spawn_name(name);
+                        self.presentmon =
+                            PresentMonHandle::try_spawn_name(name, self.occluded_bypass_mode);
                     }
                 }
             }
@@ -919,6 +1424,152 @@ impl SessionRecorder {
     }
 }
 
+/// Snapshot of live Lossless Scaling (LSFG) telemetry.
+/// Only active when `LosslessScaling.exe` is running AND actively presenting scaled/generated frames.
+#[derive(Debug, Clone, Default)]
+pub struct LsfgSnapshot {
+    pub active: bool,
+    pub output_fps: Option<f64>,
+    pub multiplier: Option<f64>,
+    pub resolution: Option<String>,
+}
+
+/// Separate, zero-overhead-when-absent monitor for `LosslessScaling.exe`.
+/// Spawns its own PresentMon ETW session (`IGT_PresentMon_LSFG`) lazily ONLY while
+/// `LosslessScaling.exe` is detected running, and reads before/after window client rects
+/// safely via Win32 `GetClientRect` (no DLL injection).
+pub struct LosslessScalingMonitor {
+    pid: Option<u32>,
+    presentmon: Option<PresentMonHandle>,
+    empty_ticks: u8,
+    probe_tick_counter: u8,
+    last_snapshot: LsfgSnapshot,
+}
+
+impl Default for LosslessScalingMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LosslessScalingMonitor {
+    pub fn new() -> Self {
+        Self {
+            pid: None,
+            presentmon: None,
+            empty_ticks: 0,
+            probe_tick_counter: 0,
+            last_snapshot: LsfgSnapshot::default(),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.presentmon = None;
+        self.pid = None;
+        self.empty_ticks = 0;
+        self.last_snapshot = LsfgSnapshot::default();
+    }
+
+    pub fn is_pid(&self, pid: u32) -> bool {
+        self.pid == Some(pid)
+    }
+
+    /// Polls `LosslessScaling.exe` once per second during an active game session.
+    /// When `LosslessScaling.exe` is not running, checks only every 2 ticks and keeps 0 sidecar overhead.
+    pub fn tick(&mut self, game_pid: u32, game_base_fps: Option<f64>) -> LsfgSnapshot {
+        // When not attached, only scan the process table every 2s to keep CPU overhead near zero.
+        if self.pid.is_none() {
+            self.probe_tick_counter = self.probe_tick_counter.wrapping_add(1);
+            if self.probe_tick_counter.is_multiple_of(2) {
+                return LsfgSnapshot::default();
+            }
+        }
+
+        let Some(ls_pid) = find_process_pid_by_name("LosslessScaling.exe") else {
+            if self.pid.is_some() || self.presentmon.is_some() {
+                log::info!("LosslessScaling.exe exited; stopping LSFG PresentMon session");
+                self.shutdown();
+            }
+            return LsfgSnapshot::default();
+        };
+
+        // Attach (or re-attach) PresentMon to LosslessScaling.exe using a dedicated ETW session
+        let needs_spawn = self.pid != Some(ls_pid)
+            || self
+                .presentmon
+                .as_ref()
+                .map(|p| !p.is_alive())
+                .unwrap_or(true);
+        if needs_spawn {
+            self.presentmon = None;
+            self.pid = Some(ls_pid);
+            self.empty_ticks = 0;
+            self.presentmon = PresentMonHandle::try_spawn_pid_with_session(
+                ls_pid,
+                "IGT_PresentMon_LSFG",
+                true,
+            );
+            if self.presentmon.is_some() {
+                log::info!(
+                    "LosslessScaling.exe detected (PID {}); attached IGT_PresentMon_LSFG",
+                    ls_pid
+                );
+            }
+        }
+
+        let drain = self
+            .presentmon
+            .as_ref()
+            .map(|pm| pm.drain_tick())
+            .unwrap_or_default();
+
+        // Require continuous presentation (>= 10 frames/sec) so an idle Lossless Scaling settings UI
+        // doesn't falsely trigger the in-game LSFG HUD row.
+        if drain.frametimes_ms.len() >= 10 {
+            let total_ft: f64 = drain.frametimes_ms.iter().sum();
+            let avg_ft = total_ft / (drain.frametimes_ms.len() as f64);
+            let out_fps = if avg_ft > 0.0 { 1000.0 / avg_ft } else { 0.0 };
+
+            if out_fps >= 15.0 {
+                self.empty_ticks = 0;
+                let multiplier = game_base_fps.and_then(|base| {
+                    if base >= 5.0 && out_fps > base * 1.15 {
+                        let m = ((out_fps / base) * 10.0).round() / 10.0;
+                        Some(m.clamp(1.0, 20.0))
+                    } else {
+                        None
+                    }
+                });
+
+                let game_size = get_largest_window_client_size_for_pid(game_pid);
+                let ls_size = get_largest_window_client_size_for_pid(ls_pid)
+                    .or_else(get_primary_screen_size);
+                let resolution = match (game_size, ls_size) {
+                    (Some(before), Some(after)) => Some(format_resolution_transition(before, after)),
+                    (None, Some(after)) => Some(format_resolution_short(after.0, after.1)),
+                    _ => None,
+                };
+
+                self.last_snapshot = LsfgSnapshot {
+                    active: true,
+                    output_fps: Some(out_fps),
+                    multiplier,
+                    resolution,
+                };
+                return self.last_snapshot.clone();
+            }
+        }
+
+        // LosslessScaling.exe is open but not actively scaling/presenting frames.
+        // Give a 2-tick grace window before hiding to prevent brief stutter flicker.
+        self.empty_ticks = self.empty_ticks.saturating_add(1);
+        if self.empty_ticks >= 3 {
+            self.last_snapshot = LsfgSnapshot::default();
+        }
+        self.last_snapshot.clone()
+    }
+}
+
 /// Industry-standard FPS summary calculation from raw frametimes (ms):
 /// - `1% low` = `1000 / avg(slowest 1% of frametimes)`
 /// - `0.1% low` = `1000 / avg(slowest 0.1% of frametimes)`
@@ -998,6 +1649,10 @@ pub struct BenchmarkCapture {
     cpu_name: Option<String>,
     gpu_name: Option<String>,
     graphics_api: Option<String>,
+    framegen_tech: Option<String>,
+    base_fps_sum: f64,
+    base_fps_count: u64,
+    lsfg_resolution: Option<String>,
     frametimes_ms: Vec<f64>,
     per_sec_fps: Vec<f64>,
     samples: Vec<BenchmarkSamplePoint>,
@@ -1035,6 +1690,10 @@ impl BenchmarkCapture {
             cpu_name,
             gpu_name,
             graphics_api: None,
+            framegen_tech: None,
+            base_fps_sum: 0.0,
+            base_fps_count: 0,
+            lsfg_resolution: None,
             frametimes_ms: Vec::with_capacity(16_384),
             per_sec_fps: Vec::with_capacity(64),
             samples: Vec::with_capacity(64),
@@ -1054,17 +1713,33 @@ impl BenchmarkCapture {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_tick(
         &mut self,
         delta_s: i64,
         frametimes: &[f64],
         fps: Option<f64>,
         api: Option<String>,
+        framegen_tech: Option<String>,
+        base_fps: Option<f64>,
+        lsfg_resolution: Option<String>,
         sensors: &SensorReading,
     ) {
         self.elapsed_s += delta_s;
         if self.graphics_api.is_none() {
             self.graphics_api = api;
+        }
+        if let Some(tech) = framegen_tech {
+            self.framegen_tech = Some(tech);
+        }
+        if let Some(bf) = base_fps {
+            if bf > 0.0 {
+                self.base_fps_sum += bf;
+                self.base_fps_count += 1;
+            }
+        }
+        if let Some(res) = lsfg_resolution {
+            self.lsfg_resolution = Some(res);
         }
         if !frametimes.is_empty() && self.frametimes_ms.len() < MAX_STORED_FRAMETIMES {
             self.frametimes_ms.extend_from_slice(frametimes);
@@ -1184,6 +1859,13 @@ impl BenchmarkCapture {
             vram_max_mb: self.vram_max_mb,
             game_ram_max_mb: self.game_ram_max_mb,
             sys_ram_max_mb: self.sys_ram_max_mb,
+            framegen_tech: self.framegen_tech,
+            base_fps_avg: if self.base_fps_count > 0 {
+                Some(self.base_fps_sum / self.base_fps_count as f64)
+            } else {
+                None
+            },
+            lsfg_resolution: self.lsfg_resolution,
             samples_json,
             video_path,
         }
@@ -1250,14 +1932,35 @@ mod tests {
         };
 
         let fts = vec![10.0; 99];
-        bench.push_tick(1, &fts, Some(100.0), Some("D3D12".into()), &s);
-        bench.push_tick(1, &[25.0], Some(40.0), Some("D3D12".into()), &s);
+        bench.push_tick(
+            1,
+            &fts,
+            Some(100.0),
+            Some("D3D12".into()),
+            Some("DLSS".into()),
+            Some(50.0),
+            None,
+            &s,
+        );
+        bench.push_tick(
+            1,
+            &[25.0],
+            Some(40.0),
+            Some("D3D12".into()),
+            Some("DLSS".into()),
+            Some(20.0),
+            None,
+            &s,
+        );
         assert_eq!(bench.remaining_s(), 58);
 
         let rec = bench.finish(None);
         assert_eq!(rec.game_name, "ForHonor");
         assert!(rec.samples_json.is_some());
         assert_eq!(rec.graphics_api.as_deref(), Some("D3D12"));
+        assert_eq!(rec.framegen_tech.as_deref(), Some("DLSS"));
+        assert!((rec.base_fps_avg.unwrap() - 35.0).abs() < 0.01);
+        assert_eq!(rec.lsfg_resolution, None);
         assert!((rec.fps_low1.unwrap() - 40.0).abs() < 0.1);
         assert!((rec.fps_low01.unwrap() - 40.0).abs() < 0.1);
         assert_eq!(rec.cpu_temp_max, Some(68.0));
@@ -1265,6 +1968,33 @@ mod tests {
         assert_eq!(rec.cpu_power_avg, Some(45.0));
         assert_eq!(rec.gpu_power_avg, Some(135.0));
         assert_eq!(rec.vram_max_mb, Some(4371.0));
+    }
+
+    #[test]
+    fn classifies_presentmon_frame_type_and_formats_resolution() {
+        assert_eq!(classify_frame_type("Application"), (false, None));
+        assert_eq!(classify_frame_type("Unspecified"), (false, None));
+        assert_eq!(classify_frame_type("NotSet"), (false, None));
+        assert_eq!(classify_frame_type("Repeated"), (false, None));
+        assert_eq!(classify_frame_type(""), (false, None));
+        assert_eq!(classify_frame_type("AMD_AFMF"), (true, Some("AFMF")));
+        assert_eq!(classify_frame_type("NVIDIA_DLSS"), (true, Some("DLSS")));
+        assert_eq!(classify_frame_type("Intel_XeSS"), (true, Some("XeSS")));
+        assert_eq!(classify_frame_type("AMD_FSR"), (true, Some("FSR")));
+        assert_eq!(classify_frame_type("Generated"), (true, None));
+
+        assert_eq!(
+            format_resolution_transition((1280, 720), (1920, 1080)),
+            "720p→1080p"
+        );
+        assert_eq!(
+            format_resolution_transition((1920, 1080), (1920, 1080)),
+            "1080p"
+        );
+        assert_eq!(
+            format_resolution_transition((2560, 1080), (3440, 1440)),
+            "2560x1080→3440x1440"
+        );
     }
 
     #[test]

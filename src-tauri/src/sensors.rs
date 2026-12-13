@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Networks, RefreshKind, System};
 
 #[cfg(windows)]
 pub const SENSOR_PIPE_PATH: &str = r"\\.\pipe\IGT_Sensor_Pipe";
@@ -64,6 +64,10 @@ pub struct SensorReading {
     pub disk_active_pct: Option<f64>,
     #[serde(default)]
     pub disk_response_ms: Option<f64>,
+    #[serde(default)]
+    pub net_down_kb_s: Option<f64>,
+    #[serde(default)]
+    pub net_up_kb_s: Option<f64>,
 }
 
 /// Extracts an uppercase Windows drive root like `"D:"` from an executable path.
@@ -770,6 +774,11 @@ mod pdh_disk {
 
 pub struct SensorHub {
     sys: System,
+    networks: Networks,
+    last_net_refresh: Instant,
+    last_net_list_refresh: Instant,
+    cached_net_down_kb_s: Option<f64>,
+    cached_net_up_kb_s: Option<f64>,
     last_cpu_refresh: Instant,
     last_pipe_probe: Instant,
     sidecar_enabled: bool,
@@ -810,10 +819,16 @@ impl SensorHub {
             (None, None)
         };
 
+        let now = Instant::now();
         Self {
             sys,
-            last_cpu_refresh: Instant::now() - Duration::from_secs(1),
-            last_pipe_probe: Instant::now(),
+            networks: Networks::new_with_refreshed_list(),
+            last_net_refresh: now,
+            last_net_list_refresh: now,
+            cached_net_down_kb_s: None,
+            cached_net_up_kb_s: None,
+            last_cpu_refresh: now - Duration::from_secs(1),
+            last_pipe_probe: now,
             sidecar_enabled,
             #[cfg(windows)]
             nvml,
@@ -955,6 +970,31 @@ impl SensorHub {
         };
         let ram_used_mb = Some((self.sys.used_memory() as f64) / (1024.0 * 1024.0));
 
+        // Sample aggregate network download/upload speeds (KB/s) with debounce so concurrent
+        // UI polls don't zero out the 1s watcher delta.
+        let net_elapsed = self.last_net_refresh.elapsed();
+        if net_elapsed >= Duration::from_millis(450) {
+            let refresh_list = self.last_net_list_refresh.elapsed() >= Duration::from_secs(30);
+            self.networks.refresh(refresh_list);
+            if refresh_list {
+                self.last_net_list_refresh = Instant::now();
+            }
+            self.last_net_refresh = Instant::now();
+            let dt_s = net_elapsed.as_secs_f64().max(0.1);
+            let mut rx_bytes: u64 = 0;
+            let mut tx_bytes: u64 = 0;
+            for (iface, data) in &self.networks {
+                let lower = iface.to_ascii_lowercase();
+                if lower.contains("loopback") || lower.contains("pseudo") {
+                    continue;
+                }
+                rx_bytes = rx_bytes.saturating_add(data.received());
+                tx_bytes = tx_bytes.saturating_add(data.transmitted());
+            }
+            self.cached_net_down_kb_s = Some((rx_bytes as f64) / 1024.0 / dt_s);
+            self.cached_net_up_kb_s = Some((tx_bytes as f64) / 1024.0 / dt_s);
+        }
+
         let mut reading = SensorReading {
             cpu_usage,
             cpu_temp: None,
@@ -968,6 +1008,8 @@ impl SensorHub {
             vram_used_mb: None,
             ram_used_mb,
             game_ram_used_mb: None,
+            net_down_kb_s: self.cached_net_down_kb_s,
+            net_up_kb_s: self.cached_net_up_kb_s,
             ..Default::default()
         };
 
