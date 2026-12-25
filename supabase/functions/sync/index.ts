@@ -382,6 +382,11 @@ Deno.serve(async (req) => {
           framegen_tech: b.framegenTech ? String(b.framegenTech).slice(0, 32) : null,
           base_fps_avg: clampOpt(b.baseFpsAvg, 0, 2000),
           lsfg_resolution: b.lsfgResolution ? String(b.lsfgResolution).slice(0, 32) : null,
+          label: b.label ? String(b.label).trim().slice(0, 80) || null : null,
+          samples_json:
+            typeof b.samplesJson === "string" && b.samplesJson.length > 0 && b.samplesJson.length <= 96000
+              ? b.samplesJson
+              : null,
         };
       })
       .filter((r): r is NonNullable<typeof r> => r !== null);
@@ -391,6 +396,18 @@ Deno.serve(async (req) => {
         .from("benchmarks")
         .upsert(rows, { onConflict: "id", ignoreDuplicates: true });
       if (benchErr) return dbErrorResponse("upsert benchmarks", benchErr);
+
+      // Propagate label updates for existing benchmarks strictly owned by this account
+      for (const r of rows) {
+        if (r.label !== undefined) {
+          const { error: lblErr } = await supabase
+            .from("benchmarks")
+            .update({ label: r.label })
+            .eq("id", r.id)
+            .eq("account_id", auth.accountId);
+          if (lblErr) return dbErrorResponse("update benchmark label", lblErr);
+        }
+      }
     }
   }
 

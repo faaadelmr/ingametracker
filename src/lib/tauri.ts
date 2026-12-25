@@ -9,6 +9,7 @@ export interface AppSettings {
   theme: "system" | "dark" | "light";
   afkThresholdMinutes: number;
   sampleRetentionDays: number;
+  telemetryFlushIntervalS: number;
   startMinimized: boolean;
   activePlaytimePrimary: boolean;
 }
@@ -123,6 +124,7 @@ export interface HardwareInfo {
   cpuShortName: string;
   cpuCores: number;
   cpuThreads: number;
+  cpuCoreTopology?: number[][];
   gpus: GpuInfo[];
   primaryGpuName: string;
   primaryGpuShortName: string;
@@ -180,6 +182,7 @@ export interface SensorReading {
   diskWriteMbS?: number | null;
   diskActivePct?: number | null;
   diskResponseMs?: number | null;
+  diskTemp?: number | null;
   netDownKbS?: number | null;
   netUpKbS?: number | null;
 }
@@ -197,6 +200,23 @@ export interface BenchmarkSamplePoint {
   vramMb?: number | null;
   gameRamMb?: number | null;
   sysRamMb?: number | null;
+  cpuClockMhz?: number | null;
+  gpuClockMhz?: number | null;
+  gpuBusyMs?: number | null;
+  displayLatencyMs?: number | null;
+  baseFps?: number | null;
+  lsfgOutputFps?: number | null;
+  diskReadMbS?: number | null;
+  diskWriteMbS?: number | null;
+  diskActivePct?: number | null;
+  diskResponseMs?: number | null;
+  diskTemp?: number | null;
+  netDownKbS?: number | null;
+  netUpKbS?: number | null;
+  ramLabel?: string | null;
+  diskLabel?: string | null;
+  cpuPerCoreUsage?: number[] | null;
+  cpuCoreTopology?: number[][] | null;
 }
 
 export interface BenchmarkRecord {
@@ -229,6 +249,7 @@ export interface BenchmarkRecord {
   lsfgResolution?: string | null;
   samplesJson?: string | null;
   videoPath?: string | null;
+  label?: string | null;
 }
 
 export interface RecorderCapabilities {
@@ -371,7 +392,7 @@ export type OverlayRowKey =
 export type CpuMetricKey = "usage" | "temp" | "clock" | "power" | "cores";
 export type GpuMetricKey = "usage" | "temp" | "vram" | "clock" | "power";
 export type RamMetricKey = "game" | "system";
-export type DiskMetricKey = "speed" | "active" | "response";
+export type DiskMetricKey = "speed" | "temp" | "active" | "response";
 export type NetworkMetricKey = "down" | "up";
 export type FpsMetricKey = "framegen" | "avg" | "low1" | "low01" | "frametime" | "latency";
 export type FpsVerticalMetricKey =
@@ -424,7 +445,7 @@ export const DEFAULT_OVERLAY_METRIC_ORDERS: OverlayMetricOrders = {
   cpu: ["usage", "temp", "clock", "power", "cores"],
   gpu: ["usage", "temp", "vram", "clock", "power"],
   ram: ["game", "system"],
-  disk: ["speed", "active", "response"],
+  disk: ["speed", "temp", "active", "response"],
   network: ["down", "up"],
   fps: ["framegen", "avg", "low1", "low01", "frametime", "latency"],
   bottleneck: ["busy", "frametime"],
@@ -435,7 +456,7 @@ export const DEFAULT_OVERLAY_VERTICAL_GROUPS: OverlayVerticalGroups = {
   cpu: [["usage", "temp"], ["clock"], ["power"], ["cores"]],
   gpu: [["usage", "temp"], ["vram", "clock"], ["power"]],
   ram: [["game", "system"]],
-  disk: [["speed"], ["active", "response"]],
+  disk: [["speed", "temp"], ["active", "response"]],
   network: [["down", "up"]],
   fps: [["fps", "framegen", "frametime"], ["avg", "low1", "low01"], ["latency"]],
   bottleneck: [["busy", "frametime"]],
@@ -574,6 +595,19 @@ export function normalizeOverlayRowOrder(order?: readonly string[]): OverlayRowK
   return normalizeKeyList(order, DEFAULT_OVERLAY_ROW_ORDER);
 }
 
+export function getActiveOverlayRowOrder(
+  cfg: Pick<OverlayConfig, "layout" | "rowOrder" | "verticalRowOrder">,
+): OverlayRowKey[] {
+  if (normalizeOverlayLayout(cfg.layout) === "vertical") {
+    const src =
+      cfg.verticalRowOrder && cfg.verticalRowOrder.length > 0
+        ? cfg.verticalRowOrder
+        : cfg.rowOrder;
+    return normalizeOverlayRowOrder(src);
+  }
+  return normalizeOverlayRowOrder(cfg.rowOrder);
+}
+
 export function normalizeOverlayLayout(layout?: string): OverlayLayout {
   return layout?.trim().toLowerCase() === "vertical" ? "vertical" : "horizontal";
 }
@@ -632,10 +666,12 @@ export interface OverlayConfig {
   showDiskSpeed: boolean;
   showDiskActive: boolean;
   showDiskResponse: boolean;
+  showDiskTemp: boolean;
   showNetwork: boolean;
   showNetDown: boolean;
   showNetUp: boolean;
   rowOrder: OverlayRowKey[];
+  verticalRowOrder?: OverlayRowKey[];
   layout: OverlayLayout;
   metricOrders: OverlayMetricOrders;
   verticalGroups: OverlayVerticalGroups;
@@ -653,6 +689,7 @@ export interface OverlayConfig {
   showLsfgFps: boolean;
   showLsfgRes: boolean;
   benchmarkDurationS: number;
+  hideOverlayDuringBenchmark: boolean;
   recordBenchmarkVideo: boolean;
   benchmarkVideoCodec: "h264" | "h265";
   benchmarkVideoBitrateMbps: number;
@@ -693,10 +730,12 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   showDiskSpeed: true,
   showDiskActive: true,
   showDiskResponse: false,
+  showDiskTemp: true,
   showNetwork: false,
   showNetDown: true,
   showNetUp: true,
   rowOrder: [...DEFAULT_OVERLAY_ROW_ORDER],
+  verticalRowOrder: [...DEFAULT_OVERLAY_ROW_ORDER],
   layout: "horizontal",
   metricOrders: {
     cpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.cpu],
@@ -732,6 +771,7 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   showLsfgFps: true,
   showLsfgRes: true,
   benchmarkDurationS: 60,
+  hideOverlayDuringBenchmark: false,
   recordBenchmarkVideo: false,
   benchmarkVideoCodec: "h264",
   benchmarkVideoBitrateMbps: 24,
@@ -744,6 +784,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
   afkThresholdMinutes: 5,
   sampleRetentionDays: 14,
+  telemetryFlushIntervalS: 60,
   startMinimized: true,
   activePlaytimePrimary: true,
 };
@@ -1085,6 +1126,35 @@ export async function saveOverlayConfig(config: OverlayConfig): Promise<void> {
   return invoke<void>("save_overlay_config", { config });
 }
 
+export async function getCompareOsdConfigRaw(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    try {
+      return localStorage.getItem("igt_compare_osd_config");
+    } catch {
+      return null;
+    }
+  }
+  return invoke<string | null>("get_compare_osd_config");
+}
+
+export async function saveCompareOsdConfigRaw(json: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    try {
+      localStorage.setItem("igt_compare_osd_config", json);
+    } catch {
+      // ignore storage quota errors
+    }
+    return;
+  }
+  return invoke<void>("save_compare_osd_config", { json });
+}
+
+export async function resolveDiskLabels(paths: string[]): Promise<Record<string, string>> {
+  const clean = Array.from(new Set(paths.map((p) => p.trim()).filter(Boolean)));
+  if (clean.length === 0 || !isTauriRuntime()) return {};
+  return invoke<Record<string, string>>("resolve_disk_labels", { paths: clean });
+}
+
 export async function setOverlayPreview(enabled: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("set_overlay_preview", { enabled });
@@ -1116,6 +1186,15 @@ export async function listBenchmarks(limit = 100): Promise<BenchmarkRecord[]> {
 export async function deleteBenchmark(id: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("delete_benchmark", { id });
+}
+
+export async function updateBenchmarkLabel(
+  id: string,
+  label: string | null,
+): Promise<string | null> {
+  const trimmed = label?.trim().slice(0, 80) || null;
+  if (!isTauriRuntime()) return trimmed;
+  return invoke<string | null>("update_benchmark_label", { id, label: trimmed });
 }
 
 export async function exportCsvFile(
@@ -1163,6 +1242,90 @@ export async function exportPngFile(
   return finalPath;
 }
 
+export async function pickVideoExportPath(
+  defaultFilename: string,
+  ext: "mp4" | "webm",
+): Promise<string | null> {
+  if (!isTauriRuntime()) return defaultFilename;
+  const destPath = await save({
+    defaultPath: defaultFilename,
+    filters: [
+      {
+        name: ext === "mp4" ? "MP4 Video (YouTube)" : "WebM Video (YouTube)",
+        extensions: [ext],
+      },
+    ],
+  });
+  if (!destPath) return null;
+  const suffix = `.${ext}`;
+  return destPath.toLowerCase().endsWith(suffix) ? destPath : `${destPath}${suffix}`;
+}
+
+export async function saveVideoExportChunk(
+  destPath: string,
+  chunkBase64: string,
+  append: boolean,
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("save_video_export_chunk", {
+    destPath,
+    chunkBase64,
+    append,
+  });
+}
+
+export async function revealExportedVideo(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("reveal_exported_video", { path });
+}
+
+export async function exportBenchmarkPack(
+  benchmarkId: string,
+  defaultFilename: string,
+  includeVideo: boolean,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const destPath = await save({
+    defaultPath: defaultFilename.endsWith(".igtbench")
+      ? defaultFilename
+      : `${defaultFilename}.igtbench`,
+    filters: [{ name: "IGT Benchmark Pack", extensions: ["igtbench"] }],
+  });
+  if (!destPath) return null;
+  const finalPath = destPath.toLowerCase().endsWith(".igtbench")
+    ? destPath
+    : `${destPath}.igtbench`;
+  await invoke<number>("export_benchmark_pack", {
+    benchmarkId,
+    destPath: finalPath,
+    includeVideo,
+  });
+  return finalPath;
+}
+
+export async function importBenchmarkPack(): Promise<BenchmarkRecord | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "IGT Benchmark Pack", extensions: ["igtbench"] }],
+  });
+  if (typeof selected !== "string" || !selected) return null;
+  return invoke<BenchmarkRecord>("import_benchmark_pack", { srcPath: selected });
+}
+
+export async function attachBenchmarkVideo(benchmarkId: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
+  });
+  if (typeof selected !== "string" || !selected) return null;
+  return invoke<string>("attach_benchmark_video", {
+    benchmarkId,
+    videoPath: selected,
+  });
+}
+
 export async function fetchImageDataUrl(url: string): Promise<string | null> {
   if (!url) return null;
   if (url.startsWith("data:")) return url;
@@ -1182,6 +1345,10 @@ export async function openBenchmarkVideo(path: string): Promise<void> {
 export async function revealBenchmarkVideo(path: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("reveal_benchmark_video", { path });
+}
+
+export function getBenchmarkVideoUrl(benchmarkId: string): string {
+  return `http://igtvideo.localhost/${encodeURIComponent(benchmarkId)}`;
 }
 
 export async function pickVideoSaveDir(): Promise<string | null> {

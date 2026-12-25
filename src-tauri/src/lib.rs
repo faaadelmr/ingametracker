@@ -121,6 +121,142 @@ pub fn run() {
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
 
     tauri::Builder::default()
+        .register_uri_scheme_protocol("igtvideo", |ctx, request| {
+            use std::io::{Read, Seek, SeekFrom};
+            use tauri::http::{header, Response, StatusCode};
+
+            let err_resp = |status: StatusCode, msg: &'static str| {
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(msg.as_bytes().to_vec())
+                    .unwrap()
+            };
+
+            if request.method() == tauri::http::Method::OPTIONS {
+                return Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                    .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+                    .header(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        "Content-Range, Content-Length, Accept-Ranges",
+                    )
+                    .body(Vec::new())
+                    .unwrap();
+            }
+
+            let raw_path = request.uri().path().trim_start_matches('/');
+            let bench_id = raw_path.split('/').next().unwrap_or("").trim();
+            if bench_id.is_empty()
+                || bench_id.len() > 64
+                || !bench_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return err_resp(StatusCode::BAD_REQUEST, "Invalid benchmark ID");
+            }
+
+            let app = ctx.app_handle();
+            let Some(db) = app.try_state::<Database>() else {
+                return err_resp(StatusCode::SERVICE_UNAVAILABLE, "Database not ready");
+            };
+            let Ok(Some(video_path)) = db.get_benchmark_video_path(bench_id) else {
+                return err_resp(StatusCode::NOT_FOUND, "Benchmark video not found");
+            };
+            let cfg = overlay::load_config(&db);
+            let recorded = db.list_benchmark_video_paths().unwrap_or_default();
+            let Ok(canon) = commands::validate_benchmark_video_path(
+                &video_path,
+                Some(&cfg.benchmark_video_dir),
+                &recorded,
+            ) else {
+                return err_resp(StatusCode::FORBIDDEN, "Video path not allowed");
+            };
+
+            let Ok(mut file) = std::fs::File::open(&canon) else {
+                return err_resp(StatusCode::NOT_FOUND, "Video file unreadable");
+            };
+            let Ok(meta) = file.metadata() else {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Metadata error");
+            };
+            let total_len = meta.len();
+            if total_len == 0 {
+                return err_resp(StatusCode::NO_CONTENT, "");
+            }
+
+            // Stream in bounded chunks (<= 2 MiB per HTTP 206 Range response) so multi-GB MP4s
+            // scrub instantaneously with minimal RAM usage.
+            const MAX_CHUNK: u64 = 2 * 1024 * 1024;
+            let range_hdr = request
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            let (start, end, is_partial) = if let Some(ref rh) = range_hdr {
+                if let Some(spec) = rh.strip_prefix("bytes=") {
+                    let mut parts = spec.splitn(2, '-');
+                    let s_str = parts.next().unwrap_or("").trim();
+                    let e_str = parts.next().unwrap_or("").trim();
+                    let start = s_str.parse::<u64>().unwrap_or(0);
+                    if start >= total_len {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::CONTENT_RANGE, format!("bytes */{}", total_len))
+                            .body(Vec::new())
+                            .unwrap();
+                    }
+                    let req_end = if e_str.is_empty() {
+                        (start + MAX_CHUNK - 1).min(total_len - 1)
+                    } else {
+                        e_str
+                            .parse::<u64>()
+                            .unwrap_or(total_len - 1)
+                            .min(total_len - 1)
+                            .min(start + MAX_CHUNK - 1)
+                    };
+                    (start, req_end.max(start), true)
+                } else {
+                    (0, (MAX_CHUNK - 1).min(total_len - 1), true)
+                }
+            } else if total_len > MAX_CHUNK {
+                (0, MAX_CHUNK - 1, true)
+            } else {
+                (0, total_len - 1, false)
+            };
+
+            let read_len = (end - start + 1) as usize;
+            let mut buf = vec![0u8; read_len];
+            if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read video");
+            }
+
+            let mut builder = Response::builder()
+                .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, read_len.to_string())
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    "Content-Range, Content-Length, Accept-Ranges",
+                );
+
+            if is_partial {
+                builder = builder
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, total_len),
+                    );
+            } else {
+                builder = builder.status(StatusCode::OK);
+            }
+            builder.body(buf).unwrap()
+        })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
@@ -371,12 +507,21 @@ pub fn run() {
             commands::get_latest_release_info,
             commands::get_overlay_config,
             commands::save_overlay_config,
+            commands::get_compare_osd_config,
+            commands::save_compare_osd_config,
+            commands::resolve_disk_labels,
             commands::set_overlay_preview,
             commands::set_game_completed,
             commands::list_benchmarks,
             commands::delete_benchmark,
+            commands::update_benchmark_label,
+            commands::export_benchmark_pack,
+            commands::import_benchmark_pack,
+            commands::attach_benchmark_video,
             commands::save_csv_file,
             commands::save_png_file,
+            commands::save_video_export_chunk,
+            commands::reveal_exported_video,
             commands::fetch_image_data_url,
             commands::open_benchmark_video,
             commands::reveal_benchmark_video,

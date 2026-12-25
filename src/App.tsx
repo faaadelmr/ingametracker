@@ -670,6 +670,7 @@ export default function App() {
         {selectedGameId && games.find((g) => g.id === selectedGameId) ? (
           <GameDetail
             game={games.find((g) => g.id === selectedGameId)!}
+            hardware={hardware?.live ?? null}
             isDark={isDark}
             isRunning={activeSession?.gameId === selectedGameId}
             onBack={() => setSelectedGameId(null)}
@@ -1442,6 +1443,61 @@ export default function App() {
                       </span>
                     </div>
                   </div>
+                </div>
+              </div>
+
+              {/* Telemetry SQLite Flush Interval (RAM buffer -> SSD write cadence) */}
+              <div className="igt-well flex flex-wrap items-center justify-between gap-4 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <label
+                    htmlFor="setting-telemetry-flush"
+                    className="block text-xs font-semibold"
+                  >
+                    {t("settings.telemetryFlush")}
+                  </label>
+                  <div className="mt-0.5 text-[11px] leading-snug text-[var(--ink-secondary)]">
+                    {t("settings.telemetryFlushHint")}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="relative w-24 shrink-0">
+                    <input
+                      id="setting-telemetry-flush"
+                      type="number"
+                      min={5}
+                      max={300}
+                      value={settings.telemetryFlushIntervalS ?? 60}
+                      onChange={(e) =>
+                        updateSettings({
+                          telemetryFlushIntervalS: Math.min(
+                            300,
+                            Math.max(5, Number(e.target.value) || 60),
+                          ),
+                        })
+                      }
+                      className="igt-input w-full py-1.5 pl-2.5 pr-10 text-right font-mono text-xs"
+                    />
+                    <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--ink-muted)]">
+                      {t("settings.unitSec")}
+                    </span>
+                  </div>
+                  {[10, 30, 60, 120, 300].map((sec) => {
+                    const active = (settings.telemetryFlushIntervalS ?? 60) === sec;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => updateSettings({ telemetryFlushIntervalS: sec })}
+                        className={`rounded-md border px-2 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
+                          active
+                            ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                            : "border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </section>

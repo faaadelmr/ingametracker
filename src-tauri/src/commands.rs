@@ -423,6 +423,40 @@ pub fn get_overlay_config(db: State<'_, Database>) -> OverlayConfig {
 }
 
 #[tauri::command]
+pub fn get_compare_osd_config(db: State<'_, Database>) -> Option<String> {
+    db.get_setting_raw("compare_osd_config").ok().flatten()
+}
+
+#[tauri::command]
+pub fn save_compare_osd_config(db: State<'_, Database>, json: String) -> Result<(), String> {
+    if json.len() > 64 * 1024 {
+        return Err("Compare OSD config payload too large".to_string());
+    }
+    serde_json::from_str::<serde_json::Value>(&json)
+        .map_err(|e| format!("Invalid Compare OSD config JSON: {e}"))?;
+    db.set_setting_raw("compare_osd_config", &json)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn resolve_disk_labels(paths: Vec<String>) -> std::collections::HashMap<String, String> {
+    let mut drive_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut out = std::collections::HashMap::new();
+    for path in paths.into_iter().take(16) {
+        let Some(drv) = crate::sensors::extract_drive_letter(&path) else {
+            continue;
+        };
+        let label = drive_cache.entry(drv).or_insert_with(|| {
+            crate::sensors::resolve_disk_label_for_path(&path)
+                .unwrap_or_else(|| "Disk".to_string())
+        });
+        out.insert(path, label.clone());
+    }
+    out
+}
+
+#[tauri::command]
 pub fn save_overlay_config(
     app: tauri::AppHandle,
     db: State<'_, Database>,
@@ -479,6 +513,16 @@ pub fn list_benchmarks(
 #[tauri::command]
 pub fn delete_benchmark(db: State<'_, Database>, id: String) -> Result<(), String> {
     db.delete_benchmark(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_benchmark_label(
+    db: State<'_, Database>,
+    id: String,
+    label: Option<String>,
+) -> Result<Option<String>, String> {
+    db.update_benchmark_label(&id, label.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -666,7 +710,75 @@ pub fn save_png_file(dest_path: String, base64_png: String) -> Result<usize, Str
     Ok(bytes.len())
 }
 
-fn validate_benchmark_video_path(
+#[tauri::command]
+pub fn save_video_export_chunk(
+    dest_path: String,
+    chunk_base64: String,
+    append: bool,
+) -> Result<usize, String> {
+    use std::io::Write;
+
+    let path = PathBuf::from(&dest_path);
+    let is_video = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("webm"))
+        .unwrap_or(false);
+    if !is_video {
+        return Err("Destination file must have a .mp4 or .webm extension".to_string());
+    }
+    let bytes = decode_base64(&chunk_base64)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("Failed to open video export file: {}", e))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("Failed to write video chunk: {}", e))?;
+    Ok(bytes.len())
+}
+
+#[tauri::command]
+pub fn reveal_exported_video(path: String) -> Result<(), String> {
+    let file_path = PathBuf::from(&path);
+    let is_video = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("webm"))
+        .unwrap_or(false);
+    if !is_video || !file_path.exists() || !file_path.is_file() {
+        return Err("Exported video file not found".to_string());
+    }
+    let canon = std::fs::canonicalize(&file_path)
+        .map_err(|e| format!("Could not resolve video path: {}", e))?;
+    let display = canon.to_string_lossy();
+    let clean = display.strip_prefix(r"\\?\").unwrap_or(&display);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", clean))
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = clean;
+        Err("Revealing exported videos is supported on Windows only".to_string())
+    }
+}
+
+pub(crate) fn validate_benchmark_video_path(
     raw: &str,
     custom_dir: Option<&str>,
     recorded_paths: &[String],
@@ -753,6 +865,242 @@ pub fn reveal_benchmark_video(db: State<'_, Database>, path: String) -> Result<(
         let _ = clean;
         Err("Revealing benchmark videos is supported on Windows only".to_string())
     }
+}
+
+const IGTBENCH_MAGIC: &[u8; 8] = b"IGTBENCH";
+const IGTBENCH_VERSION: u8 = 1;
+const MAX_IGTBENCH_META_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BenchmarkPackManifest {
+    format_version: u8,
+    benchmark: BenchmarkRecord,
+    has_video: bool,
+}
+
+#[tauri::command]
+pub fn export_benchmark_pack(
+    db: State<'_, Database>,
+    benchmark_id: String,
+    dest_path: String,
+    include_video: bool,
+) -> Result<u64, String> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let path = PathBuf::from(&dest_path);
+    let is_pack = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("igtbench"))
+        .unwrap_or(false);
+    if !is_pack {
+        return Err("Destination file must have a .igtbench extension".to_string());
+    }
+
+    let mut bench = db
+        .get_benchmark_by_id(&benchmark_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Benchmark not found".to_string())?;
+
+    let video_src = if include_video {
+        if let Some(ref raw_vp) = bench.video_path {
+            let cfg = overlay::load_config(&db);
+            let recorded = db.list_benchmark_video_paths().unwrap_or_default();
+            validate_benchmark_video_path(raw_vp, Some(&cfg.benchmark_video_dir), &recorded).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Strip machine-local path before serializing into portable pack
+    bench.video_path = None;
+
+    let manifest = BenchmarkPackManifest {
+        format_version: IGTBENCH_VERSION,
+        benchmark: bench,
+        has_video: video_src.is_some(),
+    };
+    let manifest_json = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&manifest_json).map_err(|e| e.to_string())?;
+    let compressed_meta = gz.finish().map_err(|e| e.to_string())?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let mut out = std::fs::File::create(&path)
+        .map_err(|e| format!("Failed to create benchmark pack: {}", e))?;
+    out.write_all(IGTBENCH_MAGIC).map_err(|e| e.to_string())?;
+    out.write_all(&[IGTBENCH_VERSION])
+        .map_err(|e| e.to_string())?;
+    out.write_all(&(compressed_meta.len() as u32).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    out.write_all(&compressed_meta).map_err(|e| e.to_string())?;
+
+    let mut total_written = 8 + 1 + 4 + compressed_meta.len() as u64 + 8;
+    if let Some(vpath) = video_src {
+        let mut vf = std::fs::File::open(&vpath)
+            .map_err(|e| format!("Failed to read benchmark video: {}", e))?;
+        let vlen = vf.metadata().map_err(|e| e.to_string())?.len();
+        out.write_all(&vlen.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        let copied = std::io::copy(&mut vf, &mut out)
+            .map_err(|e| format!("Failed to copy video into pack: {}", e))?;
+        total_written += copied;
+    } else {
+        out.write_all(&0u64.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(total_written)
+}
+
+#[tauri::command]
+pub fn import_benchmark_pack(
+    db: State<'_, Database>,
+    src_path: String,
+) -> Result<BenchmarkRecord, String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let path = PathBuf::from(&src_path);
+    if !path.exists() || !path.is_file() {
+        return Err("Benchmark pack file not found".to_string());
+    }
+    let mut file = std::fs::File::open(&path)
+        .map_err(|e| format!("Failed to open benchmark pack: {}", e))?;
+
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)
+        .map_err(|_| "Invalid benchmark pack header".to_string())?;
+    if &magic != IGTBENCH_MAGIC {
+        return Err("File is not a valid .igtbench package".to_string());
+    }
+
+    let mut ver = [0u8; 1];
+    file.read_exact(&mut ver)
+        .map_err(|_| "Truncated benchmark pack".to_string())?;
+    if ver[0] != IGTBENCH_VERSION {
+        return Err(format!("Unsupported .igtbench version: {}", ver[0]));
+    }
+
+    let mut meta_len_buf = [0u8; 4];
+    file.read_exact(&mut meta_len_buf)
+        .map_err(|_| "Truncated benchmark pack metadata length".to_string())?;
+    let meta_len = u32::from_le_bytes(meta_len_buf) as usize;
+    if meta_len == 0 || meta_len > MAX_IGTBENCH_META_BYTES {
+        return Err("Benchmark pack metadata size out of bounds".to_string());
+    }
+
+    let mut compressed_meta = vec![0u8; meta_len];
+    file.read_exact(&mut compressed_meta)
+        .map_err(|_| "Truncated benchmark pack metadata".to_string())?;
+
+    let mut decoder = GzDecoder::new(&compressed_meta[..]);
+    let mut json_buf = Vec::new();
+    decoder
+        .by_ref()
+        .take((MAX_IGTBENCH_META_BYTES as u64) + 1)
+        .read_to_end(&mut json_buf)
+        .map_err(|e| format!("Failed to decompress benchmark pack: {}", e))?;
+    if json_buf.len() > MAX_IGTBENCH_META_BYTES {
+        return Err("Benchmark pack metadata too large".to_string());
+    }
+
+    let manifest: BenchmarkPackManifest = serde_json::from_slice(&json_buf)
+        .map_err(|e| format!("Invalid benchmark pack JSON: {}", e))?;
+
+    let mut vlen_buf = [0u8; 8];
+    file.read_exact(&mut vlen_buf)
+        .map_err(|_| "Truncated benchmark pack video header".to_string())?;
+    let vlen = u64::from_le_bytes(vlen_buf);
+
+    let mut rec = manifest.benchmark;
+    rec.video_path = None;
+
+    if vlen > 0 {
+        let cfg = overlay::load_config(&db);
+        let dir = video_recorder::resolve_benchmark_videos_dir(Some(&cfg.benchmark_video_dir));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        let safe_game: String = rec
+            .game_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect::<String>()
+            .trim_matches('_')
+            .chars()
+            .take(32)
+            .collect();
+        let short_id: String = rec
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        let out_name = format!(
+            "IGT_Imported_{}_{}.mp4",
+            if safe_game.is_empty() { "Benchmark" } else { &safe_game },
+            if short_id.is_empty() { "clip" } else { &short_id }
+        );
+        let out_video_path = dir.join(out_name);
+        let mut out_video = std::fs::File::create(&out_video_path)
+            .map_err(|e| format!("Failed to extract video clip: {}", e))?;
+        let mut limited = file.take(vlen);
+        let copied = std::io::copy(&mut limited, &mut out_video)
+            .map_err(|e| format!("Failed to write extracted video: {}", e))?;
+        if copied < vlen {
+            let _ = std::fs::remove_file(&out_video_path);
+            return Err("Benchmark pack video data was truncated".to_string());
+        }
+        rec.video_path = Some(out_video_path.to_string_lossy().to_string());
+    }
+
+    db.upsert_imported_benchmark(&rec).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn attach_benchmark_video(
+    db: State<'_, Database>,
+    benchmark_id: String,
+    video_path: String,
+) -> Result<String, String> {
+    let trimmed = video_path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty video path".to_string());
+    }
+    let file_path = PathBuf::from(trimmed);
+    let is_mp4 = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    if !is_mp4 {
+        return Err("Only .mp4 video files can be attached".to_string());
+    }
+    if !file_path.exists() || !file_path.is_file() {
+        return Err("Selected MP4 file not found".to_string());
+    }
+    let canon = std::fs::canonicalize(&file_path)
+        .map_err(|e| format!("Could not resolve video path: {}", e))?;
+    let display = canon.to_string_lossy();
+    let clean = display.strip_prefix(r"\\?\").unwrap_or(&display).to_string();
+
+    let updated = db
+        .attach_benchmark_video(&benchmark_id, Some(&clean))
+        .map_err(|e| e.to_string())?;
+    if !updated {
+        return Err("Benchmark not found".to_string());
+    }
+    Ok(clean)
 }
 
 #[tauri::command]

@@ -18,9 +18,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const ACTIVE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const GAME_CACHE_REFRESH: Duration = Duration::from_secs(10);
-const SAMPLE_BATCH_SIZE: usize = 10;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +135,8 @@ struct RunningSession {
     resolution: String,
     cpu_short: String,
     gpu_short: String,
+    ram_short_label: String,
+    cpu_core_topology: Vec<Vec<usize>>,
     active_benchmark: Option<BenchmarkCapture>,
     active_video: Option<VideoRecorder>,
     recorder: SessionRecorder,
@@ -496,20 +496,28 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                 .with_memory();
             let mut cached_games: Vec<TrackableGame> = Vec::new();
             let mut cached_afk_threshold_s: u64 = 300;
+            let mut cached_flush_interval_s: u32 = crate::db::DEFAULT_TELEMETRY_FLUSH_S;
             let mut cached_overlay_cfg: OverlayConfig = OverlayConfig::default();
             let mut last_cache_refresh = Instant::now() - GAME_CACHE_REFRESH;
             let mut cached_preview_playtime: (i64, i64) = (0, 0);
             let mut last_preview_pt_refresh = Instant::now() - Duration::from_secs(60);
             let mut active: Option<RunningSession> = None;
+            let mut next_tick = Instant::now() + IDLE_POLL_INTERVAL;
+            let mut was_active = false;
 
             loop {
-                let sleep_dur = if active.is_some() {
+                let is_active = active.is_some();
+                let target_interval = if is_active {
                     ACTIVE_SAMPLE_INTERVAL
                 } else {
                     IDLE_POLL_INTERVAL
                 };
-
-                if sleep_interruptible(sleep_dur, &watcher_state) {
+                if is_active != was_active {
+                    next_tick = Instant::now() + target_interval;
+                    was_active = is_active;
+                }
+                let sleep_dur = next_tick.saturating_duration_since(Instant::now());
+                if !sleep_dur.is_zero() && sleep_interruptible(sleep_dur, &watcher_state) {
                     let db = app.state::<Database>();
                     if let Some(mut sess) = active.take() {
                         finalize_session(&app, &db, &watcher_state, &mut sess, false);
@@ -517,6 +525,13 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                     }
                     watcher_state.mark_shutdown_done();
                     return;
+                }
+                // Fixed-rate deadline advancement (eliminates ~59ms/tick cumulative phase drift
+                // against Windows ETW's 1,000ms PresentMon flush cadence).
+                next_tick += target_interval;
+                let after_wake = Instant::now();
+                if next_tick + target_interval < after_wake {
+                    next_tick = after_wake + target_interval;
                 }
 
                 let db = app.state::<Database>();
@@ -531,6 +546,7 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                     if let Ok(settings) = db.get_settings() {
                         cached_afk_threshold_s =
                             u64::from(settings.afk_threshold_minutes.max(1)) * 60;
+                        cached_flush_interval_s = settings.telemetry_flush_interval_s.clamp(5, 300);
                     }
                     cached_overlay_cfg = overlay::load_config(&db);
                     last_cache_refresh = Instant::now();
@@ -574,9 +590,14 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
 
                     if let Some((matched_game, pids)) = still_running {
                         let now_inst = Instant::now();
-                        let delta_s = now_inst.duration_since(sess.last_tick).as_secs() as i64;
+                        let elapsed = now_inst.duration_since(sess.last_tick);
+                        // 50ms tolerance prevents Windows timer jitter (e.g. 994ms) from skipping a 1s tick
+                        let delta_s = ((elapsed.as_millis() + 50) / 1000) as i64;
                         if delta_s > 0 {
-                            sess.last_tick = now_inst;
+                            sess.last_tick += Duration::from_secs(delta_s as u64);
+                            if now_inst.duration_since(sess.last_tick) > Duration::from_secs(2) {
+                                sess.last_tick = now_inst;
+                            }
                             sess.duration_s += delta_s;
 
                             let (fg_pid, fg_rect, fg_hwnd) = foreground_window_info();
@@ -696,14 +717,18 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                         dur_s,
                                         sess.game_name
                                     );
-                                    sess.active_benchmark = Some(BenchmarkCapture::start(
-                                        sess.game_id.clone(),
-                                        sess.game_name.clone(),
-                                        Some(sess.resolution.clone()),
-                                        Some(sess.cpu_short.clone()),
-                                        Some(sess.gpu_short.clone()),
-                                        dur_s,
-                                    ));
+                                    sess.active_benchmark = Some(
+                                        BenchmarkCapture::start(
+                                            sess.game_id.clone(),
+                                            sess.game_name.clone(),
+                                            Some(sess.resolution.clone()),
+                                            Some(sess.cpu_short.clone()),
+                                            Some(sess.gpu_short.clone()),
+                                            dur_s,
+                                        )
+                                        .with_ram_label(Some(sess.ram_short_label.clone()))
+                                        .with_cpu_topology(sess.cpu_core_topology.clone()),
+                                    );
                                     if cached_overlay_cfg.record_benchmark_video {
                                         let out_path = video_recorder::build_benchmark_video_path(
                                             &sess.game_name,
@@ -772,7 +797,10 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     sess.recorder.graphics_api(),
                                     bench_fg_tech,
                                     bench_base_fps,
+                                    lsfg_snap.output_fps,
                                     bench_lsfg_res,
+                                    sess.recorder.gpu_busy_ms(),
+                                    sess.recorder.display_latency_ms(),
                                     &sensors,
                                 );
                                 if bench.is_complete() {
@@ -795,14 +823,17 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                 }
                             }
 
-                            if let Some(batch) = sess.recorder.take_batch_if_ready(SAMPLE_BATCH_SIZE)
+                            let flush_batch_size = cached_flush_interval_s.clamp(5, 300) as usize;
+                            if let Some(batch) = sess.recorder.take_batch_if_ready(flush_batch_size)
                             {
                                 if let Err(err) = db.insert_samples_batch(&batch) {
                                     log::warn!("Failed to insert sample batch: {}", err);
                                 }
                             }
 
-                            if sess.last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
+                            let heartbeat_interval =
+                                Duration::from_secs(u64::from(cached_flush_interval_s.clamp(5, 300)));
+                            if sess.last_heartbeat.elapsed() >= heartbeat_interval {
                                 let _ = db.heartbeat_session(
                                     &sess.session_id,
                                     sess.duration_s,
@@ -854,9 +885,12 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                             // Render directly to the native Win32 overlay (0 WebView2 processes)
                             let ov_state = app.state::<OverlayState>();
                             if !ov_state.is_preview() {
+                                let hide_for_bench = cached_overlay_cfg.hide_overlay_during_benchmark
+                                    && sess.active_benchmark.is_some();
                                 let should_show = cached_overlay_cfg.enabled
                                     && is_foreground
-                                    && !ov_state.is_user_hidden();
+                                    && !ov_state.is_user_hidden()
+                                    && !hide_for_bench;
                                 overlay::render_session_frame(
                                     &app,
                                     &cached_overlay_cfg,
@@ -1029,6 +1063,8 @@ pub fn spawn_watcher(app: AppHandle, startup_delay: Duration) {
                                     resolution: hw.resolution.clone(),
                                     cpu_short: hw.cpu_short_name.clone(),
                                     gpu_short: hw.primary_gpu_short_name.clone(),
+                                    ram_short_label: hw.ram_short_label.clone(),
+                                    cpu_core_topology: hw.cpu_core_topology.clone(),
                                     active_benchmark: None,
                                     active_video: None,
                                     recorder,

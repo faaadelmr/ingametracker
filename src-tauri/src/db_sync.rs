@@ -271,11 +271,37 @@ impl Database {
                     fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                     cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                     cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb,
-                    sys_ram_max_mb, framegen_tech, base_fps_avg, lsfg_resolution
+                    sys_ram_max_mb, framegen_tech, base_fps_avg, lsfg_resolution,
+                    samples_json, label
              FROM benchmarks WHERE synced_at IS NULL LIMIT ?1",
         )?;
+        const MAX_SYNC_SAMPLES_JSON_BYTES: usize = 96_000;
+        let fit_samples_for_sync = |raw: Option<String>| -> Option<String> {
+            let s = raw.filter(|v| !v.is_empty())?;
+            if s.len() <= MAX_SYNC_SAMPLES_JSON_BYTES {
+                return Some(s);
+            }
+            // For very long runs on high-thread CPUs, strip per-thread arrays on cloud copy
+            // so the core timeline still syncs while local SQLite & .igtbench keep full threads.
+            if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
+                for item in &mut arr {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("cpuPerCoreUsage");
+                        obj.remove("cpuCoreTopology");
+                    }
+                }
+                if let Ok(compact) = serde_json::to_string(&arr) {
+                    if compact.len() <= MAX_SYNC_SAMPLES_JSON_BYTES {
+                        return Some(compact);
+                    }
+                }
+            }
+            None
+        };
         let mut benchmarks_all = b_stmt
             .query_map(params![limit], |row| {
+                let raw_samples: Option<String> = row.get(27)?;
+                let samples_json = fit_samples_for_sync(raw_samples);
                 Ok(BenchmarkRecord {
                     id: row.get(0)?,
                     game_id: row.get(1)?,
@@ -304,8 +330,9 @@ impl Database {
                     framegen_tech: row.get(24)?,
                     base_fps_avg: row.get(25)?,
                     lsfg_resolution: row.get(26)?,
-                    samples_json: None,
+                    samples_json,
                     video_path: None,
+                    label: row.get(28)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -763,14 +790,19 @@ impl Database {
                 .unwrap_or(&b.game_id);
 
             let _ = tx.execute(
-                "INSERT OR IGNORE INTO benchmarks
+                "INSERT INTO benchmarks
                  (id, game_id, game_name, started_at, duration_s,
                   graphics_api, resolution, cpu_name, gpu_name,
                   fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                   cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                   cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb,
-                  sys_ram_max_mb, framegen_tech, base_fps_avg, lsfg_resolution, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                  sys_ram_max_mb, framegen_tech, base_fps_avg, lsfg_resolution,
+                  samples_json, label, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+                 ON CONFLICT(id) DO UPDATE SET
+                  samples_json = COALESCE(benchmarks.samples_json, excluded.samples_json),
+                  label = COALESCE(excluded.label, benchmarks.label),
+                  synced_at = excluded.synced_at",
                 params![
                     b.id,
                     local_game_id,
@@ -799,6 +831,8 @@ impl Database {
                     b.framegen_tech,
                     b.base_fps_avg,
                     b.lsfg_resolution,
+                    b.samples_json,
+                    b.label,
                     remote.server_time
                 ],
             );
@@ -955,6 +989,8 @@ mod tests {
                 framegen_tech: Some("DLSS".into()),
                 base_fps_avg: Some(47.0),
                 lsfg_resolution: None,
+                samples_json: None,
+                label: Some("High · Native".into()),
             }],
         };
 

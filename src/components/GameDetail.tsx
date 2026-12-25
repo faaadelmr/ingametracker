@@ -18,12 +18,14 @@ import {
   formatPlaytime,
   GameRecord,
   getSessionSamples,
+  HardwareInfo,
   launchGame,
   listGameSessions,
   SampleRecord,
   SessionRecord,
   stopGame,
 } from "../lib/tauri";
+import BenchmarksPanel from "./BenchmarksPanel";
 import GameCoverArt from "./GameCoverArt";
 
 const FpsChart = lazy(() => import("./FpsChart"));
@@ -31,6 +33,7 @@ const SESSIONS_PAGE_SIZE = 10;
 
 interface GameDetailProps {
   game: GameRecord;
+  hardware: HardwareInfo | null;
   isDark: boolean;
   isRunning: boolean;
   onBack: () => void;
@@ -52,6 +55,7 @@ function fmtNum(val: number | null | undefined, suffix = "", digits = 0): string
 
 export default function GameDetail({
   game,
+  hardware,
   isDark,
   isRunning,
   onBack,
@@ -499,6 +503,14 @@ export default function GameDetail({
           </div>
         </>
       )}
+
+      {/* Benchmarks filtered to this game */}
+      <BenchmarksPanel
+        isDark={isDark}
+        games={[game]}
+        hardware={hardware}
+        filterGame={game}
+      />
     </div>
   );
 }

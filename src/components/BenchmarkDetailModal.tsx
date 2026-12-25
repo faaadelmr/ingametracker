@@ -2,25 +2,34 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { useTranslation } from "react-i18next";
 import {
+  Check,
   Cpu,
   Download,
   Film,
   FolderOpen,
+  GitCompareArrows,
   ImageDown,
+  Link2,
   MemoryStick,
   Monitor,
+  Package,
+  Pencil,
   Play,
   Smartphone,
+  Tag,
   X,
 } from "lucide-react";
 import {
+  attachBenchmarkVideo,
   BenchmarkRecord,
   BenchmarkSamplePoint,
+  exportBenchmarkPack,
   exportCsvFile,
   exportPngFile,
   HardwareInfo,
   openBenchmarkVideo,
   revealBenchmarkVideo,
+  updateBenchmarkLabel,
 } from "../lib/tauri";
 import GameCoverArt from "./GameCoverArt";
 import {
@@ -43,6 +52,9 @@ interface BenchmarkDetailModalProps {
   coverUrl?: string | null;
   hardware?: HardwareInfo | null;
   isDark: boolean;
+  allBenchmarks?: BenchmarkRecord[];
+  onBenchmarkUpdated?: (updated: BenchmarkRecord) => void;
+  onStartCompare?: (a: BenchmarkRecord, b: BenchmarkRecord) => void;
   onClose: () => void;
 }
 
@@ -51,6 +63,9 @@ export default function BenchmarkDetailModal({
   coverUrl,
   hardware,
   isDark,
+  allBenchmarks,
+  onBenchmarkUpdated,
+  onStartCompare,
   onClose,
 }: BenchmarkDetailModalProps) {
   const { t } = useTranslation();
@@ -59,11 +74,41 @@ export default function BenchmarkDetailModal({
   const [exportingMode, setExportingMode] = useState<"desktop" | "mobile45" | "mobile916" | null>(
     null,
   );
+  const [exportingPack, setExportingPack] = useState(false);
+  const [attachingVideo, setAttachingVideo] = useState(false);
+  const [editingLabel, setEditingLabel] = useState(false);
+  const [labelDraft, setLabelDraft] = useState(benchmark.label ?? "");
+  const [savingLabel, setSavingLabel] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    setLabelDraft(benchmark.label ?? "");
+    setEditingLabel(false);
+  }, [benchmark.id, benchmark.label]);
+
+  async function handleSaveLabel() {
+    if (savingLabel) return;
+    setSavingLabel(true);
+    setErrorMsg(null);
+    try {
+      const saved = await updateBenchmarkLabel(benchmark.id, labelDraft);
+      onBenchmarkUpdated?.({ ...benchmark, label: saved });
+      setEditingLabel(false);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setSavingLabel(false);
+    }
+  }
+
   const chartElRef = useRef<HTMLDivElement | null>(null);
   const chartInstRef = useRef<echarts.ECharts | null>(null);
+
+  const otherBenchmarks = useMemo(
+    () => (allBenchmarks ?? []).filter((b) => b.id !== benchmark.id),
+    [allBenchmarks, benchmark.id],
+  );
 
   const samples = useMemo<BenchmarkSamplePoint[]>(() => {
     if (!benchmark.samplesJson) return [];
@@ -90,11 +135,11 @@ export default function BenchmarkDetailModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !editingLabel) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, editingLabel]);
 
   useEffect(() => {
     if (!chartElRef.current || samples.length === 0) return;
@@ -297,10 +342,14 @@ export default function BenchmarkDetailModal({
     const safeName = benchmark.gameName.replace(/[^a-zA-Z0-9_-]/g, "_");
     let csv = "";
     if (samples.length > 0) {
-      const header =
-        "elapsed_s,fps,frametime_ms,cpu_usage,gpu_usage,cpu_temp_c,gpu_temp_c,cpu_power_w,gpu_power_w,vram_mb,game_ram_mb,sys_ram_mb";
-      const rows = samples.map((s) =>
-        [
+      const hasThreads = samples.some(
+        (s) => Array.isArray(s.cpuPerCoreUsage) && s.cpuPerCoreUsage.length > 0,
+      );
+      const header = hasThreads
+        ? "elapsed_s,fps,frametime_ms,cpu_usage,gpu_usage,cpu_temp_c,gpu_temp_c,cpu_power_w,gpu_power_w,vram_mb,game_ram_mb,sys_ram_mb,cpu_threads_pct"
+        : "elapsed_s,fps,frametime_ms,cpu_usage,gpu_usage,cpu_temp_c,gpu_temp_c,cpu_power_w,gpu_power_w,vram_mb,game_ram_mb,sys_ram_mb";
+      const rows = samples.map((s) => {
+        const base = [
           s.t,
           s.fps ?? "",
           s.frametimeMs ?? "",
@@ -313,8 +362,12 @@ export default function BenchmarkDetailModal({
           s.vramMb ?? "",
           s.gameRamMb ?? benchmark.gameRamMaxMb?.toFixed(0) ?? "",
           s.sysRamMb ?? sysRamMaxMb?.toFixed(0) ?? "",
-        ].join(","),
-      );
+        ];
+        if (hasThreads) {
+          base.push(s.cpuPerCoreUsage ? s.cpuPerCoreUsage.join("|") : "");
+        }
+        return base.join(",");
+      });
       csv = [header, ...rows].join("\n");
     } else {
       const header =
@@ -348,6 +401,45 @@ export default function BenchmarkDetailModal({
     );
     if (saved) {
       showToast(`${t("settings.saved")}: ${saved.split(/[\\/]/).pop() ?? saved}`);
+    }
+  }
+
+  async function handleExportPack() {
+    if (exportingPack) return;
+    setExportingPack(true);
+    setErrorMsg(null);
+    try {
+      const safeName = benchmark.gameName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+      const safeGpu = (benchmark.gpuName ?? "PC").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 18);
+      const saved = await exportBenchmarkPack(
+        benchmark.id,
+        `IGT_Pack_${safeName}_${safeGpu}_${benchmark.startedAt.slice(0, 10)}.igtbench`,
+        Boolean(benchmark.videoPath),
+      );
+      if (saved) {
+        showToast(`${t("settings.saved")}: ${saved.split(/[\\/]/).pop() ?? saved}`);
+      }
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setExportingPack(false);
+    }
+  }
+
+  async function handleAttachVideo() {
+    if (attachingVideo) return;
+    setAttachingVideo(true);
+    setErrorMsg(null);
+    try {
+      const linkedPath = await attachBenchmarkVideo(benchmark.id);
+      if (linkedPath) {
+        onBenchmarkUpdated?.({ ...benchmark, videoPath: linkedPath });
+        showToast(`${t("benchmarks.videoAttached")}: ${linkedPath.split(/[\\/]/).pop() ?? linkedPath}`);
+      }
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setAttachingVideo(false);
     }
   }
 
@@ -404,6 +496,71 @@ export default function BenchmarkDetailModal({
                 <h2 className="truncate text-xl font-semibold tracking-tight text-[var(--ink-primary)]">
                   {benchmark.gameName}
                 </h2>
+                {editingLabel ? (
+                  <div className="inline-flex items-center gap-1">
+                    <input
+                      type="text"
+                      autoFocus
+                      maxLength={80}
+                      disabled={savingLabel}
+                      value={labelDraft}
+                      onChange={(e) => setLabelDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveLabel();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setLabelDraft(benchmark.label ?? "");
+                          setEditingLabel(false);
+                        }
+                      }}
+                      placeholder={t("benchmarks.labelPlaceholder")}
+                      className="w-52 rounded border border-[var(--accent-border)] bg-[var(--surface-well)] px-2 py-0.5 font-mono text-xs font-medium text-[var(--ink-primary)] outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingLabel}
+                      onClick={() => void handleSaveLabel()}
+                      title={t("benchmarks.saveLabel")}
+                      className="rounded bg-[var(--accent-soft)] p-1 text-[var(--accent-ink)] hover:brightness-110 disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingLabel}
+                      onClick={() => {
+                        setLabelDraft(benchmark.label ?? "");
+                        setEditingLabel(false);
+                      }}
+                      title={t("library.cancel")}
+                      className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : benchmark.label ? (
+                  <button
+                    type="button"
+                    onClick={() => setEditingLabel(true)}
+                    title={t("benchmarks.editLabel")}
+                    className="inline-flex items-center gap-1 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-ink)] hover:brightness-110"
+                  >
+                    <Tag className="h-3 w-3" />
+                    <span>{benchmark.label}</span>
+                    <Pencil className="h-2.5 w-2.5 opacity-75" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setEditingLabel(true)}
+                    className="inline-flex items-center gap-1 rounded border border-dashed border-[var(--border-subtle)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--ink-muted)] hover:border-[var(--accent-border)] hover:text-[var(--accent-ink)]"
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                    {t("benchmarks.addLabel")}
+                  </button>
+                )}
                 {benchmark.graphicsApi && (
                   <span className="igt-well px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--ink-secondary)]">
                     {benchmark.graphicsApi}
@@ -485,6 +642,61 @@ export default function BenchmarkDetailModal({
             <Download className="h-3.5 w-3.5" />
             {t("detail.exportCsv")}
           </button>
+          <button
+            type="button"
+            disabled={exportingPack}
+            onClick={handleExportPack}
+            title={t("benchmarks.exportPackHint")}
+            className="igt-btn-secondary"
+          >
+            <Package className="h-3.5 w-3.5" />
+            {exportingPack ? "..." : t("benchmarks.exportPack")}
+          </button>
+          <button
+            type="button"
+            disabled={attachingVideo}
+            onClick={handleAttachVideo}
+            title={t("benchmarks.attachVideoHint")}
+            className="igt-btn-secondary"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            {attachingVideo
+              ? "..."
+              : benchmark.videoPath
+                ? t("benchmarks.relinkVideo")
+                : t("benchmarks.attachVideo")}
+          </button>
+          {onStartCompare && otherBenchmarks.length > 0 && (
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs">
+              <GitCompareArrows className="h-3.5 w-3.5 shrink-0 text-[var(--accent-ink)]" />
+              <select
+                value=""
+                aria-label={t("compare.compareWith")}
+                onChange={(e) => {
+                  const chosen = otherBenchmarks.find((b) => b.id === e.target.value);
+                  if (chosen) onStartCompare(benchmark, chosen);
+                }}
+                className="max-w-[220px] cursor-pointer bg-transparent font-semibold text-[var(--accent-ink)] outline-none"
+              >
+                <option value="" disabled className="bg-[var(--surface-panel)] text-[var(--ink-primary)]">
+                  {t("compare.compareWith")}
+                </option>
+                {otherBenchmarks.map((b) => (
+                  <option
+                    key={b.id}
+                    value={b.id}
+                    className="bg-[var(--surface-panel)] text-[var(--ink-primary)]"
+                  >
+                    {b.gameName}
+                    {b.label ? ` [${b.label}]` : ""}
+                    {b.framegenTech ? ` · ${b.framegenTech}` : ""}
+                    {b.fpsAvg != null ? ` · ${fmt1(b.fpsAvg)} FPS` : ""}
+                    {b.videoPath ? " [MP4]" : ""} ({new Date(b.startedAt).toLocaleDateString()})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           {benchmark.videoPath && (
             <>
               <button

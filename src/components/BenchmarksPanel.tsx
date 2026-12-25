@@ -1,20 +1,36 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft, ChevronRight, Download, Film, Gauge, Trash2 } from "lucide-react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Film,
+  Gauge,
+  GitCompareArrows,
+  PackagePlus,
+  Pencil,
+  Tag,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   BenchmarkRecord,
   deleteBenchmark,
   exportCsvFile,
   GameRecord,
   HardwareInfo,
+  importBenchmarkPack,
   listBenchmarks,
   onBenchmarkCompleted,
+  updateBenchmarkLabel,
 } from "../lib/tauri";
 import GameCoverArt from "./GameCoverArt";
 import ConfirmDialog from "./ConfirmDialog";
 import ShortcutText from "./ShortcutText";
 
 const BenchmarkDetailModal = lazy(() => import("./BenchmarkDetailModal"));
+const BenchmarkCompareModal = lazy(() => import("./BenchmarkCompareModal"));
 const PAGE_SIZE = 10;
 
 function fmt1(v: number | null): string {
@@ -29,23 +45,64 @@ export default function BenchmarksPanel({
   isDark = true,
   games = [],
   hardware = null,
+  filterGame = null,
 }: {
   isDark?: boolean;
   games?: GameRecord[];
   hardware?: HardwareInfo | null;
+  filterGame?: GameRecord | null;
 }) {
   const { t } = useTranslation();
-  const [rows, setRows] = useState<BenchmarkRecord[]>([]);
+  const [allRows, setAllRows] = useState<BenchmarkRecord[]>([]);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<BenchmarkRecord | null>(null);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [comparingRuns, setComparingRuns] = useState<BenchmarkRecord[] | null>(null);
   const [pendingDelete, setPendingDelete] = useState<BenchmarkRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [importingPack, setImportingPack] = useState(false);
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [labelDraft, setLabelDraft] = useState<string>("");
+  const [savingLabel, setSavingLabel] = useState(false);
 
   const load = useCallback(async () => {
     const data = await listBenchmarks(500);
-    setRows(data);
+    setAllRows(data);
   }, []);
+
+  const rows = filterGame
+    ? allRows.filter(
+        (r) =>
+          r.gameId === filterGame.id ||
+          r.gameName.trim().toLowerCase() === filterGame.name.trim().toLowerCase(),
+      )
+    : allRows;
+
+  useEffect(() => {
+    setPage(1);
+    setCompareIds([]);
+    setSelected(null);
+    setEditingLabelId(null);
+  }, [filterGame?.id]);
+
+  function startEditLabel(r: BenchmarkRecord) {
+    setEditingLabelId(r.id);
+    setLabelDraft(r.label ?? "");
+  }
+
+  async function commitEditLabel(id: string) {
+    if (savingLabel) return;
+    setSavingLabel(true);
+    try {
+      const saved = await updateBenchmarkLabel(id, labelDraft);
+      setAllRows((prev) => prev.map((row) => (row.id === id ? { ...row, label: saved } : row)));
+      setSelected((prev) => (prev && prev.id === id ? { ...prev, label: saved } : prev));
+      setEditingLabelId(null);
+    } finally {
+      setSavingLabel(false);
+    }
+  }
 
   const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -75,6 +132,7 @@ export default function BenchmarksPanel({
     try {
       const targetId = pendingDelete.id;
       if (selected?.id === targetId) setSelected(null);
+      setCompareIds((prev) => prev.filter((id) => id !== targetId));
       await deleteBenchmark(targetId);
       setPendingDelete(null);
       await load();
@@ -83,10 +141,52 @@ export default function BenchmarksPanel({
     }
   }
 
+  function toggleCompareId(id: string) {
+    setCompareIds((prev) => {
+      if (prev.includes(id)) return prev.filter((item) => item !== id);
+      if (prev.length >= 4) return prev;
+      return [...prev, id];
+    });
+  }
+
+  function handleOpenCompare() {
+    if (compareIds.length < 2) return;
+    const picked = compareIds
+      .map((id) => rows.find((r) => r.id === id))
+      .filter((r): r is BenchmarkRecord => r !== undefined);
+    if (picked.length >= 2) {
+      setComparingRuns(picked);
+    }
+  }
+
+  async function handleImportPack() {
+    if (importingPack) return;
+    setImportingPack(true);
+    try {
+      const imported = await importBenchmarkPack();
+      if (imported) {
+        await load();
+        setExportMsg(
+          t("benchmarks.importedPackMsg", {
+            game: imported.gameName,
+            gpu: imported.gpuName ?? "",
+          }),
+        );
+        setTimeout(() => setExportMsg(null), 4500);
+      }
+    } catch (e) {
+      setExportMsg(String(e));
+      setTimeout(() => setExportMsg(null), 5000);
+    } finally {
+      setImportingPack(false);
+    }
+  }
+
   async function handleExportCsv() {
     if (rows.length === 0) return;
     const header = [
       "Game",
+      "Label",
       "Date",
       "Duration_s",
       "API",
@@ -113,6 +213,7 @@ export default function BenchmarksPanel({
     const lines = rows.map((r) =>
       [
         `"${r.gameName.replace(/"/g, '""')}"`,
+        `"${(r.label ?? "").replace(/"/g, '""')}"`,
         r.startedAt,
         r.durationS,
         r.graphicsApi ?? "",
@@ -138,8 +239,11 @@ export default function BenchmarksPanel({
       ].join(","),
     );
     const csv = [header, ...lines].join("\n");
+    const prefix = filterGame
+      ? `IGT_Benchmarks_${filterGame.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`
+      : "IGT_Benchmarks";
     const saved = await exportCsvFile(
-      `IGT_Benchmarks_${new Date().toISOString().slice(0, 10)}.csv`,
+      `${prefix}_${new Date().toISOString().slice(0, 10)}.csv`,
       csv,
     );
     if (saved) {
@@ -155,24 +259,61 @@ export default function BenchmarksPanel({
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Gauge className="h-4 w-4 text-[var(--accent-ink)]" />
             {t("benchmarks.title")}
+            {rows.length > 0 && (
+              <span className="rounded bg-[var(--surface-well)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--ink-muted)]">
+                {rows.length}
+              </span>
+            )}
           </div>
           <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
             <ShortcutText text={t("benchmarks.subtitle")} />
           </p>
         </div>
-        {rows.length > 0 && (
-          <div className="flex items-center gap-2">
-            {exportMsg && (
-              <span className="text-[11px] font-medium text-[var(--accent-ink)]">
-                {t("settings.saved")}: {exportMsg}
+        <div className="flex flex-wrap items-center gap-2">
+          {compareIds.length > 0 && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1">
+              <span className="font-mono text-[11px] font-semibold text-[var(--accent-ink)]">
+                {t("compare.selectedCount", { count: compareIds.length })}
               </span>
-            )}
+              <button
+                type="button"
+                disabled={compareIds.length < 2}
+                onClick={handleOpenCompare}
+                className="igt-btn-primary !px-2.5 !py-1 !text-[11px] disabled:opacity-45"
+              >
+                <GitCompareArrows className="h-3.5 w-3.5" />
+                {t("compare.compareBtn", { count: compareIds.length })}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCompareIds([])}
+                title={t("compare.clearSelection")}
+                className="rounded p-0.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+          {exportMsg && (
+            <span className="text-[11px] font-medium text-[var(--accent-ink)]">{exportMsg}</span>
+          )}
+          <button
+            type="button"
+            disabled={importingPack}
+            onClick={handleImportPack}
+            className="igt-btn-secondary"
+            title={t("benchmarks.importPackHint")}
+          >
+            <PackagePlus className="h-3.5 w-3.5" />
+            {importingPack ? "..." : t("benchmarks.importPack")}
+          </button>
+          {rows.length > 0 && (
             <button type="button" onClick={handleExportCsv} className="igt-btn-secondary">
               <Download className="h-3.5 w-3.5" />
               {t("detail.exportCsv")}
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {rows.length === 0 ? (
@@ -184,7 +325,10 @@ export default function BenchmarksPanel({
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border-subtle)] bg-[var(--surface-well)] text-[11px] font-semibold text-[var(--ink-muted)]">
-                <th className="py-2.5 pl-5 pr-3">{t("benchmarks.colGame")}</th>
+                <th className="w-10 py-2.5 pl-4 pr-1 text-center" title={t("compare.selectToCompare")}>
+                  <GitCompareArrows className="mx-auto h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                </th>
+                <th className="py-2.5 pl-2 pr-3">{t("benchmarks.colGame")}</th>
                 <th className="px-2.5 py-2.5 text-right">Avg FPS</th>
                 <th className="px-2.5 py-2.5 text-right">1% Low</th>
                 <th className="px-2.5 py-2.5 text-right">0.1% Low</th>
@@ -206,13 +350,30 @@ export default function BenchmarksPanel({
                       ? `${Math.round(r.vramMaxMb)} / ${vramTotal} MB`
                       : `${Math.round(r.vramMaxMb)} MB`
                     : "--";
+                const isChecked = compareIds.includes(r.id);
+                const disableCheck = !isChecked && compareIds.length >= 4;
                 return (
                   <tr
                     key={r.id}
                     onClick={() => setSelected(r)}
-                    className="cursor-pointer transition-colors hover:bg-[var(--surface-elevated)]"
+                    className={`cursor-pointer transition-colors hover:bg-[var(--surface-elevated)] ${
+                      isChecked ? "bg-[var(--accent-soft)]/50" : ""
+                    }`}
                   >
-                    <td className="py-2.5 pl-5 pr-3">
+                    <td
+                      className="w-10 py-2.5 pl-4 pr-1 text-center"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        disabled={disableCheck}
+                        onChange={() => toggleCompareId(r.id)}
+                        aria-label={t("compare.selectToCompare")}
+                        className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-35"
+                      />
+                    </td>
+                    <td className="py-2.5 pl-2 pr-3">
                       <div className="flex items-center gap-2.5">
                         <GameCoverArt
                           name={r.gameName}
@@ -221,8 +382,67 @@ export default function BenchmarksPanel({
                           className="h-8 w-14 shrink-0 rounded border border-[var(--border-subtle)]"
                         />
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
                             <span className="truncate">{r.gameName}</span>
+                            {editingLabelId === r.id ? (
+                              <div
+                                className="inline-flex items-center gap-1"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  maxLength={80}
+                                  disabled={savingLabel}
+                                  value={labelDraft}
+                                  onChange={(e) => setLabelDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void commitEditLabel(r.id);
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      setEditingLabelId(null);
+                                    }
+                                  }}
+                                  placeholder={t("benchmarks.labelPlaceholder")}
+                                  className="w-44 rounded border border-[var(--accent-border)] bg-[var(--surface-well)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-primary)] outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={savingLabel}
+                                  onClick={() => void commitEditLabel(r.id)}
+                                  title={t("benchmarks.saveLabel")}
+                                  className="rounded bg-[var(--accent-soft)] p-0.5 text-[var(--accent-ink)] hover:brightness-110 disabled:opacity-50"
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingLabel}
+                                  onClick={() => setEditingLabelId(null)}
+                                  title={t("library.cancel")}
+                                  className="rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)]"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              r.label && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    startEditLabel(r);
+                                  }}
+                                  title={t("benchmarks.editLabel")}
+                                  className="inline-flex max-w-[200px] items-center gap-1 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent-ink)] hover:brightness-110"
+                                >
+                                  <Tag className="h-2.5 w-2.5 shrink-0" />
+                                  <span className="truncate">{r.label}</span>
+                                </button>
+                              )
+                            )}
                             {r.framegenTech && (
                               <span
                                 className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
@@ -276,6 +496,17 @@ export default function BenchmarksPanel({
                     </td>
                     <td className="py-2.5 pl-2 pr-4 text-right">
                       <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startEditLabel(r);
+                          }}
+                          className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--accent-ink)]"
+                          title={r.label ? t("benchmarks.editLabel") : t("benchmarks.addLabel")}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
                         <button
                           type="button"
                           onClick={(e) => {
@@ -343,7 +574,28 @@ export default function BenchmarksPanel({
             }
             hardware={hardware}
             isDark={isDark}
+            allBenchmarks={rows}
+            onBenchmarkUpdated={(updated) => {
+              setSelected(updated);
+              void load();
+            }}
+            onStartCompare={(a, b) => {
+              setSelected(null);
+              setComparingRuns([a, b]);
+            }}
             onClose={() => setSelected(null)}
+          />
+        </Suspense>
+      )}
+
+      {comparingRuns && comparingRuns.length >= 2 && (
+        <Suspense fallback={null}>
+          <BenchmarkCompareModal
+            initialRuns={comparingRuns}
+            games={games}
+            hardware={hardware}
+            isDark={isDark}
+            onClose={() => setComparingRuns(null)}
           />
         </Suspense>
       )}

@@ -891,6 +891,8 @@ pub struct SessionRecorder {
     fg_dll_probed: bool,
     active_framegen_tech: Option<String>,
     last_base_fps: Option<f64>,
+    last_valid_fps: Option<f64>,
+    last_valid_frametime_ms: Option<f64>,
     last_gpu_busy_ms: Option<f64>,
     last_display_latency_ms: Option<f64>,
     fg_grace_ticks: u8,
@@ -969,6 +971,8 @@ impl SessionRecorder {
             fg_dll_probed: false,
             active_framegen_tech: None,
             last_base_fps: None,
+            last_valid_fps: None,
+            last_valid_frametime_ms: None,
             last_gpu_busy_ms: None,
             last_display_latency_ms: None,
             fg_grace_ticks: 0,
@@ -1087,6 +1091,8 @@ impl SessionRecorder {
         self.detected_fg_dll = None;
         self.active_framegen_tech = None;
         self.last_base_fps = None;
+        self.last_valid_fps = None;
+        self.last_valid_frametime_ms = None;
         self.last_gpu_busy_ms = None;
         self.last_display_latency_ms = None;
         self.fg_grace_ticks = 0;
@@ -1210,6 +1216,15 @@ impl SessionRecorder {
             .as_ref()
             .map(|pm| pm.drain_tick())
             .unwrap_or_default();
+        self.tick_with_drain(drain, sensors, is_afk)
+    }
+
+    fn tick_with_drain(
+        &mut self,
+        drain: PresentMonTickDrain,
+        sensors: &SensorReading,
+        is_afk: bool,
+    ) -> (Option<f64>, Option<f64>) {
         let frametimes = drain.frametimes_ms;
         self.last_tick_fts = frametimes.clone();
 
@@ -1232,7 +1247,9 @@ impl SessionRecorder {
             }
         }
 
+        let is_grace_tick;
         let (fps, frametime_ms) = if !frametimes.is_empty() {
+            is_grace_tick = false;
             self.ticks_without_frames = 0;
             self.consecutive_empty_ticks = 0;
             self.last_gpu_busy_ms = if drain.gpu_busy_count > 0 {
@@ -1248,6 +1265,8 @@ impl SessionRecorder {
             let total_ft: f64 = frametimes.iter().sum();
             let avg_ft: f64 = total_ft / (frametimes.len() as f64);
             let fps_val = if avg_ft > 0.0 { 1000.0 / avg_ft } else { 0.0 };
+            self.last_valid_fps = Some(fps_val);
+            self.last_valid_frametime_ms = Some(avg_ft);
 
             // In-game Frame Generation detection: ONLY activate when PresentMon actually observes
             // generated frames so loaded-but-disabled DLSS/FSR DLLs never cause false positives.
@@ -1277,8 +1296,6 @@ impl SessionRecorder {
             (Some(fps_val), Some(avg_ft))
         } else {
             self.consecutive_empty_ticks = self.consecutive_empty_ticks.saturating_add(1);
-            self.last_gpu_busy_ms = None;
-            self.last_display_latency_ms = None;
             if self.fg_grace_ticks > 0 {
                 self.fg_grace_ticks -= 1;
                 if self.fg_grace_ticks == 0 {
@@ -1304,15 +1321,39 @@ impl SessionRecorder {
                     }
                 }
             }
-            (None, None)
+
+            // 1-tick ETW/pipe delivery grace: Windows ETW flushes PresentMon batches roughly every
+            // ~1,000ms and stdout pipes buffer in 4 KB blocks, so a single tick can miss an arriving
+            // batch by a few milliseconds during active gameplay. Hold over for exactly 1 tick using
+            // the recent rolling average (keeping gpu_busy/latency intact) without polluting min/max
+            // aggregates. On 2+ consecutive empty ticks (real loading screen / Alt-Tab), emit None.
+            if self.consecutive_empty_ticks == 1 && self.total_frames_seen > 0 {
+                is_grace_tick = true;
+                if !self.recent_frametimes_ms.is_empty() && self.recent_frametime_sum_ms > 0.0 {
+                    let avg_ft =
+                        self.recent_frametime_sum_ms / (self.recent_frametimes_ms.len() as f64);
+                    (Some(1000.0 / avg_ft), Some(avg_ft))
+                } else {
+                    (self.last_valid_fps, self.last_valid_frametime_ms)
+                }
+            } else {
+                is_grace_tick = false;
+                self.last_valid_fps = None;
+                self.last_valid_frametime_ms = None;
+                self.last_gpu_busy_ms = None;
+                self.last_display_latency_ms = None;
+                (None, None)
+            }
         };
 
         if !is_afk {
-            if let Some(f) = fps {
-                self.fps_samples.push(f);
-            }
-            if !frametimes.is_empty() {
-                self.record_frametimes(&frametimes);
+            if !is_grace_tick {
+                if let Some(f) = fps {
+                    self.fps_samples.push(f);
+                }
+                if !frametimes.is_empty() {
+                    self.record_frametimes(&frametimes);
+                }
             }
             if let Some(c) = sensors.cpu_usage {
                 self.cpu_sum += c;
@@ -1636,6 +1677,40 @@ struct BenchmarkSamplePoint {
     vram_mb: Option<f64>,
     game_ram_mb: Option<f64>,
     sys_ram_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_clock_mhz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_clock_mhz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_busy_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_latency_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lsfg_output_fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_read_mb_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_write_mb_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_active_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_response_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_temp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net_down_kb_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net_up_kb_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ram_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_per_core_usage: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_core_topology: Option<Vec<Vec<usize>>>,
 }
 
 /// Dedicated Reviewer Benchmark Recorder triggered via `Ctrl+Shift+B`.
@@ -1648,6 +1723,8 @@ pub struct BenchmarkCapture {
     resolution: Option<String>,
     cpu_name: Option<String>,
     gpu_name: Option<String>,
+    ram_label: Option<String>,
+    cpu_core_topology: Vec<Vec<usize>>,
     graphics_api: Option<String>,
     framegen_tech: Option<String>,
     base_fps_sum: f64,
@@ -1689,6 +1766,8 @@ impl BenchmarkCapture {
             resolution,
             cpu_name,
             gpu_name,
+            ram_label: None,
+            cpu_core_topology: Vec::new(),
             graphics_api: None,
             framegen_tech: None,
             base_fps_sum: 0.0,
@@ -1713,6 +1792,16 @@ impl BenchmarkCapture {
         }
     }
 
+    pub fn with_ram_label(mut self, ram_label: Option<String>) -> Self {
+        self.ram_label = ram_label.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_cpu_topology(mut self, topology: Vec<Vec<usize>>) -> Self {
+        self.cpu_core_topology = topology;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_tick(
         &mut self,
@@ -1722,7 +1811,10 @@ impl BenchmarkCapture {
         api: Option<String>,
         framegen_tech: Option<String>,
         base_fps: Option<f64>,
+        lsfg_output_fps: Option<f64>,
         lsfg_resolution: Option<String>,
+        gpu_busy_ms: Option<f64>,
+        display_latency_ms: Option<f64>,
         sensors: &SensorReading,
     ) {
         self.elapsed_s += delta_s;
@@ -1744,16 +1836,28 @@ impl BenchmarkCapture {
         if !frametimes.is_empty() && self.frametimes_ms.len() < MAX_STORED_FRAMETIMES {
             self.frametimes_ms.extend_from_slice(frametimes);
         }
-        if let Some(f) = fps {
+        // Only record real measured PresentMon ticks into benchmark min/max aggregates
+        if let Some(f) = fps.filter(|_| !frametimes.is_empty()) {
             self.per_sec_fps.push(f);
         }
         let avg_ft = if !frametimes.is_empty() {
             Some(frametimes.iter().sum::<f64>() / frametimes.len() as f64)
         } else {
-            None
+            fps.filter(|&f| f > 0.0).map(|f| 1000.0 / f)
         };
         if self.samples.len() < 600 {
             let r1 = |v: Option<f64>| v.map(|x| (x * 10.0).round() / 10.0);
+            let is_first = self.samples.is_empty();
+            let disk_label = if is_first
+                && (sensors.disk_drive.is_some() || sensors.disk_media_type.is_some())
+            {
+                Some(crate::sensors::format_disk_label(
+                    sensors.disk_drive.as_deref(),
+                    sensors.disk_media_type.as_deref(),
+                ))
+            } else {
+                None
+            };
             self.samples.push(BenchmarkSamplePoint {
                 t: self.elapsed_s,
                 fps: r1(fps),
@@ -1767,6 +1871,31 @@ impl BenchmarkCapture {
                 vram_mb: sensors.vram_used_mb.map(|x| x.round()),
                 game_ram_mb: sensors.game_ram_used_mb.map(|x| x.round()),
                 sys_ram_mb: sensors.ram_used_mb.map(|x| x.round()),
+                cpu_clock_mhz: sensors.cpu_clock_mhz.map(|x| x.round()),
+                gpu_clock_mhz: sensors.gpu_clock_mhz.map(|x| x.round()),
+                gpu_busy_ms: r1(gpu_busy_ms),
+                display_latency_ms: r1(display_latency_ms),
+                base_fps: r1(base_fps),
+                lsfg_output_fps: r1(lsfg_output_fps),
+                disk_read_mb_s: r1(sensors.disk_read_mb_s),
+                disk_write_mb_s: r1(sensors.disk_write_mb_s),
+                disk_active_pct: r1(sensors.disk_active_pct),
+                disk_response_ms: r1(sensors.disk_response_ms),
+                disk_temp: r1(sensors.disk_temp),
+                net_down_kb_s: r1(sensors.net_down_kb_s),
+                net_up_kb_s: r1(sensors.net_up_kb_s),
+                ram_label: if is_first { self.ram_label.clone() } else { None },
+                disk_label,
+                cpu_per_core_usage: if sensors.cpu_per_core_usage.is_empty() {
+                    None
+                } else {
+                    Some(sensors.cpu_per_core_usage.clone())
+                },
+                cpu_core_topology: if is_first && !self.cpu_core_topology.is_empty() {
+                    Some(self.cpu_core_topology.clone())
+                } else {
+                    None
+                },
             });
         }
         if let Some(t) = sensors.cpu_temp {
@@ -1868,6 +1997,7 @@ impl BenchmarkCapture {
             lsfg_resolution: self.lsfg_resolution,
             samples_json,
             video_path,
+            label: None,
         }
     }
 }
@@ -1920,8 +2050,10 @@ mod tests {
             Some("i5-12400".into()),
             Some("RTX 4060".into()),
             60,
-        );
+        )
+        .with_cpu_topology(vec![vec![0, 1], vec![2, 3]]);
         let s = SensorReading {
+            cpu_per_core_usage: vec![34, 14, 41, 10],
             cpu_temp: Some(68.0),
             gpu_temp: Some(72.0),
             cpu_power_w: Some(45.0),
@@ -1940,6 +2072,9 @@ mod tests {
             Some("DLSS".into()),
             Some(50.0),
             None,
+            None,
+            Some(8.5),
+            Some(12.2),
             &s,
         );
         bench.push_tick(
@@ -1950,13 +2085,18 @@ mod tests {
             Some("DLSS".into()),
             Some(20.0),
             None,
+            None,
+            Some(20.0),
+            Some(28.0),
             &s,
         );
         assert_eq!(bench.remaining_s(), 58);
 
         let rec = bench.finish(None);
         assert_eq!(rec.game_name, "ForHonor");
-        assert!(rec.samples_json.is_some());
+        let sj = rec.samples_json.as_deref().expect("samples_json expected");
+        assert!(sj.contains("\"cpuPerCoreUsage\":[34,14,41,10]"));
+        assert!(sj.contains("\"cpuCoreTopology\":[[0,1],[2,3]]"));
         assert_eq!(rec.graphics_api.as_deref(), Some("D3D12"));
         assert_eq!(rec.framegen_tech.as_deref(), Some("DLSS"));
         assert!((rec.base_fps_avg.unwrap() - 35.0).abs() < 0.01);
@@ -2019,5 +2159,45 @@ mod tests {
                 Some("D3D11")
             );
         }
+    }
+
+    #[test]
+    fn holds_single_tick_etw_jitter_but_clears_on_real_pause() {
+        let mut rec = SessionRecorder::with_presentmon("s1".into(), 42, None, None, None);
+        let sensors = SensorReading::default();
+
+        // 1. Active rendering tick: 100 FPS (10ms frametime), GPU busy 8.5ms, Latency 15.0ms
+        let active = PresentMonTickDrain {
+            frametimes_ms: vec![10.0; 60],
+            app_frames: 60,
+            gen_frames: 0,
+            fg_hint: None,
+            gpu_busy_sum_ms: 8.5 * 60.0,
+            gpu_busy_count: 60,
+            display_latency_sum_ms: 15.0 * 60.0,
+            display_latency_count: 60,
+        };
+        let (fps1, ft1) = rec.tick_with_drain(active, &sensors, false);
+        assert!((fps1.unwrap() - 100.0).abs() < 0.01);
+        assert!((ft1.unwrap() - 10.0).abs() < 0.01);
+        assert_eq!(rec.gpu_busy_ms(), Some(8.5));
+        assert_eq!(rec.fps_samples.len(), 1);
+
+        // 2. Single empty tick (ETW/pipe delivery jitter): holds over cleanly without polluting fps_samples
+        let (fps2, ft2) = rec.tick_with_drain(PresentMonTickDrain::default(), &sensors, false);
+        assert!((fps2.unwrap() - 100.0).abs() < 0.01);
+        assert!((ft2.unwrap() - 10.0).abs() < 0.01);
+        assert_eq!(rec.gpu_busy_ms(), Some(8.5));
+        assert_eq!(rec.display_latency_ms(), Some(15.0));
+        assert_eq!(rec.consecutive_empty_ticks(), 1);
+        assert_eq!(rec.fps_samples.len(), 1);
+
+        // 3. Second consecutive empty tick (real loading screen / Alt-Tab): clears honestly to None
+        let (fps3, ft3) = rec.tick_with_drain(PresentMonTickDrain::default(), &sensors, false);
+        assert_eq!(fps3, None);
+        assert_eq!(ft3, None);
+        assert_eq!(rec.gpu_busy_ms(), None);
+        assert_eq!(rec.display_latency_ms(), None);
+        assert_eq!(rec.consecutive_empty_ticks(), 2);
     }
 }

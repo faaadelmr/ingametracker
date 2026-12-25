@@ -21,6 +21,12 @@ pub struct Database {
     path: PathBuf,
 }
 
+pub const DEFAULT_TELEMETRY_FLUSH_S: u32 = 60;
+
+fn default_telemetry_flush_interval_s() -> u32 {
+    DEFAULT_TELEMETRY_FLUSH_S
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -28,6 +34,8 @@ pub struct AppSettings {
     pub theme: String,
     pub afk_threshold_minutes: u32,
     pub sample_retention_days: u32,
+    #[serde(default = "default_telemetry_flush_interval_s")]
+    pub telemetry_flush_interval_s: u32,
     pub start_minimized: bool,
     pub active_playtime_primary: bool,
 }
@@ -39,6 +47,7 @@ impl Default for AppSettings {
             theme: "system".to_string(),
             afk_threshold_minutes: 5,
             sample_retention_days: 14,
+            telemetry_flush_interval_s: DEFAULT_TELEMETRY_FLUSH_S,
             start_minimized: true,
             active_playtime_primary: true,
         }
@@ -129,6 +138,8 @@ pub struct BenchmarkRecord {
     pub samples_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -488,6 +499,10 @@ pub struct RemoteBenchmark {
     pub base_fps_avg: Option<f64>,
     #[serde(default)]
     pub lsfg_resolution: Option<String>,
+    #[serde(default)]
+    pub samples_json: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -509,7 +524,7 @@ pub struct MergeSummary {
     pub samples_merged: usize,
 }
 
-const SCHEMA_VERSION: u32 = 10;
+const SCHEMA_VERSION: u32 = 11;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -790,6 +805,14 @@ impl Database {
             let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN base_fps_avg REAL", []);
             let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN lsfg_resolution TEXT", []);
             conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '10')",
+                [],
+            )?;
+        }
+
+        if current_version < 11 {
+            let _ = conn.execute("ALTER TABLE benchmarks ADD COLUMN label TEXT", []);
+            conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?1)",
                 params![SCHEMA_VERSION.to_string()],
             )?;
@@ -848,6 +871,11 @@ impl Database {
                 .get("sample_retention_days")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(defaults.sample_retention_days),
+            telemetry_flush_interval_s: map
+                .get("telemetry_flush_interval_s")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| v.clamp(5, 300))
+                .unwrap_or(defaults.telemetry_flush_interval_s),
             start_minimized: map
                 .get("start_minimized")
                 .and_then(|v| v.parse().ok())
@@ -872,6 +900,10 @@ impl Database {
             (
                 "sample_retention_days",
                 settings.sample_retention_days.to_string(),
+            ),
+            (
+                "telemetry_flush_interval_s",
+                settings.telemetry_flush_interval_s.clamp(5, 300).to_string(),
             ),
             ("start_minimized", settings.start_minimized.to_string()),
             (
@@ -1351,7 +1383,7 @@ impl Database {
                 cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                 cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
                 framegen_tech, base_fps_avg, lsfg_resolution,
-                samples_json, video_path
+                samples_json, video_path, label
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
@@ -1359,7 +1391,7 @@ impl Database {
                 ?16, ?17, ?18, ?19,
                 ?20, ?21, ?22, ?23, ?24,
                 ?25, ?26, ?27,
-                ?28, ?29
+                ?28, ?29, ?30
             )",
             params![
                 b.id,
@@ -1391,6 +1423,7 @@ impl Database {
                 b.lsfg_resolution,
                 b.samples_json,
                 b.video_path,
+                b.label,
             ],
         )?;
         Ok(())
@@ -1405,7 +1438,7 @@ impl Database {
                     cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                     cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
                     framegen_tech, base_fps_avg, lsfg_resolution,
-                    samples_json, video_path
+                    samples_json, video_path, label
              FROM benchmarks
              ORDER BY started_at DESC
              LIMIT ?1",
@@ -1442,10 +1475,167 @@ impl Database {
                     lsfg_resolution: row.get(26)?,
                     samples_json: row.get(27)?,
                     video_path: row.get(28)?,
+                    label: row.get(29)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_benchmark_by_id(&self, id: &str) -> Result<Option<BenchmarkRecord>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, game_id, game_name, started_at, duration_s,
+                    graphics_api, resolution, cpu_name, gpu_name,
+                    fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                    cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                    cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                    framegen_tech, base_fps_avg, lsfg_resolution,
+                    samples_json, video_path, label
+             FROM benchmarks
+             WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(BenchmarkRecord {
+                    id: row.get(0)?,
+                    game_id: row.get(1)?,
+                    game_name: row.get(2)?,
+                    started_at: row.get(3)?,
+                    duration_s: row.get(4)?,
+                    graphics_api: row.get(5)?,
+                    resolution: row.get(6)?,
+                    cpu_name: row.get(7)?,
+                    gpu_name: row.get(8)?,
+                    fps_avg: row.get(9)?,
+                    fps_min: row.get(10)?,
+                    fps_max: row.get(11)?,
+                    fps_low1: row.get(12)?,
+                    fps_low01: row.get(13)?,
+                    frametime_avg_ms: row.get(14)?,
+                    cpu_temp_avg: row.get(15)?,
+                    cpu_temp_max: row.get(16)?,
+                    gpu_temp_avg: row.get(17)?,
+                    gpu_temp_max: row.get(18)?,
+                    cpu_power_avg: row.get(19)?,
+                    gpu_power_avg: row.get(20)?,
+                    vram_max_mb: row.get(21)?,
+                    game_ram_max_mb: row.get(22)?,
+                    sys_ram_max_mb: row.get(23)?,
+                    framegen_tech: row.get(24)?,
+                    base_fps_avg: row.get(25)?,
+                    lsfg_resolution: row.get(26)?,
+                    samples_json: row.get(27)?,
+                    video_path: row.get(28)?,
+                    label: row.get(29)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    /// Upsert a benchmark imported from a `.igtbench` package.
+    /// If the benchmark ID already exists locally (e.g. from Cloud Sync), enriches missing
+    /// `samples_json`, `video_path`, and `label` without duplicating the entry.
+    pub fn upsert_imported_benchmark(&self, b: &BenchmarkRecord) -> Result<BenchmarkRecord, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let resolved_game_id: String = conn
+            .query_row(
+                "SELECT id FROM games WHERE id = ?1 OR LOWER(name) = LOWER(?2) LIMIT 1",
+                params![b.game_id, b.game_name],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| b.game_id.clone());
+
+        conn.execute(
+            "INSERT INTO benchmarks (
+                id, game_id, game_name, started_at, duration_s,
+                graphics_api, resolution, cpu_name, gpu_name,
+                fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
+                cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
+                cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
+                framegen_tech, base_fps_avg, lsfg_resolution,
+                samples_json, video_path, label
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24,
+                ?25, ?26, ?27,
+                ?28, ?29, ?30
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                samples_json = COALESCE(excluded.samples_json, benchmarks.samples_json),
+                video_path = COALESCE(excluded.video_path, benchmarks.video_path),
+                label = COALESCE(excluded.label, benchmarks.label)",
+            params![
+                b.id,
+                resolved_game_id,
+                b.game_name,
+                b.started_at,
+                b.duration_s,
+                b.graphics_api,
+                b.resolution,
+                b.cpu_name,
+                b.gpu_name,
+                b.fps_avg,
+                b.fps_min,
+                b.fps_max,
+                b.fps_low1,
+                b.fps_low01,
+                b.frametime_avg_ms,
+                b.cpu_temp_avg,
+                b.cpu_temp_max,
+                b.gpu_temp_avg,
+                b.gpu_temp_max,
+                b.cpu_power_avg,
+                b.gpu_power_avg,
+                b.vram_max_mb,
+                b.game_ram_max_mb,
+                b.sys_ram_max_mb,
+                b.framegen_tech,
+                b.base_fps_avg,
+                b.lsfg_resolution,
+                b.samples_json,
+                b.video_path,
+                b.label,
+            ],
+        )?;
+
+        let mut out = b.clone();
+        out.game_id = resolved_game_id;
+        Ok(out)
+    }
+
+    pub fn update_benchmark_label(
+        &self,
+        id: &str,
+        label: Option<&str>,
+    ) -> Result<Option<String>, DbError> {
+        let cleaned = label
+            .map(|s| s.trim().chars().take(80).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE benchmarks SET label = ?1, synced_at = NULL WHERE id = ?2",
+            params![cleaned, id],
+        )?;
+        Ok(cleaned)
+    }
+
+    pub fn attach_benchmark_video(
+        &self,
+        id: &str,
+        video_path: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let n = conn.execute(
+            "UPDATE benchmarks SET video_path = ?1 WHERE id = ?2",
+            params![video_path, id],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn list_benchmark_video_paths(&self) -> Result<Vec<String>, DbError> {
@@ -1457,6 +1647,18 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_benchmark_video_path(&self, id: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT video_path FROM benchmarks WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten().filter(|s| !s.trim().is_empty()))
+        .map_err(DbError::from)
     }
 
     pub fn delete_benchmark(&self, id: &str) -> Result<(), DbError> {
@@ -2300,6 +2502,11 @@ impl Database {
         } else {
             false
         };
+        let bak_has_bench_label = if bak_has_benchmarks {
+            bak_has_col("benchmarks", "label")?
+        } else {
+            false
+        };
 
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
@@ -2558,15 +2765,16 @@ impl Database {
             } else {
                 "NULL, NULL"
             };
+            let bench_label_expr = if bak_has_bench_label { "label" } else { "NULL" };
             let sel_sql = format!(
                 "SELECT id, game_id, game_name, started_at, duration_s,
                         graphics_api, resolution, cpu_name, gpu_name,
                         fps_avg, fps_min, fps_max, fps_low1, fps_low01, frametime_avg_ms,
                         cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                         cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, {},
-                        {}, {}
+                        {}, {}, {}
                  FROM benchmarks",
-                bench_sys_ram_expr, bench_fg_expr, bench_v6_expr
+                bench_sys_ram_expr, bench_fg_expr, bench_v6_expr, bench_label_expr
             );
             let mut sel = bak_conn.prepare(&sel_sql)?;
             let mut ins = tx.prepare(
@@ -2577,8 +2785,8 @@ impl Database {
                   cpu_temp_avg, cpu_temp_max, gpu_temp_avg, gpu_temp_max,
                   cpu_power_avg, gpu_power_avg, vram_max_mb, game_ram_max_mb, sys_ram_max_mb,
                   framegen_tech, base_fps_avg, lsfg_resolution,
-                  samples_json, video_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+                  samples_json, video_path, label)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
             )?;
             let mut rows = sel.query([])?;
             while let Some(r) = rows.next()? {
@@ -2612,6 +2820,7 @@ impl Database {
                     r.get::<_, Option<String>>(26)?,
                     r.get::<_, Option<String>>(27)?,
                     r.get::<_, Option<String>>(28)?,
+                    r.get::<_, Option<String>>(29)?,
                 ]);
             }
         }

@@ -126,7 +126,7 @@ pub fn normalize_layout(layout: &str) -> String {
 pub const DEFAULT_CPU_ORDER: [&str; 5] = ["usage", "temp", "clock", "power", "cores"];
 pub const DEFAULT_GPU_ORDER: [&str; 5] = ["usage", "temp", "vram", "clock", "power"];
 pub const DEFAULT_RAM_ORDER: [&str; 2] = ["game", "system"];
-pub const DEFAULT_DISK_ORDER: [&str; 3] = ["speed", "active", "response"];
+pub const DEFAULT_DISK_ORDER: [&str; 4] = ["speed", "temp", "active", "response"];
 pub const DEFAULT_NETWORK_ORDER: [&str; 2] = ["down", "up"];
 pub const DEFAULT_FPS_ORDER: [&str; 6] =
     ["framegen", "avg", "low1", "low01", "frametime", "latency"];
@@ -276,7 +276,7 @@ fn default_v_ram() -> Vec<Vec<String>> {
     make_rows(&[&["game", "system"]])
 }
 fn default_v_disk() -> Vec<Vec<String>> {
-    make_rows(&[&["speed"], &["active", "response"]])
+    make_rows(&[&["speed", "temp"], &["active", "response"]])
 }
 fn default_v_network() -> Vec<Vec<String>> {
     make_rows(&[&["down", "up"]])
@@ -435,6 +435,8 @@ pub struct OverlayConfig {
     pub show_disk_active: bool,
     #[serde(default)]
     pub show_disk_response: bool,
+    #[serde(default = "default_true")]
+    pub show_disk_temp: bool,
     #[serde(default)]
     pub show_network: bool,
     #[serde(default = "default_true")]
@@ -443,6 +445,8 @@ pub struct OverlayConfig {
     pub show_net_up: bool,
     #[serde(default = "default_row_order")]
     pub row_order: Vec<String>,
+    #[serde(default)]
+    pub vertical_row_order: Vec<String>,
     #[serde(default = "default_layout")]
     pub layout: String, // "horizontal" | "vertical" (extensible for future layouts)
     #[serde(default)]
@@ -476,6 +480,8 @@ pub struct OverlayConfig {
     pub show_lsfg_res: bool,
     #[serde(default = "default_benchmark_duration_s")]
     pub benchmark_duration_s: u32,
+    #[serde(default)]
+    pub hide_overlay_during_benchmark: bool,
     #[serde(default)]
     pub record_benchmark_video: bool,
     #[serde(default = "default_video_codec")]
@@ -525,10 +531,12 @@ impl Default for OverlayConfig {
             show_disk_speed: true,
             show_disk_active: true,
             show_disk_response: false,
+            show_disk_temp: true,
             show_network: false,
             show_net_down: true,
             show_net_up: true,
             row_order: default_row_order(),
+            vertical_row_order: default_row_order(),
             layout: default_layout(),
             metric_orders: MetricOrders::default(),
             vertical_groups: VerticalGroups::default(),
@@ -546,6 +554,7 @@ impl Default for OverlayConfig {
             show_lsfg_fps: true,
             show_lsfg_res: true,
             benchmark_duration_s: default_benchmark_duration_s(),
+            hide_overlay_during_benchmark: false,
             record_benchmark_video: false,
             benchmark_video_codec: default_video_codec(),
             benchmark_video_quality: default_video_quality(),
@@ -612,6 +621,18 @@ impl OverlayState {
     }
 }
 
+impl OverlayConfig {
+    /// Returns the normalized row order for the currently active layout (`horizontal` vs `vertical`),
+    /// preserving independent arrangements for each layout.
+    pub fn active_row_order(&self) -> Vec<String> {
+        if self.layout.eq_ignore_ascii_case("vertical") && !self.vertical_row_order.is_empty() {
+            normalize_row_order(&self.vertical_row_order)
+        } else {
+            normalize_row_order(&self.row_order)
+        }
+    }
+}
+
 pub fn load_config(db: &Database) -> OverlayConfig {
     let mut cfg = db
         .get_setting_raw("overlay_config")
@@ -621,6 +642,11 @@ pub fn load_config(db: &Database) -> OverlayConfig {
         .unwrap_or_default();
     cfg.opacity = cfg.opacity.clamp(MIN_OVERLAY_OPACITY, 100);
     cfg.row_order = normalize_row_order(&cfg.row_order);
+    cfg.vertical_row_order = if cfg.vertical_row_order.is_empty() {
+        cfg.row_order.clone()
+    } else {
+        normalize_row_order(&cfg.vertical_row_order)
+    };
     cfg.layout = normalize_layout(&cfg.layout);
     cfg.metric_orders = cfg.metric_orders.normalized();
     cfg.vertical_groups = cfg.vertical_groups.normalized();
@@ -631,6 +657,11 @@ pub fn save_config(db: &Database, cfg: &OverlayConfig) -> Result<(), String> {
     let mut normalized = cfg.clone();
     normalized.opacity = normalized.opacity.clamp(MIN_OVERLAY_OPACITY, 100);
     normalized.row_order = normalize_row_order(&normalized.row_order);
+    normalized.vertical_row_order = if normalized.vertical_row_order.is_empty() {
+        normalized.row_order.clone()
+    } else {
+        normalize_row_order(&normalized.vertical_row_order)
+    };
     normalized.layout = normalize_layout(&normalized.layout);
     normalized.metric_orders = normalized.metric_orders.normalized();
     normalized.vertical_groups = normalized.vertical_groups.normalized();

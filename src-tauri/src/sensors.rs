@@ -65,6 +65,8 @@ pub struct SensorReading {
     #[serde(default)]
     pub disk_response_ms: Option<f64>,
     #[serde(default)]
+    pub disk_temp: Option<f64>,
+    #[serde(default)]
     pub net_down_kb_s: Option<f64>,
     #[serde(default)]
     pub net_up_kb_s: Option<f64>,
@@ -82,6 +84,29 @@ pub fn extract_drive_letter(path: &str) -> Option<String> {
         return Some(format!("{letter}:"));
     }
     None
+}
+
+/// Formats a concise storage channel label like `"Disk D: SSD"`, `"Disk C: NVMe"`, or `"Disk D: HDD"`.
+pub fn format_disk_label(drive: Option<&str>, media_type: Option<&str>) -> String {
+    match (
+        drive.map(str::trim).filter(|s| !s.is_empty()),
+        media_type.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(drv), Some(kind)) => format!("Disk {drv} {kind}"),
+        (Some(drv), None) => format!("Disk {drv}"),
+        (None, Some(kind)) => format!("Disk {kind}"),
+        (None, None) => "Disk".to_string(),
+    }
+}
+
+/// Resolves a drive + storage media label (e.g. `"Disk D: HDD"`, `"Disk C: NVMe"`) for a local path.
+pub fn resolve_disk_label_for_path(path: &str) -> Option<String> {
+    let drv = extract_drive_letter(path)?;
+    #[cfg(windows)]
+    let media = pdh_disk::detect_drive_media_type(&drv);
+    #[cfg(not(windows))]
+    let media: Option<String> = None;
+    Some(format_disk_label(Some(&drv), media.as_deref()))
 }
 
 fn default_system_drive() -> String {
@@ -513,11 +538,13 @@ mod pdh_disk {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
+    use std::time::{Duration, Instant};
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::{
-        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, StorageDeviceProperty,
-        StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
-        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, StorageAdapterTemperatureProperty,
+        StorageDeviceProperty, StorageDeviceSeekPenaltyProperty, StorageDeviceTemperatureProperty,
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+        STORAGE_TEMPERATURE_DATA_DESCRIPTOR, VOLUME_DISK_EXTENTS,
     };
 
     const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
@@ -558,9 +585,7 @@ mod pdh_disk {
         Some(OwnedHandle(h))
     }
 
-    /// Detects `"NVMe"`, `"SSD"`, or `"HDD"` for a Windows drive like `"D:"` using zero-admin
-    /// Win32 storage IOCTLs (mirrors Windows Task Manager's drive type classification).
-    pub fn detect_drive_media_type(drive: &str) -> Option<String> {
+    fn resolve_disk_number(drive: &str) -> Option<u32> {
         let vol_path = format!(r"\\.\{drive}");
         let vol = open_device_metadata(&vol_path)?;
 
@@ -581,9 +606,59 @@ mod pdh_disk {
         if ok.is_err() || extents.NumberOfDiskExtents == 0 {
             return None;
         }
-        let disk_num = extents.Extents[0].DiskNumber;
-        drop(vol);
+        Some(extents.Extents[0].DiskNumber)
+    }
 
+    /// Queries the drive's current temperature in °C via zero-admin `IOCTL_STORAGE_QUERY_PROPERTY`
+    /// (`StorageDeviceTemperatureProperty`, falling back to `StorageAdapterTemperatureProperty`).
+    pub fn query_disk_temp_c(disk_num: u32) -> Option<f64> {
+        let phys_path = format!(r"\\.\PhysicalDrive{disk_num}");
+        let phys = open_device_metadata(&phys_path)?;
+
+        for prop_id in [
+            StorageDeviceTemperatureProperty,
+            StorageAdapterTemperatureProperty,
+        ] {
+            let mut query = STORAGE_PROPERTY_QUERY {
+                PropertyId: prop_id,
+                QueryType: PropertyStandardQuery,
+                AdditionalParameters: [0],
+            };
+            let mut buf = [0u8; 512];
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    phys.0,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    Some((&mut query as *mut STORAGE_PROPERTY_QUERY).cast()),
+                    std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                    Some(buf.as_mut_ptr().cast()),
+                    buf.len() as u32,
+                    Some(&mut returned),
+                    None,
+                )
+            };
+            if ok.is_ok()
+                && (returned as usize) >= std::mem::size_of::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>()
+            {
+                let desc = unsafe {
+                    &*(buf.as_ptr().cast::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>())
+                };
+                if desc.InfoCount > 0 {
+                    let temp_c = desc.TemperatureInfo[0].Temperature;
+                    if (1..=120).contains(&temp_c) {
+                        return Some(f64::from(temp_c));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Detects `"NVMe"`, `"SSD"`, or `"HDD"` for a Windows drive like `"D:"` using zero-admin
+    /// Win32 storage IOCTLs (mirrors Windows Task Manager's drive type classification).
+    pub fn detect_drive_media_type(drive: &str) -> Option<String> {
+        let disk_num = resolve_disk_number(drive)?;
         let phys_path = format!(r"\\.\PhysicalDrive{disk_num}");
         let phys = open_device_metadata(&phys_path)?;
 
@@ -654,11 +729,15 @@ mod pdh_disk {
         pub write_mb_s: Option<f64>,
         pub active_pct: Option<f64>,
         pub response_ms: Option<f64>,
+        pub temp_c: Option<f64>,
     }
 
     pub struct PdhDiskReader {
         drive: String,
+        disk_num: Option<u32>,
         media_type: Option<String>,
+        cached_temp_c: Option<f64>,
+        last_temp_poll: Instant,
         query: PDH_HQUERY,
         read_counter: PDH_HCOUNTER,
         write_counter: PDH_HCOUNTER,
@@ -721,10 +800,15 @@ mod pdh_disk {
 
                 // Prime first baseline sample (PDH rate counters require 2 collections)
                 let primed = PdhCollectQueryData(query) == 0;
+                let disk_num = resolve_disk_number(drive);
                 let media_type = detect_drive_media_type(drive);
+                let cached_temp_c = disk_num.and_then(query_disk_temp_c);
                 Some(Self {
                     drive: drive.to_string(),
+                    disk_num,
                     media_type,
+                    cached_temp_c,
+                    last_temp_poll: Instant::now(),
                     query,
                     read_counter,
                     write_counter,
@@ -753,12 +837,19 @@ mod pdh_disk {
                     return DiskSample::default();
                 }
             }
+            if self.last_temp_poll.elapsed() >= Duration::from_secs(3) {
+                if let Some(num) = self.disk_num {
+                    self.cached_temp_c = query_disk_temp_c(num);
+                }
+                self.last_temp_poll = Instant::now();
+            }
             const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
             DiskSample {
                 read_mb_s: read_double(self.read_counter).map(|b| (b / BYTES_PER_MIB).max(0.0)),
                 write_mb_s: read_double(self.write_counter).map(|b| (b / BYTES_PER_MIB).max(0.0)),
                 active_pct: read_double(self.active_counter).map(|p| p.clamp(0.0, 100.0)),
                 response_ms: read_double(self.response_counter).map(|s| (s * 1000.0).max(0.0)),
+                temp_c: self.cached_temp_c,
             }
         }
     }
@@ -1115,6 +1206,9 @@ impl SensorHub {
                 reading.disk_write_mb_s = ds.write_mb_s;
                 reading.disk_active_pct = ds.active_pct;
                 reading.disk_response_ms = ds.response_ms;
+                if reading.disk_temp.is_none() {
+                    reading.disk_temp = ds.temp_c;
+                }
             }
         }
 

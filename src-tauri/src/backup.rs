@@ -232,6 +232,7 @@ mod tests {
             lsfg_resolution: None,
             samples_json: Some("[{\"t\":1,\"fps\":88.4}]".into()),
             video_path: None,
+            label: Some("High · DLSS Q".into()),
         })
         .unwrap();
 

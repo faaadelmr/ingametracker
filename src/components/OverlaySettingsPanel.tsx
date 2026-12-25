@@ -9,6 +9,7 @@ import {
   DEFAULT_OVERLAY_VERTICAL_GROUPS,
   detectHardware,
   enableCpuTempService,
+  getActiveOverlayRowOrder,
   getOverlayConfig,
   HardwareInfo,
   MAX_VERTICAL_ROW_ITEMS,
@@ -122,12 +123,19 @@ export default function OverlaySettingsPanel({
     rects: { top: number; height: number; midY: number }[];
   } | null>(null);
 
-  const orderedRows = normalizeOverlayRowOrder(config.rowOrder);
   const activeLayout: OverlayLayout = normalizeOverlayLayout(config.layout);
+  const horizontalRowOrder = normalizeOverlayRowOrder(config.rowOrder);
+  const verticalRowOrder = normalizeOverlayRowOrder(
+    config.verticalRowOrder && config.verticalRowOrder.length > 0
+      ? config.verticalRowOrder
+      : horizontalRowOrder,
+  );
+  const orderedRows = activeLayout === "vertical" ? verticalRowOrder : horizontalRowOrder;
   const metricOrders = normalizeOverlayMetricOrders(config.metricOrders);
   const verticalGroups = normalizeOverlayVerticalGroups(config.verticalGroups);
   const isCustomRowOrder =
-    orderedRows.some((key, idx) => key !== DEFAULT_OVERLAY_ROW_ORDER[idx]) ||
+    horizontalRowOrder.some((key, idx) => key !== DEFAULT_OVERLAY_ROW_ORDER[idx]) ||
+    verticalRowOrder.some((key, idx) => key !== DEFAULT_OVERLAY_ROW_ORDER[idx]) ||
     (Object.keys(DEFAULT_OVERLAY_METRIC_ORDERS) as (keyof OverlayMetricOrders)[]).some((grp) =>
       metricOrders[grp].some((k, idx) => k !== DEFAULT_OVERLAY_METRIC_ORDERS[grp][idx]),
     ) ||
@@ -660,7 +668,11 @@ export default function OverlaySettingsPanel({
       const next = [...sess.order];
       next.splice(sess.fromIdx, 1);
       next.splice(sess.toIdx, 0, sess.rowKey);
-      update({ rowOrder: next });
+      if (activeLayout === "vertical") {
+        update({ verticalRowOrder: next });
+      } else {
+        update({ rowOrder: next });
+      }
     }
   };
 
@@ -853,6 +865,7 @@ export default function OverlaySettingsPanel({
                   showRamSystem: true,
                   showDisk: false,
                   showDiskSpeed: true,
+                  showDiskTemp: true,
                   showDiskActive: true,
                   showDiskResponse: false,
                   showNetwork: false,
@@ -903,6 +916,7 @@ export default function OverlaySettingsPanel({
                   showRamSystem: true,
                   showDisk: true,
                   showDiskSpeed: true,
+                  showDiskTemp: true,
                   showDiskActive: true,
                   showDiskResponse: true,
                   showNetwork: true,
@@ -995,6 +1009,21 @@ export default function OverlaySettingsPanel({
 
         <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-[var(--surface-elevated)]/35">
           <div className="min-w-0">
+            <div className="text-xs font-semibold">{t("overlay.hideDuringBenchmark")}</div>
+            <div className="mt-0.5 text-[11px] leading-snug text-[var(--ink-secondary)]">
+              {t("overlay.hideDuringBenchmarkHint")}
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(config.hideOverlayDuringBenchmark)}
+            onChange={(e) => update({ hideOverlayDuringBenchmark: e.target.checked })}
+            className="h-4 w-4 shrink-0 accent-emerald-500"
+          />
+        </label>
+
+        <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3 transition-colors hover:bg-[var(--surface-elevated)]/35">
+          <div className="min-w-0">
             <div className="text-xs font-semibold">{t("overlay.recordVideo")}</div>
             <div className="mt-0.5 text-[11px] leading-snug text-[var(--ink-secondary)]">
               {t("overlay.recordVideoHint")}
@@ -1043,94 +1072,96 @@ export default function OverlaySettingsPanel({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[var(--ink-secondary)]">
-                {t("overlay.videoBitrate")}
-              </label>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <div className="relative min-w-[116px] flex-1">
-                  <input
-                    type="number"
-                    min={4}
-                    max={120}
-                    step={2}
-                    value={bitrateDraft}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setBitrateDraft(raw);
-                      const n = parseInt(raw, 10);
-                      if (Number.isFinite(n) && n >= 4 && n <= 120) {
-                        const next = { ...config, benchmarkVideoBitrateMbps: n };
-                        setConfig(next);
-                        saveOverlayConfig(next);
-                      }
-                    }}
-                    onBlur={() => commitVideoBitrate(bitrateDraft)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        commitVideoBitrate(bitrateDraft);
-                      }
-                    }}
-                    className="igt-input w-full py-1.5 pl-3 pr-12 font-mono text-xs"
-                  />
-                  <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--ink-muted)]">
-                    Mbps
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {[12, 20, 30, 50].map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => update({ benchmarkVideoBitrateMbps: preset })}
-                      className={`rounded-md border px-2 py-1.5 font-mono text-[11px] font-semibold transition-colors ${(config.benchmarkVideoBitrateMbps || 24) === preset
-                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]"
-                        : "border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                        }`}
-                    >
-                      {preset}M
-                    </button>
-                  ))}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="min-w-0 space-y-1.5">
+                <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+                  {t("overlay.videoBitrate")}
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="relative min-w-[96px] flex-1">
+                    <input
+                      type="number"
+                      min={4}
+                      max={120}
+                      step={2}
+                      value={bitrateDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setBitrateDraft(raw);
+                        const n = parseInt(raw, 10);
+                        if (Number.isFinite(n) && n >= 4 && n <= 120) {
+                          const next = { ...config, benchmarkVideoBitrateMbps: n };
+                          setConfig(next);
+                          saveOverlayConfig(next);
+                        }
+                      }}
+                      onBlur={() => commitVideoBitrate(bitrateDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          commitVideoBitrate(bitrateDraft);
+                        }
+                      }}
+                      className="igt-input w-full py-1.5 pl-3 pr-12 font-mono text-xs"
+                    />
+                    <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-[var(--ink-muted)]">
+                      Mbps
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {[12, 20, 30, 50].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => update({ benchmarkVideoBitrateMbps: preset })}
+                        className={`rounded-md border px-2 py-1.5 font-mono text-[11px] font-semibold transition-colors ${(config.benchmarkVideoBitrateMbps || 24) === preset
+                          ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]"
+                          : "border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                          }`}
+                      >
+                        {preset}M
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[var(--ink-secondary)]">
-                {t("overlay.videoDir")}
-              </label>
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={config.benchmarkVideoDir || ""}
-                  onChange={(e) => update({ benchmarkVideoDir: e.target.value })}
-                  placeholder={t("overlay.videoDirDefault")}
-                  className="igt-input min-w-0 flex-1 px-3 py-1.5 font-mono text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const picked = await pickVideoSaveDir();
-                    if (picked) {
-                      update({ benchmarkVideoDir: picked });
-                    }
-                  }}
-                  className="igt-btn-secondary shrink-0"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  {t("library.browse")}
-                </button>
-                {config.benchmarkVideoDir && (
+              <div className="min-w-0 space-y-1.5">
+                <label className="block text-xs font-medium text-[var(--ink-secondary)]">
+                  {t("overlay.videoDir")}
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={config.benchmarkVideoDir || ""}
+                    onChange={(e) => update({ benchmarkVideoDir: e.target.value })}
+                    placeholder={t("overlay.videoDirDefault")}
+                    className="igt-input min-w-0 flex-1 px-3 py-1.5 font-mono text-xs"
+                  />
                   <button
                     type="button"
-                    onClick={() => update({ benchmarkVideoDir: "" })}
+                    onClick={async () => {
+                      const picked = await pickVideoSaveDir();
+                      if (picked) {
+                        update({ benchmarkVideoDir: picked });
+                      }
+                    }}
                     className="igt-btn-secondary shrink-0"
-                    title={t("overlay.videoDirReset")}
                   >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {t("overlay.videoDirReset")}
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {t("library.browse")}
                   </button>
-                )}
+                  {config.benchmarkVideoDir && (
+                    <button
+                      type="button"
+                      onClick={() => update({ benchmarkVideoDir: "" })}
+                      className="igt-btn-secondary shrink-0"
+                      title={t("overlay.videoDirReset")}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {t("overlay.videoDirReset")}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -1185,6 +1216,7 @@ export default function OverlaySettingsPanel({
                   onClick={() =>
                     update({
                       rowOrder: [...DEFAULT_OVERLAY_ROW_ORDER],
+                      verticalRowOrder: [...DEFAULT_OVERLAY_ROW_ORDER],
                       metricOrders: {
                         cpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.cpu],
                         gpu: [...DEFAULT_OVERLAY_METRIC_ORDERS.gpu],
@@ -1376,6 +1408,12 @@ export default function OverlaySettingsPanel({
                       checked: config.showDiskSpeed,
                       unavailable: liveSensors !== null && liveSensors.diskReadMbS == null,
                       onChange: (v: boolean) => update({ showDiskSpeed: v }),
+                    },
+                    temp: {
+                      label: "Temp °C",
+                      checked: config.showDiskTemp,
+                      unavailable: liveSensors !== null && liveSensors.diskTemp == null,
+                      onChange: (v: boolean) => update({ showDiskTemp: v }),
                     },
                     active: {
                       label: "Active %",
@@ -1620,37 +1658,44 @@ export default function OverlaySettingsPanel({
 
                 const verticalShortLabel = (
                   grp: keyof OverlayVerticalGroups,
-                  firstKey: string,
+                  subRow: string[],
                 ) => {
+                  if (subRow.length > 1) {
+                    if (grp === "ram") return "RAM";
+                    if (grp === "network") return "Network";
+                    if (grp === "bottleneck") return "Bottleneck";
+                  }
+                  const firstKey = subRow[0] ?? "";
                   const map: Record<string, string> = {
-                    "cpu:usage": "C.USAGE",
-                    "cpu:temp": "C.TEMP",
-                    "cpu:clock": "C.CLK",
-                    "cpu:power": "C.PWR",
-                    "cpu:cores": "CORES",
-                    "gpu:usage": "G.USAGE",
-                    "gpu:temp": "G.TEMP",
+                    "cpu:usage": "CPU Usage",
+                    "cpu:temp": "CPU Temp",
+                    "cpu:clock": "CPU Clock",
+                    "cpu:power": "CPU Power",
+                    "cpu:cores": "CPU Cores",
+                    "gpu:usage": "GPU Usage",
+                    "gpu:temp": "GPU Temp",
                     "gpu:vram": "VRAM",
-                    "gpu:clock": "G.CLK",
-                    "gpu:power": "G.PWR",
-                    "ram:game": "RAM",
-                    "ram:system": "SYS RAM",
-                    "disk:speed": "D.IO",
-                    "disk:active": "D.ACT",
-                    "disk:response": "D.LAT",
-                    "network:down": "DOWN",
-                    "network:up": "UP",
+                    "gpu:clock": "GPU Clock",
+                    "gpu:power": "GPU Power",
+                    "ram:game": "Game RAM",
+                    "ram:system": "Sys RAM",
+                    "disk:speed": "Disk I/O",
+                    "disk:temp": "Disk Temp",
+                    "disk:active": "Disk Active",
+                    "disk:response": "Disk Lat",
+                    "network:down": "Download",
+                    "network:up": "Upload",
                     "fps:fps": "FPS",
-                    "fps:framegen": "FG",
-                    "fps:avg": "AVG",
-                    "fps:low1": "LOW 1%",
-                    "fps:low01": "LOW 0.1%",
-                    "fps:frametime": "FRAMETIME",
-                    "fps:latency": "LATENCY",
-                    "bottleneck:busy": "G.BUSY",
-                    "bottleneck:frametime": "FRAMETIME",
-                    "lsfg:fps": "LS.FPS",
-                    "lsfg:res": "LS.RES",
+                    "fps:framegen": "FrameGen",
+                    "fps:avg": "Avg FPS",
+                    "fps:low1": "1% Low",
+                    "fps:low01": "0.1% Low",
+                    "fps:frametime": "Frametime",
+                    "fps:latency": "Latency",
+                    "bottleneck:busy": "GPU Busy",
+                    "bottleneck:frametime": "Frametime",
+                    "lsfg:fps": "LSFG FPS",
+                    "lsfg:res": "LSFG Res",
                   };
                   return map[`${grp}:${firstKey}`] ?? row.label;
                 };
@@ -1708,7 +1753,7 @@ export default function OverlaySettingsPanel({
                             vDropTarget?.group === rowKey &&
                             vDropTarget.spec.kind === "between" &&
                             vDropTarget.spec.insertRowIdx === verticalGroups[rowKey].length;
-                          const autoLbl = verticalShortLabel(rowKey, subRow[0] ?? "");
+                          const autoLbl = verticalShortLabel(rowKey, subRow);
                           return (
                             <Fragment key={`${rowKey}-sub-${subIdx}`}>
                               {showInsertBefore && (
@@ -1728,7 +1773,7 @@ export default function OverlaySettingsPanel({
                                 }`}
                               >
                                 <span
-                                  className="w-[68px] shrink-0 font-mono text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] select-none"
+                                  className="w-[88px] shrink-0 font-mono text-[10.5px] font-semibold tracking-tight text-[var(--ink-muted)] select-none"
                                   title={t("overlay.verticalSubRowHint")}
                                 >
                                   {autoLbl} :
@@ -2293,7 +2338,11 @@ function InlineOverlayPreview({
   const showTodayRow = config.playtimeMode === "both" || config.playtimeMode === "today";
   const showAllRow = config.playtimeMode === "both" || config.playtimeMode === "all_time";
   const showDiskRow =
-    config.showDisk && (config.showDiskSpeed || config.showDiskActive || config.showDiskResponse);
+    config.showDisk &&
+    (config.showDiskSpeed ||
+      config.showDiskTemp ||
+      config.showDiskActive ||
+      config.showDiskResponse);
   const showNetworkRow = config.showNetwork && (config.showNetDown || config.showNetUp);
   const showBottleneckRow =
     config.showBottleneck && (config.showBottleneckBusy || config.showBottleneckFrametime);
@@ -2445,6 +2494,9 @@ function InlineOverlayPreview({
                 padding: "10px 13px",
                 borderRadius: "10px",
                 opacity: Math.min(1, Math.max(0.15, (config.opacity ?? 100) / 100)),
+                textShadow: config.showBackground
+                  ? undefined
+                  : "-1px -1px 0 rgba(0,0,0,0.95), 1px -1px 0 rgba(0,0,0,0.95), -1px 1px 0 rgba(0,0,0,0.95), 1px 1px 0 rgba(0,0,0,0.95), 0 1px 2px rgba(0,0,0,0.95)",
               }}
               className={`absolute w-max whitespace-nowrap cursor-grab transition-shadow active:cursor-grabbing ${config.showBackground
                 ? "border border-white/15 bg-[#0d1117]/92 shadow-lg"
@@ -2496,25 +2548,37 @@ function InlineOverlayPreview({
 
                     const renderVerticalSubRows = (
                       groupKey: string,
-                      primaryLabel: string,
+                      primaryLabel: string | null,
                       primaryKey: string | null,
                       labelClass: string,
                       subRows: PreviewEntry[][],
+                      multiFallbackLabel?: string,
                     ): ReactNode => {
                       const hasPrimaryKeyRow =
                         primaryKey !== null &&
-                        subRows.some((g) => g.length > 0 && g[0].key === primaryKey);
+                        subRows.some((g) => g.some((e) => e.key === primaryKey));
                       const out: ReactNode[] = [];
                       let rowIdx = 0;
                       for (const entries of subRows) {
                         if (entries.length === 0) continue;
                         const first = entries[0];
                         const isPrimary =
-                          primaryKey && hasPrimaryKeyRow ? first.key === primaryKey : rowIdx === 0;
-                        const rowLabel = isPrimary ? primaryLabel : first.shortLabel;
+                          primaryLabel !== null &&
+                          (primaryKey !== null && hasPrimaryKeyRow
+                            ? entries.some((e) => e.key === primaryKey)
+                            : rowIdx === 0);
+                        const useMultiFallback =
+                          !isPrimary && entries.length > 1 && multiFallbackLabel !== undefined;
+                        const rowLabel = isPrimary
+                          ? primaryLabel
+                          : useMultiFallback
+                            ? multiFallbackLabel
+                            : first.shortLabel;
                         const lineNodes: ReactNode[] = [
                           <Fragment key={first.key}>
-                            {isPrimary ? first.node : (first.soloNode ?? first.node)}
+                            {isPrimary || useMultiFallback
+                              ? first.node
+                              : (first.soloNode ?? first.node)}
                           </Fragment>,
                         ];
                         for (let i = 1; i < entries.length; i += 1) {
@@ -2541,32 +2605,32 @@ function InlineOverlayPreview({
                       );
                     };
 
-                    return normalizeOverlayRowOrder(config.rowOrder).map((rowKey) => {
+                    return getActiveOverlayRowOrder(config).map((rowKey) => {
                       switch (rowKey) {
                         case "cpu": {
                           if (!config.showCpu) return null;
                           const makeCpuEntry = (k: string): PreviewEntry | null => {
                             if (k === "usage" && config.showCpuUsage) {
-                              return { key: k, shortLabel: "C.USAGE", node: <span>38%</span> };
+                              return { key: k, shortLabel: "CPU Usage", node: <span>38%</span> };
                             }
                             if (k === "temp" && config.showCpuTemp && !cpuTempUnavailable) {
                               return {
                                 key: k,
-                                shortLabel: "C.TEMP",
+                                shortLabel: "CPU Temp",
                                 node: <span>54°C</span>,
                               };
                             }
                             if (k === "clock" && config.showCpuClock) {
                               return {
                                 key: k,
-                                shortLabel: "C.CLK",
+                                shortLabel: "CPU Clock",
                                 node: <span className="text-slate-400">4250MHz</span>,
                               };
                             }
                             if (k === "power" && config.showCpuPower) {
                               return {
                                 key: k,
-                                shortLabel: "C.PWR",
+                                shortLabel: "CPU Power",
                                 node: <span className="text-[#fbbf24]">58W</span>,
                               };
                             }
@@ -2595,7 +2659,7 @@ function InlineOverlayPreview({
                               coreRows.push(
                                 <Fragment key={`cpu-cores-${rIdx}`}>
                                   <span className="font-bold text-[#38bdf8]">
-                                    {rIdx === 0 ? (isVertical ? "CORES" : cpuCoresLabel) : ""}
+                                    {rIdx === 0 ? (isVertical ? "CPU Cores" : cpuCoresLabel) : ""}
                                   </span>
                                   {isVertical && (
                                     <span className="font-bold text-slate-400" aria-hidden="true">
@@ -2620,10 +2684,9 @@ function InlineOverlayPreview({
                           if (isVertical) {
                             const hasUsageRow =
                               config.showCpuUsage &&
-                              vgroups.cpu.some((r) => {
-                                const first = r.find((k) => k !== "cores" && makeCpuEntry(k) !== null);
-                                return first === "usage";
-                              });
+                              vgroups.cpu.some((r) =>
+                                r.some((k) => k === "usage" && makeCpuEntry(k) !== null),
+                              );
                             let cpuRowIdx = 0;
                             const out: ReactNode[] = [];
                             vgroups.cpu.forEach((r, subIdx) => {
@@ -2635,7 +2698,7 @@ function InlineOverlayPreview({
                               if (entries.length > 0) {
                                 const first = entries[0];
                                 const isPrimary = hasUsageRow
-                                  ? first.key === "usage"
+                                  ? entries.some((e) => e.key === "usage")
                                   : cpuRowIdx === 0;
                                 const rowLabel = isPrimary ? cpuLabel : first.shortLabel;
                                 out.push(
@@ -2677,10 +2740,10 @@ function InlineOverlayPreview({
                           if (!config.showGpu) return null;
                           const makeGpuEntry = (k: string): PreviewEntry | null => {
                             if (k === "usage" && config.showGpuUsage) {
-                              return { key: k, shortLabel: "G.USAGE", node: <span>96%</span> };
+                              return { key: k, shortLabel: "GPU Usage", node: <span>96%</span> };
                             }
                             if (k === "temp" && config.showGpuTemp) {
-                              return { key: k, shortLabel: "G.TEMP", node: <span>66°C</span> };
+                              return { key: k, shortLabel: "GPU Temp", node: <span>66°C</span> };
                             }
                             if (k === "vram" && config.showGpuVram) {
                               return { key: k, shortLabel: "VRAM", node: <span>{gpuVramText}</span> };
@@ -2688,14 +2751,14 @@ function InlineOverlayPreview({
                             if (k === "clock" && config.showGpuClock) {
                               return {
                                 key: k,
-                                shortLabel: "G.CLK",
+                                shortLabel: "GPU Clock",
                                 node: <span className="text-slate-400">1890MHz</span>,
                               };
                             }
                             if (k === "power" && config.showGpuPower) {
                               return {
                                 key: k,
-                                shortLabel: "G.PWR",
+                                shortLabel: "GPU Power",
                                 node: <span className="text-[#fbbf24]">114W</span>,
                               };
                             }
@@ -2726,12 +2789,12 @@ function InlineOverlayPreview({
                           if (!config.showRam) return null;
                           const makeRamEntry = (k: string): PreviewEntry | null => {
                             if (k === "game" && config.showRamGame) {
-                              return { key: k, shortLabel: "RAM", node: <span>1086MB</span> };
+                              return { key: k, shortLabel: "Game RAM", node: <span>1086MB</span> };
                             }
                             if (k === "system" && config.showRamSystem) {
                               return {
                                 key: k,
-                                shortLabel: "SYS RAM",
+                                shortLabel: "Sys RAM",
                                 node: (
                                   <span className="text-slate-400">
                                     {config.showRamGame
@@ -2747,7 +2810,7 @@ function InlineOverlayPreview({
                           return isVertical
                             ? renderVerticalSubRows(
                                 "ram",
-                                "RAM",
+                                null,
                                 null,
                                 "text-[#a78bfa]",
                                 vgroups.ram.map((r) =>
@@ -2755,6 +2818,7 @@ function InlineOverlayPreview({
                                     .map(makeRamEntry)
                                     .filter((x): x is PreviewEntry => x !== null),
                                 ),
+                                ramLabel,
                               )
                             : renderGroup(
                                 "ram",
@@ -2771,7 +2835,7 @@ function InlineOverlayPreview({
                             if (k === "speed" && config.showDiskSpeed) {
                               return {
                                 key: k,
-                                shortLabel: "D.IO",
+                                shortLabel: "Disk I/O",
                                 node: (
                                   <>
                                     <span>R 45.2MB/s</span>
@@ -2780,17 +2844,24 @@ function InlineOverlayPreview({
                                 ),
                               };
                             }
+                            if (k === "temp" && config.showDiskTemp) {
+                              return {
+                                key: k,
+                                shortLabel: "Disk Temp",
+                                node: <span>42°C</span>,
+                              };
+                            }
                             if (k === "active" && config.showDiskActive) {
                               return {
                                 key: k,
-                                shortLabel: "D.ACT",
+                                shortLabel: "Disk Active",
                                 node: <span className="text-slate-400">29%</span>,
                               };
                             }
                             if (k === "response" && config.showDiskResponse) {
                               return {
                                 key: k,
-                                shortLabel: "D.LAT",
+                                shortLabel: "Disk Lat",
                                 node: <span className="text-slate-400">12ms</span>,
                               };
                             }
@@ -2799,8 +2870,8 @@ function InlineOverlayPreview({
                           return isVertical
                             ? renderVerticalSubRows(
                                 "disk",
-                                "SSD D:",
-                                null,
+                                "Disk D: SSD",
+                                "speed",
                                 "text-[#2dd4bf]",
                                 vgroups.disk.map((r) =>
                                   r
@@ -2810,7 +2881,7 @@ function InlineOverlayPreview({
                               )
                             : renderGroup(
                                 "disk",
-                                "SSD D:",
+                                "Disk D: SSD",
                                 "text-[#2dd4bf]",
                                 orders.disk
                                   .map(makeDiskEntry)
@@ -2823,14 +2894,14 @@ function InlineOverlayPreview({
                             if (k === "down" && config.showNetDown) {
                               return {
                                 key: k,
-                                shortLabel: "DOWN",
+                                shortLabel: "Download",
                                 node: <span>↓ 1.4MB/s</span>,
                               };
                             }
                             if (k === "up" && config.showNetUp) {
                               return {
                                 key: k,
-                                shortLabel: "UP",
+                                shortLabel: "Upload",
                                 node: <span className="text-slate-400">↑ 240KB/s</span>,
                               };
                             }
@@ -2839,7 +2910,7 @@ function InlineOverlayPreview({
                           return isVertical
                             ? renderVerticalSubRows(
                                 "network",
-                                "NET",
+                                null,
                                 null,
                                 "text-[#60a5fa]",
                                 vgroups.network.map((r) =>
@@ -2847,10 +2918,11 @@ function InlineOverlayPreview({
                                     .map(makeNetEntry)
                                     .filter((x): x is PreviewEntry => x !== null),
                                 ),
+                                "Network",
                               )
                             : renderGroup(
                                 "network",
-                                "NET",
+                                "Network",
                                 "text-[#60a5fa]",
                                 orders.network
                                   .map(makeNetEntry)
@@ -2876,7 +2948,7 @@ function InlineOverlayPreview({
                               const baseSample = Math.round(curFps / 2);
                               return {
                                 key: "framegen",
-                                shortLabel: "FG",
+                                shortLabel: "FrameGen",
                                 node: (
                                   <>
                                     <span className="font-bold text-[#67e8f9]">DLSS</span>
@@ -2898,7 +2970,7 @@ function InlineOverlayPreview({
                             if (k === "avg" && config.showFpsAvg) {
                               return {
                                 key: k,
-                                shortLabel: "AVG",
+                                shortLabel: "Avg FPS",
                                 node: <span className="text-[#6ee7b7]">88(Avg)</span>,
                                 soloNode: <span className="text-[#6ee7b7]">88 FPS</span>,
                               };
@@ -2906,7 +2978,7 @@ function InlineOverlayPreview({
                             if (k === "low1" && config.showFpsLow1) {
                               return {
                                 key: k,
-                                shortLabel: "LOW 1%",
+                                shortLabel: "1% Low",
                                 node: <span className="text-[#fbbf24]">{low1}(1%)</span>,
                                 soloNode: <span className="text-[#fbbf24]">{low1} FPS</span>,
                               };
@@ -2914,7 +2986,7 @@ function InlineOverlayPreview({
                             if (k === "low01" && config.showFpsLow01) {
                               return {
                                 key: k,
-                                shortLabel: "LOW 0.1%",
+                                shortLabel: "0.1% Low",
                                 node: <span className="text-[#fb923c]">{low01}(0.1%)</span>,
                                 soloNode: <span className="text-[#fb923c]">{low01} FPS</span>,
                               };
@@ -2922,14 +2994,14 @@ function InlineOverlayPreview({
                             if (k === "frametime" && config.showFpsFrametime) {
                               return {
                                 key: k,
-                                shortLabel: "FRAMETIME",
+                                shortLabel: "Frametime",
                                 node: <span className="text-slate-400">{curFt.toFixed(1)}ms</span>,
                               };
                             }
                             if (k === "latency" && config.showFpsLatency) {
                               return {
                                 key: k,
-                                shortLabel: "LATENCY",
+                                shortLabel: "Latency",
                                 node: <span className="text-[#38bdf8]">18.2ms(Lat)</span>,
                                 soloNode: <span className="text-[#38bdf8]">18.2ms</span>,
                               };
@@ -2961,45 +3033,64 @@ function InlineOverlayPreview({
                         }
                         case "bottleneck": {
                           if (!showBottleneckRow) return null;
-                          const makeBnEntry = (k: string): PreviewEntry | null => {
-                            if (k === "busy" && config.showBottleneckBusy) {
-                              return {
-                                key: k,
-                                shortLabel: "G.BUSY",
-                                node: <span className="text-[#fbbf24]">Busy 8.4ms</span>,
-                                soloNode: <span className="text-[#fbbf24]">8.4ms</span>,
-                              };
-                            }
-                            if (k === "frametime" && config.showBottleneckFrametime) {
-                              return {
-                                key: k,
-                                shortLabel: "FRAMETIME",
-                                node: <span>FT {curFt.toFixed(1)}ms</span>,
-                                soloNode: <span>{curFt.toFixed(1)}ms</span>,
-                              };
-                            }
-                            return null;
-                          };
-                          return isVertical
-                            ? renderVerticalSubRows(
-                                "bottleneck",
-                                "BNECK",
-                                null,
-                                "text-[#fb923c]",
-                                vgroups.bottleneck.map((r) =>
-                                  r
-                                    .map(makeBnEntry)
-                                    .filter((x): x is PreviewEntry => x !== null),
-                                ),
-                              )
-                            : renderGroup(
-                                "bottleneck",
-                                "Bottleneck",
-                                "text-[#fb923c]",
-                                orders.bottleneck
-                                  .map(makeBnEntry)
-                                  .filter((x): x is PreviewEntry => x !== null),
-                              );
+                          const previewBusyMs = 10.2;
+                          const bnRatio = curFt > 0.1 ? previewBusyMs / curFt : 1;
+                          const bnStatus =
+                            bnRatio >= 0.9
+                              ? { label: "GPU Bound", cls: "font-bold text-[#34d399]" }
+                              : bnRatio >= 0.78
+                                ? { label: "Balanced", cls: "font-bold text-[#fbbf24]" }
+                                : { label: "CPU Bound", cls: "font-bold text-[#f87171]" };
+                          const pairNodes = [
+                            <span key="st" className={bnStatus.cls}>
+                              {bnStatus.label}
+                            </span>,
+                            <span key="ms">
+                              {previewBusyMs.toFixed(1)}/{curFt.toFixed(1)}ms
+                            </span>,
+                          ];
+                          const busyNodes = [
+                            <span key="st" className={bnStatus.cls}>
+                              {bnStatus.label}
+                            </span>,
+                            <span key="ms">{previewBusyMs.toFixed(1)}ms</span>,
+                          ];
+                          const ftNodes = [<span key="ms">{curFt.toFixed(1)}ms</span>];
+
+                          if (isVertical) {
+                            const out: ReactNode[] = [];
+                            vgroups.bottleneck.forEach((r, idx) => {
+                              const hasBusy = config.showBottleneckBusy && r.includes("busy");
+                              const hasFt =
+                                config.showBottleneckFrametime && r.includes("frametime");
+                              if (hasBusy && hasFt) {
+                                out.push(
+                                  renderRow(`bn-${idx}`, "Bottleneck", "text-[#fb923c]", pairNodes),
+                                );
+                              } else if (hasBusy) {
+                                out.push(
+                                  renderRow(`bn-${idx}`, "GPU Busy", "text-[#fb923c]", busyNodes),
+                                );
+                              } else if (hasFt) {
+                                out.push(
+                                  renderRow(`bn-${idx}`, "Frametime", "text-[#fb923c]", ftNodes),
+                                );
+                              }
+                            });
+                            return <Fragment key="bottleneck">{out}</Fragment>;
+                          }
+
+                          const hNodes =
+                            config.showBottleneckBusy && config.showBottleneckFrametime
+                              ? pairNodes
+                              : config.showBottleneckBusy
+                                ? busyNodes
+                                : config.showBottleneckFrametime
+                                  ? ftNodes
+                                  : [];
+                          return hNodes.length > 0
+                            ? renderRow("bottleneck", "Bottleneck", "text-[#fb923c]", hNodes)
+                            : null;
                         }
                         case "lsfg": {
                           if (!showLsfgRow) return null;
@@ -3007,7 +3098,7 @@ function InlineOverlayPreview({
                             if (k === "fps" && config.showLsfgFps) {
                               return {
                                 key: "fps",
-                                shortLabel: "LS.FPS",
+                                shortLabel: "LSFG FPS",
                                 node: (
                                   <>
                                     <span className="font-bold text-[#34d399]">60→120 FPS</span>
@@ -3019,7 +3110,7 @@ function InlineOverlayPreview({
                             if (k === "res" && config.showLsfgRes) {
                               return {
                                 key: "res",
-                                shortLabel: "LS.RES",
+                                shortLabel: "LSFG Res",
                                 node: <span>720p→1080p</span>,
                               };
                             }

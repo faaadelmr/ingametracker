@@ -1481,14 +1481,17 @@ mod win32_impl {
     }
 
     /// Renders user-defined vertical sub-rows (1..N values per line, no artificial 2-item cap).
-    /// When `primary_key` is `Some(k)`, the sub-row starting with `k` gets `primary_label`;
-    /// otherwise the first non-empty sub-row gets `primary_label`, and subsequent sub-rows
-    /// inherit the `short_label` of their first metric.
+    /// - When `primary_label` is `Some(lbl)`, the sub-row containing `primary_key` (or the first
+    ///   non-empty sub-row if no `primary_key` match exists) gets `lbl`, and subsequent sub-rows
+    ///   use `multi_fallback_label` (if 2+ entries and provided) or `first.short_label`.
+    /// - When `primary_label` is `None`, each sub-row uses `multi_fallback_label` when 2+ entries
+    ///   share the row, otherwise `first.short_label` with `solo_spans` (clean value formatting).
     #[allow(clippy::too_many_arguments)]
     fn push_vertical_subrows(
         rows: &mut Vec<HudRow>,
-        primary_label: String,
+        primary_label: Option<String>,
         primary_key: Option<&'static str>,
+        multi_fallback_label: Option<&str>,
         label_rgb: (u8, u8, u8),
         kind: RowKind,
         primary_dot: Option<(u8, u8, u8)>,
@@ -1498,7 +1501,7 @@ mod win32_impl {
         let has_primary_key_row = primary_key.is_some_and(|pk| {
             sub_rows
                 .iter()
-                .any(|g| g.first().is_some_and(|e| e.key == pk))
+                .any(|g| g.iter().any(|e| e.key == pk))
         });
         let mut row_idx = 0usize;
         for group_entries in sub_rows {
@@ -1506,14 +1509,28 @@ mod win32_impl {
                 continue;
             }
             let first = &group_entries[0];
-            let is_primary_row = match primary_key {
-                Some(pk) if has_primary_key_row => first.key == pk,
-                _ => row_idx == 0,
+            let is_primary_row = primary_label.is_some()
+                && match primary_key {
+                    Some(pk) if has_primary_key_row => group_entries.iter().any(|e| e.key == pk),
+                    _ => row_idx == 0,
+                };
+            let primary_lbl = if is_primary_row {
+                primary_label.as_deref()
+            } else {
+                None
+            };
+            let multi_lbl = if !is_primary_row && group_entries.len() > 1 {
+                multi_fallback_label
+            } else {
+                None
             };
             let mut line_spans = Vec::new();
-            let row_label = if is_primary_row {
+            let row_label = if let Some(lbl) = primary_lbl {
                 line_spans.extend(first.spans.iter().cloned());
-                primary_label.clone()
+                lbl.to_string()
+            } else if let Some(lbl) = multi_lbl {
+                line_spans.extend(first.spans.iter().cloned());
+                lbl.to_string()
             } else {
                 if let Some(ref solo) = first.solo_spans {
                     line_spans.extend(solo.iter().cloned());
@@ -1534,6 +1551,20 @@ mod win32_impl {
                 dot_rgb: if is_primary_row { primary_dot } else { None },
             });
             row_idx += 1;
+        }
+    }
+
+    fn classify_bottleneck(gpu_busy_ms: f64, frametime_ms: f64) -> Option<(&'static str, (u8, u8, u8))> {
+        if frametime_ms <= 0.1 || gpu_busy_ms < 0.0 {
+            return None;
+        }
+        let ratio = gpu_busy_ms / frametime_ms;
+        if ratio >= 0.90 {
+            Some(("GPU Bound", (52, 211, 153)))
+        } else if ratio >= 0.78 {
+            Some(("Balanced", (251, 191, 36)))
+        } else {
+            Some(("CPU Bound", (248, 113, 113)))
         }
     }
 
@@ -1580,7 +1611,7 @@ mod win32_impl {
         let orders = cfg.metric_orders.normalized();
         let vgroups = cfg.vertical_groups.normalized();
 
-        for section in crate::overlay::normalize_row_order(&cfg.row_order) {
+        for section in cfg.active_row_order() {
             match section.as_str() {
                 "cpu" => {
                     let cpu_entry = |key: &str| -> Option<MetricEntry> {
@@ -1590,7 +1621,7 @@ mod win32_impl {
                                     .cpu_usage
                                     .map(|v| format!("{}%", v.round() as i64))
                                     .unwrap_or_else(|| "--%".to_string());
-                                Some(MetricEntry::single("usage", "C.USAGE", span(txt, INK_PRIMARY)))
+                                Some(MetricEntry::single("usage", "CPU Usage", span(txt, INK_PRIMARY)))
                             }
                             "temp" if cfg.show_cpu_temp => s.cpu_temp.map(|t| {
                                 let rgb = if t >= 85.0 {
@@ -1602,14 +1633,14 @@ mod win32_impl {
                                 };
                                 MetricEntry::single(
                                     "temp",
-                                    "C.TEMP",
+                                    "CPU Temp",
                                     span(format!("{}°C", t.round() as i64), rgb),
                                 )
                             }),
                             "clock" if cfg.show_cpu_clock => s.cpu_clock_mhz.map(|clk| {
                                 MetricEntry::single(
                                     "clock",
-                                    "C.CLK",
+                                    "CPU Clock",
                                     span(format!("{}MHz", clk.round() as i64), INK_MUTED),
                                 )
                             }),
@@ -1617,7 +1648,7 @@ mod win32_impl {
                                 s.cpu_power_w.filter(|&w| w >= 0.5).map(|w| {
                                     MetricEntry::single(
                                         "power",
-                                        "C.PWR",
+                                        "CPU Power",
                                         span(format!("{}W", w.round() as i64), AMBER_SOFT),
                                     )
                                 })
@@ -1633,7 +1664,7 @@ mod win32_impl {
                             return;
                         }
                         let cores_label = if is_vertical {
-                            "CORES".to_string()
+                            "CPU Cores".to_string()
                         } else {
                             format!("Cores ({}C/{}T)", hw.cpu_cores, hw.cpu_threads)
                         };
@@ -1686,9 +1717,7 @@ mod win32_impl {
                         if is_vertical {
                             let has_usage_row = cfg.show_cpu_usage
                                 && vgroups.cpu.iter().any(|r| {
-                                    r.iter()
-                                        .find(|k| k.as_str() != "cores" && cpu_entry(k).is_some())
-                                        .is_some_and(|k| k == "usage")
+                                    r.iter().any(|k| k == "usage" && cpu_entry(k).is_some())
                                 });
                             let mut cpu_row_idx = 0usize;
                             for r in &vgroups.cpu {
@@ -1698,7 +1727,7 @@ mod win32_impl {
                                 if !group_entries.is_empty() {
                                     let first = &group_entries[0];
                                     let is_primary = if has_usage_row {
-                                        first.key == "usage"
+                                        group_entries.iter().any(|e| e.key == "usage")
                                     } else {
                                         cpu_row_idx == 0
                                     };
@@ -1752,7 +1781,7 @@ mod win32_impl {
                                         .unwrap_or_else(|| "--%".to_string());
                                     Some(MetricEntry::single(
                                         "usage",
-                                        "G.USAGE",
+                                        "GPU Usage",
                                         span(txt, INK_PRIMARY),
                                     ))
                                 }
@@ -1766,7 +1795,7 @@ mod win32_impl {
                                     };
                                     MetricEntry::single(
                                         "temp",
-                                        "G.TEMP",
+                                        "GPU Temp",
                                         span(format!("{}°C", t.round() as i64), rgb),
                                     )
                                 }),
@@ -1784,7 +1813,7 @@ mod win32_impl {
                                 "clock" if cfg.show_gpu_clock => s.gpu_clock_mhz.map(|clk| {
                                     MetricEntry::single(
                                         "clock",
-                                        "G.CLK",
+                                        "GPU Clock",
                                         span(format!("{}MHz", clk.round() as i64), INK_MUTED),
                                     )
                                 }),
@@ -1792,7 +1821,7 @@ mod win32_impl {
                                     s.gpu_power_w.filter(|&w| w >= 0.5).map(|w| {
                                         MetricEntry::single(
                                             "power",
-                                            "G.PWR",
+                                            "GPU Power",
                                             span(format!("{}W", w.round() as i64), AMBER_SOFT),
                                         )
                                     })
@@ -1813,8 +1842,9 @@ mod win32_impl {
                                 .collect();
                             push_vertical_subrows(
                                 &mut rows,
-                                label,
+                                Some(label),
                                 Some("usage"),
+                                None,
                                 AMBER,
                                 RowKind::Hardware,
                                 None,
@@ -1845,7 +1875,7 @@ mod win32_impl {
                                 "game" if cfg.show_ram_game => s.game_ram_used_mb.map(|g_mb| {
                                     MetricEntry::single(
                                         "game",
-                                        "RAM",
+                                        "Game RAM",
                                         span(format!("{}MB", g_mb.round() as i64), INK_PRIMARY),
                                     )
                                 }),
@@ -1858,7 +1888,7 @@ mod win32_impl {
                                     };
                                     MetricEntry {
                                         key: "system",
-                                        short_label: "SYS RAM",
+                                        short_label: "Sys RAM",
                                         spans: vec![span(
                                             txt,
                                             if has_game { INK_MUTED } else { INK_PRIMARY },
@@ -1880,8 +1910,9 @@ mod win32_impl {
                                 .collect();
                             push_vertical_subrows(
                                 &mut rows,
-                                "RAM".to_string(),
                                 None,
+                                None,
+                                Some(hw.ram_short_label.as_str()),
                                 VIOLET,
                                 RowKind::Hardware,
                                 None,
@@ -1905,7 +1936,10 @@ mod win32_impl {
                 }
                 "disk" => {
                     if cfg.show_disk
-                        && (cfg.show_disk_speed || cfg.show_disk_active || cfg.show_disk_response)
+                        && (cfg.show_disk_speed
+                            || cfg.show_disk_temp
+                            || cfg.show_disk_active
+                            || cfg.show_disk_response)
                     {
                         let disk_entry = |key: &str| -> Option<MetricEntry> {
                             match key {
@@ -1928,7 +1962,7 @@ mod win32_impl {
                                     } else {
                                         Some(MetricEntry {
                                             key: "speed",
-                                            short_label: "D.IO",
+                                            short_label: "Disk I/O",
                                             spans: sp,
                                             solo_spans: None,
                                         })
@@ -1944,7 +1978,7 @@ mod win32_impl {
                                     };
                                     MetricEntry::single(
                                         "active",
-                                        "D.ACT",
+                                        "Disk Active",
                                         span(format!("{}%", act.round() as i64), col),
                                     )
                                 }),
@@ -1962,17 +1996,35 @@ mod win32_impl {
                                         } else {
                                             format!("{:.1}ms", ms)
                                         };
-                                        MetricEntry::single("response", "D.LAT", span(txt, col))
+                                        MetricEntry::single("response", "Disk Lat", span(txt, col))
                                     })
+                                }
+                                "temp" if cfg.show_disk_temp => {
+                                    let val = s.disk_temp.or(if frame.is_preview {
+                                        Some(42.0)
+                                    } else {
+                                        None
+                                    })?;
+                                    let col = if val >= 70.0 {
+                                        RED
+                                    } else if val >= 58.0 {
+                                        AMBER_SOFT
+                                    } else {
+                                        INK_PRIMARY
+                                    };
+                                    Some(MetricEntry::single(
+                                        "temp",
+                                        "Disk Temp",
+                                        span(format!("{}°C", val.round() as i64), col),
+                                    ))
                                 }
                                 _ => None,
                             }
                         };
-                        let kind = s.disk_media_type.as_deref().unwrap_or("DISK");
-                        let disk_label = match s.disk_drive.as_deref() {
-                            Some(drv) if !drv.is_empty() => format!("{kind} {drv}"),
-                            _ => kind.to_string(),
-                        };
+                        let disk_label = crate::sensors::format_disk_label(
+                            s.disk_drive.as_deref(),
+                            s.disk_media_type.as_deref(),
+                        );
                         if is_vertical {
                             let sub_rows: Vec<Vec<MetricEntry>> = vgroups
                                 .disk
@@ -1981,7 +2033,8 @@ mod win32_impl {
                                 .collect();
                             push_vertical_subrows(
                                 &mut rows,
-                                disk_label,
+                                Some(disk_label),
+                                Some("speed"),
                                 None,
                                 TEAL,
                                 RowKind::Hardware,
@@ -2016,7 +2069,7 @@ mod win32_impl {
                                     })?;
                                     Some(MetricEntry::single(
                                         "down",
-                                        "DOWN",
+                                        "Download",
                                         span(format!("↓ {}", format_net_speed(val)), INK_PRIMARY),
                                     ))
                                 }
@@ -2028,7 +2081,7 @@ mod win32_impl {
                                     })?;
                                     Some(MetricEntry::single(
                                         "up",
-                                        "UP",
+                                        "Upload",
                                         span(format!("↑ {}", format_net_speed(val)), INK_MUTED),
                                     ))
                                 }
@@ -2043,8 +2096,9 @@ mod win32_impl {
                                 .collect();
                             push_vertical_subrows(
                                 &mut rows,
-                                "NET".to_string(),
                                 None,
+                                None,
+                                Some("Network"),
                                 BLUE_NET,
                                 RowKind::Hardware,
                                 None,
@@ -2056,7 +2110,7 @@ mod win32_impl {
                                 orders.network.iter().filter_map(|k| net_entry(k)).collect();
                             push_horizontal_row(
                                 &mut rows,
-                                "NET".to_string(),
+                                "Network".to_string(),
                                 BLUE_NET,
                                 RowKind::Hardware,
                                 None,
@@ -2095,7 +2149,7 @@ mod win32_impl {
                                         let o = out.round() as i64;
                                         Some(MetricEntry {
                                             key: "framegen",
-                                            short_label: "FG",
+                                            short_label: "FrameGen",
                                             spans: vec![
                                                 span_bold(tech.clone(), CYAN_FG),
                                                 span_bold(format!("{b}→{o}"), EMERALD),
@@ -2113,7 +2167,7 @@ mod win32_impl {
                                     let n = avg.round() as i64;
                                     MetricEntry {
                                         key: "avg",
-                                        short_label: "AVG",
+                                        short_label: "Avg FPS",
                                         spans: vec![span(format!("{n}(Avg)"), EMERALD_SOFT)],
                                         solo_spans: Some(vec![span(
                                             format!("{n} FPS"),
@@ -2125,7 +2179,7 @@ mod win32_impl {
                                     let n = low1.round() as i64;
                                     MetricEntry {
                                         key: "low1",
-                                        short_label: "LOW 1%",
+                                        short_label: "1% Low",
                                         spans: vec![span(format!("{n}(1%)"), AMBER_SOFT)],
                                         solo_spans: Some(vec![span(
                                             format!("{n} FPS"),
@@ -2137,7 +2191,7 @@ mod win32_impl {
                                     let n = low01.round() as i64;
                                     MetricEntry {
                                         key: "low01",
-                                        short_label: "LOW 0.1%",
+                                        short_label: "0.1% Low",
                                         spans: vec![span(format!("{n}(0.1%)"), ORANGE)],
                                         solo_spans: Some(vec![span(format!("{n} FPS"), ORANGE)]),
                                     }
@@ -2146,7 +2200,7 @@ mod win32_impl {
                                     frame.frametime_ms.map(|ft| {
                                         MetricEntry::single(
                                             "frametime",
-                                            "FRAMETIME",
+                                            "Frametime",
                                             span(format!("{:.1}ms", ft), INK_MUTED),
                                         )
                                     })
@@ -2154,7 +2208,7 @@ mod win32_impl {
                                 "latency" if cfg.show_fps_latency => {
                                     frame.display_latency_ms.map(|lat| MetricEntry {
                                         key: "latency",
-                                        short_label: "LATENCY",
+                                        short_label: "Latency",
                                         spans: vec![span(format!("{:.1}ms(Lat)", lat), SKY)],
                                         solo_spans: Some(vec![span(format!("{:.1}ms", lat), SKY)]),
                                     })
@@ -2181,8 +2235,9 @@ mod win32_impl {
                                 .collect();
                             push_vertical_subrows(
                                 &mut rows,
-                                frame.game_name.clone(),
+                                Some(frame.game_name.clone()),
                                 Some("fps"),
+                                None,
                                 INK_PRIMARY,
                                 RowKind::FpsHero,
                                 live_dot,
@@ -2211,61 +2266,103 @@ mod win32_impl {
                     if cfg.show_bottleneck
                         && (cfg.show_bottleneck_busy || cfg.show_bottleneck_frametime)
                     {
-                        let bn_entry = |key: &str| -> Option<MetricEntry> {
-                            match key {
-                                "busy" if cfg.show_bottleneck_busy => frame.gpu_busy_ms.map(|ms| {
-                                    MetricEntry {
-                                        key: "busy",
-                                        short_label: "G.BUSY",
-                                        spans: vec![span(format!("Busy {:.1}ms", ms), AMBER_SOFT)],
-                                        solo_spans: Some(vec![span(
-                                            format!("{:.1}ms", ms),
-                                            AMBER_SOFT,
-                                        )]),
-                                    }
-                                }),
-                                "frametime" if cfg.show_bottleneck_frametime => {
-                                    frame.frametime_ms.map(|ft| MetricEntry {
-                                        key: "frametime",
-                                        short_label: "FRAMETIME",
-                                        spans: vec![span(format!("FT {:.1}ms", ft), INK_PRIMARY)],
-                                        solo_spans: Some(vec![span(
-                                            format!("{:.1}ms", ft),
-                                            INK_PRIMARY,
-                                        )]),
-                                    })
-                                }
-                                _ => None,
+                        let status = frame
+                            .gpu_busy_ms
+                            .zip(frame.frametime_ms)
+                            .and_then(|(b, ft)| classify_bottleneck(b, ft));
+                        let make_pair_spans = |busy: f64, ft: f64| -> Vec<TextSpan> {
+                            let mut sp = Vec::new();
+                            if let Some((lbl, col)) = status {
+                                sp.push(span_bold(lbl.to_string(), col));
+                            }
+                            sp.push(span(format!("{busy:.1}/{ft:.1}ms"), INK_PRIMARY));
+                            sp
+                        };
+                        let make_busy_spans = |busy: f64| -> Vec<TextSpan> {
+                            if let Some((lbl, col)) = status {
+                                vec![
+                                    span_bold(lbl.to_string(), col),
+                                    span(format!("{busy:.1}ms"), INK_PRIMARY),
+                                ]
+                            } else {
+                                vec![span(format!("{busy:.1}ms"), AMBER_SOFT)]
                             }
                         };
+                        let make_ft_spans = |ft: f64| -> Vec<TextSpan> {
+                            vec![span(format!("{ft:.1}ms"), INK_PRIMARY)]
+                        };
+
                         if is_vertical {
-                            let sub_rows: Vec<Vec<MetricEntry>> = vgroups
-                                .bottleneck
-                                .iter()
-                                .map(|r| r.iter().filter_map(|k| bn_entry(k)).collect())
-                                .collect();
-                            push_vertical_subrows(
-                                &mut rows,
-                                "BNECK".to_string(),
-                                None,
-                                ORANGE,
-                                RowKind::Hardware,
-                                None,
-                                sub_rows,
-                                &mut take_bench_sep,
-                            );
+                            for r in &vgroups.bottleneck {
+                                let row_busy = if cfg.show_bottleneck_busy
+                                    && r.iter().any(|k| k == "busy")
+                                {
+                                    frame.gpu_busy_ms
+                                } else {
+                                    None
+                                };
+                                let row_ft = if cfg.show_bottleneck_frametime
+                                    && r.iter().any(|k| k == "frametime")
+                                {
+                                    frame.frametime_ms
+                                } else {
+                                    None
+                                };
+                                match (row_busy, row_ft) {
+                                    (Some(b), Some(ft)) => rows.push(HudRow {
+                                        label: "Bottleneck".to_string(),
+                                        label_rgb: ORANGE,
+                                        spans: make_pair_spans(b, ft),
+                                        kind: RowKind::Hardware,
+                                        separator_before: take_bench_sep(),
+                                        dot_rgb: None,
+                                    }),
+                                    (Some(b), None) => rows.push(HudRow {
+                                        label: "GPU Busy".to_string(),
+                                        label_rgb: ORANGE,
+                                        spans: make_busy_spans(b),
+                                        kind: RowKind::Hardware,
+                                        separator_before: take_bench_sep(),
+                                        dot_rgb: None,
+                                    }),
+                                    (None, Some(ft)) => rows.push(HudRow {
+                                        label: "Frametime".to_string(),
+                                        label_rgb: ORANGE,
+                                        spans: make_ft_spans(ft),
+                                        kind: RowKind::Hardware,
+                                        separator_before: take_bench_sep(),
+                                        dot_rgb: None,
+                                    }),
+                                    (None, None) => {}
+                                }
+                            }
                         } else {
-                            let entries: Vec<MetricEntry> =
-                                orders.bottleneck.iter().filter_map(|k| bn_entry(k)).collect();
-                            push_horizontal_row(
-                                &mut rows,
-                                "Bottleneck".to_string(),
-                                ORANGE,
-                                RowKind::Hardware,
-                                None,
-                                entries,
-                                &mut take_bench_sep,
-                            );
+                            let busy_opt = if cfg.show_bottleneck_busy {
+                                frame.gpu_busy_ms
+                            } else {
+                                None
+                            };
+                            let ft_opt = if cfg.show_bottleneck_frametime {
+                                frame.frametime_ms
+                            } else {
+                                None
+                            };
+                            let spans = match (busy_opt, ft_opt) {
+                                (Some(b), Some(ft)) => make_pair_spans(b, ft),
+                                (Some(b), None) => make_busy_spans(b),
+                                (None, Some(ft)) => make_ft_spans(ft),
+                                (None, None) => Vec::new(),
+                            };
+                            if !spans.is_empty() {
+                                rows.push(HudRow {
+                                    label: "Bottleneck".to_string(),
+                                    label_rgb: ORANGE,
+                                    spans,
+                                    kind: RowKind::Hardware,
+                                    separator_before: take_bench_sep(),
+                                    dot_rgb: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -2302,7 +2399,7 @@ mod win32_impl {
                                     }
                                     Some(MetricEntry {
                                         key: "fps",
-                                        short_label: "LS.FPS",
+                                        short_label: "LSFG FPS",
                                         spans: sp,
                                         solo_spans: None,
                                     })
@@ -2311,7 +2408,7 @@ mod win32_impl {
                                     frame.lsfg_resolution.as_ref().map(|res| {
                                         MetricEntry::single(
                                             "res",
-                                            "LS.RES",
+                                            "LSFG Res",
                                             span(res.clone(), INK_PRIMARY),
                                         )
                                     })
@@ -2327,8 +2424,9 @@ mod win32_impl {
                                 .collect();
                             push_vertical_subrows(
                                 &mut rows,
-                                "LSFG".to_string(),
+                                Some("LSFG".to_string()),
                                 Some("fps"),
+                                None,
                                 ROSE,
                                 RowKind::Hardware,
                                 None,
@@ -2812,20 +2910,34 @@ mod win32_impl {
         let _ = TextOutW(scratch_dc, x, y, &wide);
         let _ = GdiFlush();
 
+        if shadow {
+            // Pass 1: Crisp 8-direction RTSS-style black outline for bright-scene legibility
+            for py in ry0..ry1 {
+                for px in rx0..rx1 {
+                    let pixel = scratch_buf[(py * buf_w + px) as usize];
+                    let cov = ((pixel >> 8) & 0xFF) as u8;
+                    if cov > 0 {
+                        let out_a = ((u32::from(cov) * 235) / 255) as u8;
+                        let diag_a = ((u32::from(cov) * 185) / 255) as u8;
+                        blend_pixel(dst_buf, buf_w, buf_h, px - 1, py, 0, 0, 0, out_a);
+                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py, 0, 0, 0, out_a);
+                        blend_pixel(dst_buf, buf_w, buf_h, px, py - 1, 0, 0, 0, out_a);
+                        blend_pixel(dst_buf, buf_w, buf_h, px, py + 1, 0, 0, 0, out_a);
+                        blend_pixel(dst_buf, buf_w, buf_h, px - 1, py - 1, 0, 0, 0, diag_a);
+                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py - 1, 0, 0, 0, diag_a);
+                        blend_pixel(dst_buf, buf_w, buf_h, px - 1, py + 1, 0, 0, 0, diag_a);
+                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py + 1, 0, 0, 0, out_a);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Composite anti-aliased glyph cleanly on top of any outline
         for py in ry0..ry1 {
             for px in rx0..rx1 {
                 let pixel = scratch_buf[(py * buf_w + px) as usize];
                 let cov = ((pixel >> 8) & 0xFF) as u8; // grayscale AA coverage from green channel
                 if cov > 0 {
-                    if shadow {
-                        // Crisp multi-tap dark halo for bright-background transparent HUD legibility
-                        let sh_strong = ((u32::from(cov) * 215) / 255) as u8;
-                        let sh_soft = ((u32::from(cov) * 125) / 255) as u8;
-                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py + 1, 0, 0, 0, sh_strong);
-                        blend_pixel(dst_buf, buf_w, buf_h, px, py + 1, 0, 0, 0, sh_soft);
-                        blend_pixel(dst_buf, buf_w, buf_h, px + 1, py, 0, 0, 0, sh_soft);
-                        blend_pixel(dst_buf, buf_w, buf_h, px - 1, py + 1, 0, 0, 0, sh_soft / 2);
-                    }
                     blend_pixel(dst_buf, buf_w, buf_h, px, py, rgb.0, rgb.1, rgb.2, cov);
                 }
             }
@@ -3661,6 +3773,7 @@ mod tests {
                 disk_write_mb_s: Some(10.9),
                 disk_active_pct: Some(29.0),
                 disk_response_ms: Some(12.0),
+                disk_temp: Some(42.0),
                 net_down_kb_s: Some(1433.6),
                 net_up_kb_s: Some(240.0),
             },
@@ -3690,7 +3803,7 @@ mod tests {
         let non_lsfg_rows = win32_impl::build_rows(&non_lsfg);
         assert!(!non_lsfg_rows.iter().any(|r| r.label == "LSFG"));
 
-        // Custom row_order puts FPS and FrametimeGraph at the top
+        // Custom row_order puts FPS and FrametimeGraph at the top (horizontal), while vertical_row_order is independent
         let mut custom_frame = frame.clone();
         custom_frame.config.row_order = vec![
             "fps".to_string(),
@@ -3702,22 +3815,67 @@ mod tests {
         assert_eq!(custom_rows[0].kind, win32_impl::RowKind::FpsHero);
         assert_eq!(custom_rows[1].kind, win32_impl::RowKind::FrametimeGraph);
 
+        custom_frame.config.layout = "vertical".to_string();
+        custom_frame.config.vertical_row_order = vec![
+            "gpu".to_string(),
+            "cpu".to_string(),
+            "fps".to_string(),
+        ];
+        let custom_vert_rows = win32_impl::build_rows(&custom_frame);
+        assert_eq!(custom_vert_rows[0].label, "RTX 4070 Ti");
+
         let (w, h, pixels, _, _) =
             unsafe { win32_impl::render_frame_pixels_ex(&frame, false, None) }.unwrap();
         assert!(w >= 268 && h >= 140);
         assert!(pixels.iter().any(|&p| (p >> 24) > 200));
 
-        // Vertical (RTSS-style) layout renders user-defined sub-rows (1..N values per line) & dynamic sub-row labels
+        // Vertical (RTSS-style) layout renders user-defined sub-rows (1..N values per line) & descriptive sub-row labels
         let mut vert_frame = frame.clone();
         vert_frame.config.layout = "vertical".to_string();
         vert_frame.config.vertical_groups.fps = vec![
             vec!["fps".to_string()],
             vec!["frametime".to_string(), "low1".to_string(), "low01".to_string()],
         ];
+        vert_frame.config.vertical_groups.ram = vec![
+            vec!["game".to_string()],
+            vec!["system".to_string()],
+        ];
         let vert_rows = win32_impl::build_rows(&vert_frame);
         assert!(vert_rows.len() > rows.len());
-        let ft_row = vert_rows.iter().find(|r| r.label == "FRAMETIME").unwrap();
+        let ft_row = vert_rows.iter().find(|r| r.label == "Frametime").unwrap();
         assert_eq!(ft_row.spans.len(), 3);
+        assert!(vert_rows.iter().any(|r| r.label == "Game RAM"));
+        assert!(vert_rows.iter().any(|r| r.label == "Sys RAM"));
+        assert!(vert_rows.iter().any(|r| r.label == "CPU Power"));
+        assert!(vert_rows.iter().any(|r| r.label == "GPU Power"));
+
+        // Bottleneck status badges & thresholds: GPU Bound (green >=90%), Balanced (amber 78-89%), CPU Bound (red <78%)
+        let mut bn_frame = frame.clone();
+        bn_frame.config.show_bottleneck = true;
+        bn_frame.gpu_busy_ms = Some(16.6);
+        bn_frame.frametime_ms = Some(26.7);
+        let bn_cpu = win32_impl::build_rows(&bn_frame)
+            .into_iter()
+            .find(|r| r.label == "Bottleneck")
+            .unwrap();
+        assert_eq!(bn_cpu.spans[0].text, "CPU Bound");
+        assert_eq!(bn_cpu.spans[1].text, "16.6/26.7ms");
+
+        bn_frame.gpu_busy_ms = Some(13.4);
+        bn_frame.frametime_ms = Some(15.0);
+        let bn_bal = win32_impl::build_rows(&bn_frame)
+            .into_iter()
+            .find(|r| r.label == "Bottleneck")
+            .unwrap();
+        assert_eq!(bn_bal.spans[0].text, "Balanced");
+
+        bn_frame.gpu_busy_ms = Some(15.8);
+        bn_frame.frametime_ms = Some(16.5);
+        let bn_gpu = win32_impl::build_rows(&bn_frame)
+            .into_iter()
+            .find(|r| r.label == "Bottleneck")
+            .unwrap();
+        assert_eq!(bn_gpu.spans[0].text, "GPU Bound");
         let (vw, vh, _, _, _) =
             unsafe { win32_impl::render_frame_pixels_ex(&vert_frame, false, None) }.unwrap();
         assert!(vw < w && vh > h);
